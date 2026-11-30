@@ -865,7 +865,7 @@ export component StudioWindow inherits Window {
             HorizontalLayout {
                 alignment: space-between;
 
-                // Integrated Brand Lockup (transparent SVG waveform mark + optical Playfair SVG wordmark)
+                // Integrated Brand Lockup (crisp vector waveform mark + Sotto wordmark)
                 brand-logo := HorizontalLayout {
                     height: 36px;
                     spacing: Theme.space-8;
@@ -881,19 +881,17 @@ export component StudioWindow inherits Window {
                             source: @image-url("../assets/icons/sotto-tray-dark.svg");
                             colorize: Theme.ink-primary;
                             image-fit: contain;
-                            image-rendering: smooth;
                         }
                     }
 
                     VerticalLayout {
                         alignment: center;
                         Image {
-                            width: 72px;
-                            height: 23px;
+                            width: 88px;
+                            height: 28px;
                             source: @image-url("../assets/icons/sotto-wordmark.svg");
                             colorize: Theme.ink-primary;
                             image-fit: contain;
-                            image-rendering: smooth;
                         }
                     }
                 }
