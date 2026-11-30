@@ -201,7 +201,6 @@ component VoicePill inherits Rectangle {
                     background: Theme.white;
                     x: 0px;
                     y: 10px - (root.bar1-h * 0.5px);
-                    animate height, y { duration: 60ms; easing: ease-out; }
                 }
                 // Center: Core vowel formant (tallest peak)
                 Rectangle {
@@ -211,7 +210,6 @@ component VoicePill inherits Rectangle {
                     background: Theme.white;
                     x: 5px;
                     y: 10px - (root.bar3-h * 0.5px);
-                    animate height, y { duration: 60ms; easing: ease-out; }
                 }
                 // Right: High consonant articulation
                 Rectangle {
@@ -221,7 +219,6 @@ component VoicePill inherits Rectangle {
                     background: Theme.white;
                     x: 10px;
                     y: 10px - (root.bar2-h * 0.5px);
-                    animate height, y { duration: 60ms; easing: ease-out; }
                 }
             }
 
@@ -242,11 +239,11 @@ component VoicePill inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
 
-            Rectangle { width: 2.5px; height: root.bar1-h * 1px; border-radius: 1.25px; background: Theme.white; x: 0px; y: 10px - (root.bar1-h * 0.5px); animate height, y { duration: 60ms; easing: ease-out; } }
-            Rectangle { width: 2.5px; height: root.bar2-h * 1px; border-radius: 1.25px; background: Theme.white; x: 6px; y: 10px - (root.bar2-h * 0.5px); animate height, y { duration: 60ms; easing: ease-out; } }
-            Rectangle { width: 2.5px; height: root.bar3-h * 1px; border-radius: 1.25px; background: Theme.white; x: 12px; y: 10px - (root.bar3-h * 0.5px); animate height, y { duration: 60ms; easing: ease-out; } }
-            Rectangle { width: 2.5px; height: root.bar4-h * 1px; border-radius: 1.25px; background: Theme.white; x: 18px; y: 10px - (root.bar4-h * 0.5px); animate height, y { duration: 60ms; easing: ease-out; } }
-            Rectangle { width: 2.5px; height: root.bar5-h * 1px; border-radius: 1.25px; background: Theme.white; x: 24px; y: 10px - (root.bar5-h * 0.5px); animate height, y { duration: 60ms; easing: ease-out; } }
+            Rectangle { width: 2.5px; height: root.bar1-h * 1px; border-radius: 1.25px; background: Theme.white; x: 0px; y: 10px - (root.bar1-h * 0.5px); }
+            Rectangle { width: 2.5px; height: root.bar2-h * 1px; border-radius: 1.25px; background: Theme.white; x: 6px; y: 10px - (root.bar2-h * 0.5px); }
+            Rectangle { width: 2.5px; height: root.bar3-h * 1px; border-radius: 1.25px; background: Theme.white; x: 12px; y: 10px - (root.bar3-h * 0.5px); }
+            Rectangle { width: 2.5px; height: root.bar4-h * 1px; border-radius: 1.25px; background: Theme.white; x: 18px; y: 10px - (root.bar4-h * 0.5px); }
+            Rectangle { width: 2.5px; height: root.bar5-h * 1px; border-radius: 1.25px; background: Theme.white; x: 24px; y: 10px - (root.bar5-h * 0.5px); }
         }
 
         // Option C: Expanding Red Radar Pulse + Timer
@@ -1500,7 +1497,7 @@ export component StudioWindow inherits Window {
 
                                 InfoTooltip {
                                     align-right: true;
-                                    tip: "Offline ONNX inference using TensorRT-RTX, CUDA, or CPU. Models automatically unload from VRAM after 5 minutes idle.";
+                                    tip: "Offline ONNX inference via TensorRT-RTX, CUDA, or CPU. GPU encoder weights stay warm for instant dictation and yield automatically if other apps need VRAM; CPU sessions compact after 5 minutes idle.";
                                 }
                             }
 

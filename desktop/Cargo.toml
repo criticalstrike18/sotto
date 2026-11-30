@@ -1,6 +1,6 @@
 [package]
 name = "sotto-desktop"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Sotto: Ultra-fast, zero-friction voice dictation & HUD built with Rust and Slint"
 license = "MIT OR Apache-2.0"

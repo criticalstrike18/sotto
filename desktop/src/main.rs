@@ -169,6 +169,86 @@ thread_local! {
 }
 
 static ACTIVE_OPT_IDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static LAST_STUDIO_NAV_EPOCH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mark_studio_nav_activity() {
+    LAST_STUDIO_NAV_EPOCH_MS.store(telemetry::now_unix_ms().max(0) as u64, Ordering::Relaxed);
+}
+
+fn should_throttle_pill_for_studio_nav(
+    studio_vis: bool,
+    studio_scrolling: bool,
+    elapsed_since_nav_ms: u64,
+    frame_idx: u32,
+) -> bool {
+    if !studio_vis {
+        return false;
+    }
+    let active_nav = studio_scrolling || elapsed_since_nav_ms < 220;
+    active_nav && (frame_idx % 3 != 0)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PillRenderCache {
+    last_timer_secs: Option<u64>,
+    last_bars: [f32; 5],
+    bars_initialized: bool,
+    last_tick: f32,
+    studio_last_timer_secs: Option<u64>,
+}
+
+impl Default for PillRenderCache {
+    fn default() -> Self {
+        Self {
+            last_timer_secs: None,
+            last_bars: [3.0; 5],
+            bars_initialized: false,
+            last_tick: -1.0,
+            studio_last_timer_secs: None,
+        }
+    }
+}
+
+impl PillRenderCache {
+    fn should_update_pill_timer(&mut self, secs: u64) -> bool {
+        if self.last_timer_secs == Some(secs) {
+            return false;
+        }
+        self.last_timer_secs = Some(secs);
+        true
+    }
+
+    fn clear_pill_timer(&mut self) {
+        self.last_timer_secs = None;
+    }
+
+    fn should_update_studio_timer(&mut self, secs: u64) -> bool {
+        if self.studio_last_timer_secs == Some(secs) {
+            return false;
+        }
+        self.studio_last_timer_secs = Some(secs);
+        true
+    }
+
+    fn reset_studio_timer(&mut self) {
+        self.studio_last_timer_secs = None;
+    }
+
+    fn bars_changed(&mut self, bars: [f32; 5]) -> bool {
+        if !self.bars_initialized
+            || bars
+                .iter()
+                .zip(self.last_bars.iter())
+                .any(|(a, b)| (*a - *b).abs() >= 0.08)
+        {
+            self.last_bars = bars;
+            self.bars_initialized = true;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 fn wake_pill_anim_timer() {
     STUDIO_ANIM_TIMER.with(|t| {
@@ -636,6 +716,7 @@ fn handle_touch_pan_gesture(wparam: usize, lparam: isize, active_tab: i32, dpi_s
         );
         let dy = dy_phys / dpi_scale.max(1.0);
         if dy != 0.0 {
+            mark_studio_nav_activity();
             if active_tab == 0 {
                 sotto_desktop::smooth_scroll::STUDIO_SCROLLER.with(|scroller| {
                     scroller.borrow_mut().scroll_by(dy);
@@ -785,6 +866,7 @@ unsafe extern "system" fn studio_subclass_wndproc(
 
             if !ctrl_or_shift {
                 let delta = ((wparam >> 16) as i16) as f32;
+                mark_studio_nav_activity();
                 let active_tab = with_studio(|s| {
                     sync_studio_dimensions(s, false);
                     s.get_active_tab()
@@ -942,6 +1024,7 @@ unsafe extern "system" fn studio_subclass_wndproc(
                 }
 
                 if handled {
+                    mark_studio_nav_activity();
                     wake_scroll_driver();
                     return 0;
                 }
@@ -1312,8 +1395,65 @@ fn refresh_key_pool_ui(
         }
     }).collect();
 
-    s.set_groq_key_pool(ModelRc::from(Rc::new(VecModel::from(groq_items))));
-    s.set_gemini_key_pool(ModelRc::from(Rc::new(VecModel::from(gemini_items))));
+    let api_keys_equal = |model: ModelRc<ApiKeyItem>, next: &[ApiKeyItem]| -> bool {
+        if model.row_count() != next.len() {
+            return false;
+        }
+        next.iter().enumerate().all(|(idx, n)| {
+            model.row_data(idx).is_some_and(|e| {
+                e.id == n.id
+                    && e.key == n.key
+                    && e.masked == n.masked
+                    && e.status == n.status
+                    && e.is_rate_limited == n.is_rate_limited
+            })
+        })
+    };
+
+    if !api_keys_equal(s.get_groq_key_pool(), &groq_items) {
+        s.set_groq_key_pool(ModelRc::from(Rc::new(VecModel::from(groq_items))));
+    }
+    if !api_keys_equal(s.get_gemini_key_pool(), &gemini_items) {
+        s.set_gemini_key_pool(ModelRc::from(Rc::new(VecModel::from(gemini_items))));
+    }
+}
+
+fn string_models_equal(model: &ModelRc<slint::SharedString>, next: &[String]) -> bool {
+    if model.row_count() != next.len() {
+        return false;
+    }
+    next.iter()
+        .enumerate()
+        .all(|(idx, s)| model.row_data(idx).is_some_and(|existing| existing.as_str() == s))
+}
+
+fn local_models_equal(model: &ModelRc<LocalModelItem>, next: &[LocalModelItem]) -> bool {
+    if model.row_count() != next.len() {
+        return false;
+    }
+    next.iter().enumerate().all(|(idx, n)| {
+        model.row_data(idx).is_some_and(|e| {
+            e.id == n.id
+                && e.display_name == n.display_name
+                && e.rank_label == n.rank_label
+                && e.wer_label == n.wer_label
+                && e.language_scope == n.language_scope
+                && e.param_summary == n.param_summary
+                && e.selected == n.selected
+                && e.has_int8 == n.has_int8
+                && e.int8_badge == n.int8_badge
+                && e.int8_downloaded == n.int8_downloaded
+                && e.int8_selected == n.int8_selected
+                && e.has_fp16 == n.has_fp16
+                && e.fp16_badge == n.fp16_badge
+                && e.fp16_downloaded == n.fp16_downloaded
+                && e.fp16_selected == n.fp16_selected
+                && e.has_fp32 == n.has_fp32
+                && e.fp32_badge == n.fp32_badge
+                && e.fp32_downloaded == n.fp32_downloaded
+                && e.fp32_selected == n.fp32_selected
+        })
+    })
 }
 
 /// Pushes provider selection, keys, cached model lists and chip text into Studio.
@@ -1354,15 +1494,17 @@ fn sync_provider_ui(
     );
 
     let mid = router::OTHER_LANGUAGES.len() / 2;
-    let col1_model = language_items_model(&router::OTHER_LANGUAGES[..mid]);
-    let col2_model = language_items_model(&router::OTHER_LANGUAGES[mid..]);
 
     let _ = with_studio(|s| {
         s.set_provider_id(active.clone().into());
         s.set_groq_key(groq_key.clone().unwrap_or_default().into());
         s.set_gemini_key(gemini_key.clone().unwrap_or_default().into());
-        s.set_groq_models(slint_string_model(groq_models.clone()));
-        s.set_gemini_models(slint_string_model(gemini_models.clone()));
+        if !string_models_equal(&s.get_groq_models(), &groq_models) {
+            s.set_groq_models(slint_string_model(groq_models.clone()));
+        }
+        if !string_models_equal(&s.get_gemini_models(), &gemini_models) {
+            s.set_gemini_models(slint_string_model(gemini_models.clone()));
+        }
         s.set_groq_model_index(groq_idx);
         s.set_gemini_model_index(gemini_idx);
         s.set_provider_chip_text(chip.clone().into());
@@ -1370,8 +1512,12 @@ fn sync_provider_ui(
         s.set_transcription_language(effective_lang.clone().into());
         s.set_model_supports_multilingual(supports_multi);
         s.set_selected_other_language_display(display_lang.into());
-        s.set_other_languages_col1(col1_model);
-        s.set_other_languages_col2(col2_model);
+        if s.get_other_languages_col1().row_count() == 0 {
+            s.set_other_languages_col1(language_items_model(&router::OTHER_LANGUAGES[..mid]));
+        }
+        if s.get_other_languages_col2().row_count() == 0 {
+            s.set_other_languages_col2(language_items_model(&router::OTHER_LANGUAGES[mid..]));
+        }
 
         s.set_post_process_llm_enabled(cfg.post_process_llm_enabled);
         s.set_post_process_llm_provider(cfg.post_process_llm_provider.clone().into());
@@ -1661,7 +1807,9 @@ fn sync_local_ui_state(
         });
     }
 
-    s.set_local_models(ModelRc::from(Rc::new(VecModel::from(items))));
+    if !local_models_equal(&s.get_local_models(), &items) {
+        s.set_local_models(ModelRc::from(Rc::new(VecModel::from(items))));
+    }
 
     if !LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
         s.set_local_downloading(false);
@@ -2469,6 +2617,7 @@ fn wire_studio_window(
 
     let s_weak_drag = s_weak.clone();
     studio.on_history_drag_scroll(move |norm_y| {
+        mark_studio_nav_activity();
         if let Some(s) = s_weak_drag.upgrade() {
             sync_studio_dimensions(&s, false);
             sotto_desktop::smooth_scroll::STUDIO_SCROLLER.with(|scroller| {
@@ -2483,6 +2632,7 @@ fn wire_studio_window(
 
     let s_weak_prov_drag = s_weak.clone();
     studio.on_providers_drag_scroll(move |norm_y| {
+        mark_studio_nav_activity();
         if let Some(s) = s_weak_prov_drag.upgrade() {
             sync_studio_dimensions(&s, false);
             sotto_desktop::smooth_scroll::PROVIDERS_SCROLLER.with(|scroller| {
@@ -2497,6 +2647,7 @@ fn wire_studio_window(
 
     let s_weak_custom_drag = s_weak.clone();
     studio.on_custom_drag_scroll(move |norm_y| {
+        mark_studio_nav_activity();
         if let Some(s) = s_weak_custom_drag.upgrade() {
             sync_studio_dimensions(&s, false);
             sotto_desktop::smooth_scroll::CUSTOM_SCROLLER.with(|scroller| {
@@ -3714,51 +3865,11 @@ fn wire_studio_window(
     let s_weak_tab = s_weak.clone();
     let hq_tab = Arc::clone(history_queue);
     studio.on_select_tab(move |tab| {
+        mark_studio_nav_activity();
         IS_SWITCHING_TABS.store(true, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(target_os = "windows")]
-        let mut cur_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        #[cfg(target_os = "windows")]
-        let mut hwnd_opt = None;
-
         if let Some(s) = s_weak_tab.upgrade() {
-            #[cfg(target_os = "windows")]
-            {
-                let win = s.window();
-                let win_handle_wrapper = win.window_handle();
-                if let Ok(handle) = win_handle_wrapper.window_handle() {
-                    if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
-                        let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-                        unsafe {
-                            GetWindowRect(hwnd, &mut cur_rect as *mut _ as *mut _);
-                        }
-                        hwnd_opt = Some(hwnd);
-                    }
-                }
-            }
-
             s.set_active_tab(tab);
             s.set_purge_confirm_armed(false);
-
-            #[cfg(target_os = "windows")]
-            if let Some(hwnd) = hwnd_opt {
-                unsafe {
-                    if windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) == 0 {
-                        let w = cur_rect.right - cur_rect.left;
-                        let h = cur_rect.bottom - cur_rect.top;
-                        if w > 0 && h > 0 {
-                            SetWindowPos(
-                                hwnd,
-                                std::ptr::null_mut(),
-                                cur_rect.left,
-                                cur_rect.top,
-                                w,
-                                h,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                    }
-                }
-            }
         }
         IS_SWITCHING_TABS.store(false, std::sync::atomic::Ordering::SeqCst);
         // Opening Providers refreshes keys / cached models / chip from the store.
@@ -6939,25 +7050,45 @@ fn load_or_create_ipc_token() -> String {
     let mut idle_tick_divider: u32 = 0;
     let mut was_listening: bool = false;
     let mut last_studio_preview_state: i32 = -1;
+    let mut frame_idx: u32 = 0;
+    let mut last_tick_at = Instant::now();
+    let mut render_cache = PillRenderCache::default();
 
     timer.start(
         slint::TimerMode::Repeated,
-        Duration::from_millis(20),
+        Duration::from_millis(25),
         move || {
+            let now_tick = Instant::now();
+            let dt_secs = now_tick.duration_since(last_tick_at).as_secs_f32();
+            last_tick_at = now_tick;
+            let dt_ratio = (dt_secs / 0.020).clamp(0.5, 3.0);
+            frame_idx = frame_idx.wrapping_add(1);
+
             let pill_opt = pill_anim_weak.upgrade();
             let cur_state = engine_state_anim.load(Ordering::Relaxed);
             let is_listening = cur_state == 1;
             let studio_vis = studio_vis_anim.load(Ordering::Relaxed);
+            let studio_scrolling =
+                studio_vis && sotto_desktop::smooth_scroll::any_studio_scroller_animating();
+            let now_ms = telemetry::now_unix_ms().max(0) as u64;
+            let elapsed_nav_ms = now_ms.saturating_sub(LAST_STUDIO_NAV_EPOCH_MS.load(Ordering::Relaxed));
+            let throttle_pill_for_studio = should_throttle_pill_for_studio_nav(
+                studio_vis,
+                studio_scrolling,
+                elapsed_nav_ms,
+                frame_idx,
+            );
 
             // Live Studio Customization Preview Pill Animation:
-            // Animates preview pill inside Studio window only during Listening preview state
+            // Only animates when Studio Customization preview is active, never fighting
+            // active Studio scrolling or live Pill recording over shared OpenGL VSync.
             let (studio_tab, studio_preview) = if studio_vis {
                 with_studio(|s| {
                     let tab = s.get_active_tab();
                     let preview_state = s.get_active_state();
                     if tab == 2 {
-                        if preview_state == 1 {
-                            studio_anim_tick += 1.0;
+                        if preview_state == 1 && !is_listening && !studio_scrolling && elapsed_nav_ms >= 220 {
+                            studio_anim_tick += dt_ratio;
                             s.set_anim_tick(studio_anim_tick);
                             // Organic waveform animation during Listening preview
                             let t = studio_anim_tick * 0.14;
@@ -6972,9 +7103,11 @@ fn load_or_create_ipc_token() -> String {
                             s.set_bar4_h(b4);
                             s.set_bar5_h(b5);
                             let preview_sec = (studio_anim_tick as u64 / 50) % 60;
-                            s.set_timer_text(format!("0:{:02}", preview_sec).into());
-                            s.set_timer_sec(preview_sec as i32);
-                        } else if last_studio_preview_state != preview_state {
+                            if render_cache.should_update_studio_timer(preview_sec) {
+                                s.set_timer_text(format!("0:{:02}", preview_sec).into());
+                                s.set_timer_sec(preview_sec as i32);
+                            }
+                        } else if preview_state != 1 && last_studio_preview_state != preview_state {
                             // Settle to static rest exactly ONCE on state change (prevents 50Hz layout churn)
                             s.set_bar1_h(3.0);
                             s.set_bar2_h(3.0);
@@ -6983,6 +7116,7 @@ fn load_or_create_ipc_token() -> String {
                             s.set_bar5_h(3.0);
                             s.set_timer_text("0:00".into());
                             s.set_timer_sec(0);
+                            render_cache.reset_studio_timer();
                         }
                         last_studio_preview_state = preview_state;
                     }
@@ -6996,17 +7130,18 @@ fn load_or_create_ipc_token() -> String {
             let opt_idle = ACTIVE_OPT_IDLE.load(Ordering::Relaxed);
             if is_listening {
                 was_listening = true;
-                tick += 1.0;
+                tick += dt_ratio;
 
-                // 1. Elapsed time tracking
+                // 1. Elapsed time tracking: push Text update strictly at 1 Hz (on second transitions)
                 if let Ok(guard) = recording_start_anim.lock() {
                     if let Some(start) = *guard {
-                        let elapsed = start.elapsed();
-                        let secs = elapsed.as_secs();
-                        let timer_str = format!("{:01}:{:02}", secs / 60, secs % 60);
-                        if let Some(p) = &pill_opt {
-                            p.set_timer_sec((secs % 60) as i32);
-                            p.set_timer_text(timer_str.clone().into());
+                        let secs = start.elapsed().as_secs();
+                        if render_cache.should_update_pill_timer(secs) {
+                            let timer_str = format!("{:01}:{:02}", secs / 60, secs % 60);
+                            if let Some(p) = &pill_opt {
+                                p.set_timer_sec((secs % 60) as i32);
+                                p.set_timer_text(timer_str.into());
+                            }
                         }
                     }
                 }
@@ -7019,16 +7154,16 @@ fn load_or_create_ipc_token() -> String {
 
                 // 3. Dynamic Adaptive Noise Floor Tracker (VAD):
                 if raw_rms < adaptive_ambient {
-                    adaptive_ambient += (raw_rms - adaptive_ambient) * 0.12;
+                    adaptive_ambient += (raw_rms - adaptive_ambient) * 0.14;
                 } else {
-                    adaptive_ambient += (raw_rms - adaptive_ambient) * 0.0015;
+                    adaptive_ambient += (raw_rms - adaptive_ambient) * 0.0020;
                 }
                 adaptive_ambient = adaptive_ambient.clamp(0.0020, 0.0350);
 
                 let speech_threshold = adaptive_ambient * 1.55 + 0.0028;
                 let is_speech = raw_rms > speech_threshold;
                 if is_speech {
-                    speech_hangover_ticks = 8;
+                    speech_hangover_ticks = 6;
                 } else if speech_hangover_ticks > 0 {
                     speech_hangover_ticks -= 1;
                 }
@@ -7044,7 +7179,7 @@ fn load_or_create_ipc_token() -> String {
                 if voice_activity > smoothed_energy {
                     smoothed_energy += (voice_activity - smoothed_energy) * 0.85;
                 } else {
-                    smoothed_energy += (voice_activity - smoothed_energy) * 0.20;
+                    smoothed_energy += (voice_activity - smoothed_energy) * 0.24;
                     if smoothed_energy < 0.015 {
                         smoothed_energy = 0.0;
                     }
@@ -7070,13 +7205,22 @@ fn load_or_create_ipc_token() -> String {
                     (3.0, 3.0, 3.0, 3.0, 3.0)
                 };
 
-                if let Some(p) = &pill_opt {
-                    p.set_anim_tick(tick);
-                    p.set_bar1_h(b1);
-                    p.set_bar2_h(b2);
-                    p.set_bar3_h(b3);
-                    p.set_bar4_h(b4);
-                    p.set_bar5_h(b5);
+                if !throttle_pill_for_studio {
+                    if let Some(p) = &pill_opt {
+                        let opt_listen = p.get_opt_listening();
+                        // Option B (1 = 5-bar waveform only) does not render anim-tick; avoid blank OpenGL redraws on silence.
+                        if opt_listen != 1 {
+                            render_cache.last_tick = tick;
+                            p.set_anim_tick(tick);
+                        }
+                        if opt_listen != 2 && render_cache.bars_changed([b1, b2, b3, b4, b5]) {
+                            p.set_bar1_h(b1);
+                            p.set_bar2_h(b2);
+                            p.set_bar3_h(b3);
+                            p.set_bar4_h(b4);
+                            p.set_bar5_h(b5);
+                        }
+                    }
                 }
             } else {
                 // Non-listening states
@@ -7084,25 +7228,28 @@ fn load_or_create_ipc_token() -> String {
                     was_listening = false;
                     smoothed_energy = 0.0;
                     speech_hangover_ticks = 0;
+                    render_cache.clear_pill_timer();
                     if let Some(p) = &pill_opt {
-                        p.set_bar1_h(3.0);
-                        p.set_bar2_h(3.0);
-                        p.set_bar3_h(3.0);
-                        p.set_bar4_h(3.0);
-                        p.set_bar5_h(3.0);
+                        if render_cache.bars_changed([3.0; 5]) {
+                            p.set_bar1_h(3.0);
+                            p.set_bar2_h(3.0);
+                            p.set_bar3_h(3.0);
+                            p.set_bar4_h(3.0);
+                            p.set_bar5_h(3.0);
+                        }
                     }
                 }
 
                 if cur_state == 0 {
                     idle_tick_divider = (idle_tick_divider + 1) % 100;
-                    if opt_idle != 0 && idle_tick_divider % 4 == 0 {
-                        tick += 1.0;
+                    if opt_idle != 0 && idle_tick_divider % 4 == 0 && !throttle_pill_for_studio {
+                        tick += dt_ratio;
                         if let Some(p) = &pill_opt {
                             p.set_anim_tick(tick);
                         }
                     }
-                } else {
-                    tick += 1.0;
+                } else if !throttle_pill_for_studio {
+                    tick += dt_ratio;
                     if let Some(p) = &pill_opt {
                         p.set_anim_tick(tick);
                     }
@@ -7780,5 +7927,34 @@ mod tests {
             assert_eq!(layout.total_content_h, 0.0);
         });
         STUDIO_CACHED_WINDOW.with(|w| assert!(w.borrow().is_none()));
+    }
+
+    #[test]
+    fn test_pill_render_cache_and_studio_nav_throttling() {
+        let mut cache = PillRenderCache::default();
+        // Timer text pushes only when integer second rolls over.
+        assert!(cache.should_update_pill_timer(0));
+        assert!(!cache.should_update_pill_timer(0));
+        assert!(cache.should_update_pill_timer(1));
+        cache.clear_pill_timer();
+        assert!(cache.should_update_pill_timer(0));
+
+        assert!(cache.should_update_studio_timer(0));
+        assert!(!cache.should_update_studio_timer(0));
+        assert!(cache.should_update_studio_timer(1));
+
+        // Waveform bar updates skip tiny/redundant deltas and duplicate silence frames.
+        assert!(cache.bars_changed([3.0; 5]));
+        assert!(!cache.bars_changed([3.02, 3.0, 3.0, 3.0, 3.0]));
+        assert!(cache.bars_changed([3.0, 3.0, 8.5, 3.0, 3.0]));
+        assert!(!cache.bars_changed([3.0, 3.0, 8.5, 3.0, 3.0]));
+
+        // Pill decorative redraws yield 2 of 3 frames while Studio scrolls or just switched tabs.
+        assert!(!should_throttle_pill_for_studio_nav(false, true, 0, 1));
+        assert!(should_throttle_pill_for_studio_nav(true, true, 500, 1));
+        assert!(should_throttle_pill_for_studio_nav(true, true, 500, 2));
+        assert!(!should_throttle_pill_for_studio_nav(true, true, 500, 3));
+        assert!(should_throttle_pill_for_studio_nav(true, false, 120, 1));
+        assert!(!should_throttle_pill_for_studio_nav(true, false, 300, 1));
     }
 }
