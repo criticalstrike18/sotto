@@ -3,8 +3,8 @@
 // Studio & Voice Pill Architecture matching whisper-flow-designs/interactive-preview.html
 
 use sotto_desktop::{
-    app_icon, app_logic, audio, config, db, hotkey, inject, media, router, startup, tray,
-    ApiKeyItem, FloatingPillWindow, HistoryItem, LanguageItem, StudioWindow,
+    app_icon, app_logic, audio, config, db, hotkey, inject, media, router, startup, telemetry,
+    tray, ApiKeyItem, FloatingPillWindow, HistoryItem, LanguageItem, LocalModelItem, StudioWindow,
 };
 use sotto_desktop::db::{AsyncHistoryQueue, get_process_info_for_hwnd};
 
@@ -40,6 +40,119 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const IPC_ADDR: &str = "127.0.0.1:49281";
+
+static LOCAL_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
+static LOCAL_PREWARM_RUNNING: AtomicBool = AtomicBool::new(false);
+static LOCAL_SETUP_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+fn estimated_model_vram_mb(precision: router::local_catalog::PrecisionTier) -> f64 {
+    match precision {
+        router::local_catalog::PrecisionTier::Int8 => 850.0,
+        router::local_catalog::PrecisionTier::Fp16 => 1450.0,
+        router::local_catalog::PrecisionTier::Fp32 => 2400.0,
+    }
+}
+
+/// Silently warms the configured local model in the background when GPU VRAM is
+/// plentiful, so dictation starts with zero stall while yielding whenever other GPU workloads run.
+fn spawn_local_prewarm_if_needed(
+    transcriber: router::SharedTranscriber,
+    engine_state: Arc<AtomicU8>,
+    reason: &'static str,
+) {
+    if engine_state.load(Ordering::SeqCst) != 0 || LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    let snapshot = transcriber.lock().ok().and_then(|t| {
+        if !t.is_local() || t.local_engine().is_loaded() || !t.has_usable_key() {
+            return None;
+        }
+        let (model_id, prec, backend) = t.local_selection();
+        if model_id.is_empty() {
+            return None;
+        }
+        Some((
+            model_id.to_string(),
+            prec,
+            backend,
+            t.local_engine().clone(),
+        ))
+    });
+    let Some((model_id, prec, backend, engine)) = snapshot else {
+        return;
+    };
+    if LOCAL_PREWARM_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                LOCAL_PREWARM_RUNNING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetFlag;
+
+        if engine_state.load(Ordering::SeqCst) != 0 || LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+            return;
+        }
+        if backend != router::local_catalog::ExecutionBackend::Cpu {
+            let gpu = router::hardware::sample_gpu_live_metrics();
+            if !router::hardware::has_gpu_headroom_for_preload(&gpu, estimated_model_vram_mb(prec)) {
+                println!(
+                    "[Local STT] Skipping background pre-warm ({}): GPU VRAM currently busy ({:?}/{:?} MB).",
+                    reason, gpu.vram_used_mb, gpu.vram_total_mb
+                );
+                return;
+            }
+        }
+
+        let started = Instant::now();
+        let res = engine.warmup_and_load(&model_id, prec, backend, None);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match res {
+            Ok(active_backend) => {
+                println!(
+                    "[Local STT] Background pre-warm ready ({}, {} / {} / {}) in {}ms",
+                    reason,
+                    model_id,
+                    prec.label(),
+                    active_backend.short_label(),
+                    duration_ms
+                );
+                telemetry::record_event(
+                    "local_background_warmup",
+                    serde_json::json!({
+                        "reason": reason,
+                        "model": model_id,
+                        "precision": prec.id(),
+                        "backend": active_backend.short_label(),
+                        "duration_ms": duration_ms,
+                        "ok": true,
+                    }),
+                );
+            }
+            Err(e) => {
+                eprintln!("[Local STT] Background pre-warm failed ({}): {}", reason, e);
+                telemetry::record_event(
+                    "local_background_warmup",
+                    serde_json::json!({
+                        "reason": reason,
+                        "model": model_id,
+                        "precision": prec.id(),
+                        "duration_ms": duration_ms,
+                        "ok": false,
+                        "error": e,
+                    }),
+                );
+            }
+        }
+    });
+}
 
 // Thread-local storage for StudioWindow on the UI main thread.
 // Ensures lazy zero-allocation startup and safe single-threaded UI execution.
@@ -110,6 +223,7 @@ fn drop_studio_instance(studio_visible: &Arc<AtomicBool>) {
     });
     studio_visible.store(false, Ordering::SeqCst);
     trim_working_set();
+    telemetry::record_event("studio_closed", serde_json::json!({}));
 }
 
 /// Returns `(phys_w, logical_h, scale, realized)` using Studio's default 1040x840
@@ -1225,14 +1339,19 @@ fn sync_provider_ui(
     let groq_idx = groq_models.iter().position(|m| m == &groq_model).unwrap_or(0) as i32;
     let gemini_idx = gemini_models.iter().position(|m| m == &gemini_model).unwrap_or(0) as i32;
 
-    let cfg = config::AppConfig::load();
+    let mut cfg = config::AppConfig::load();
     let active_model = if active == router::PROVIDER_GEMINI {
-        &gemini_model
+        gemini_model.clone()
+    } else if active == router::PROVIDER_LOCAL {
+        cfg.local_model_id.clone()
     } else {
-        &groq_model
+        groq_model.clone()
     };
-    let (effective_lang, display_lang, supports_multi) =
-        app_logic::normalize_language_for_model(&cfg.transcription_language, active_model);
+    let (effective_lang, display_lang, supports_multi) = app_logic::normalize_language_for_provider(
+        &active,
+        &cfg.transcription_language,
+        &active_model,
+    );
 
     let mid = router::OTHER_LANGUAGES.len() / 2;
     let col1_model = language_items_model(&router::OTHER_LANGUAGES[..mid]);
@@ -1248,7 +1367,7 @@ fn sync_provider_ui(
         s.set_gemini_model_index(gemini_idx);
         s.set_provider_chip_text(chip.clone().into());
 
-        s.set_transcription_language(effective_lang.into());
+        s.set_transcription_language(effective_lang.clone().into());
         s.set_model_supports_multilingual(supports_multi);
         s.set_selected_other_language_display(display_lang.into());
         s.set_other_languages_col1(col1_model);
@@ -1258,9 +1377,339 @@ fn sync_provider_ui(
         s.set_post_process_llm_provider(cfg.post_process_llm_provider.clone().into());
         s.set_post_process_llm_model(cfg.post_process_llm_model.clone().into());
         s.set_post_process_style(cfg.post_process_style);
+        cfg.transcription_language = effective_lang.clone();
+        sync_local_ui_state(&s, &mut cfg, Some(transcriber), false);
         refresh_key_pool_ui(&s, db, Some(transcriber));
         sync_studio_dimensions(&s, false);
     });
+}
+
+static ACTIVE_CAPTURE_MODE: AtomicU8 = AtomicU8::new(1);
+
+fn current_capture_mode_label() -> &'static str {
+    config::CaptureMode::from_i32(ACTIVE_CAPTURE_MODE.load(Ordering::Relaxed) as i32).label()
+}
+
+fn provider_metadata(
+    t: &router::Transcriber,
+) -> (String, String, Option<String>, Option<String>, String) {
+    let provider = t.active_provider().to_string();
+    let model = t.active_model().to_string();
+    let (precision, backend) = if provider == router::PROVIDER_LOCAL {
+        let (_, p, b) = t.local_selection();
+        (Some(p.id().to_string()), Some(b.short_label().to_string()))
+    } else {
+        (None, None)
+    };
+    (provider, model, precision, backend, t.language().to_string())
+}
+
+fn snapshot_provider_metadata() -> (String, String, Option<String>, Option<String>, String) {
+    SHARED_TRANSCRIBER
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|tr| tr.lock().ok().map(|t| provider_metadata(&t))))
+        .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string(), None, None, "en".to_string()))
+}
+
+static LAST_RECORDING_START_EPOCH_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LAST_RECORDING_START_SNAPSHOT: Mutex<Option<telemetry::ResourceSnapshot>> = Mutex::new(None);
+
+fn take_recording_start_telemetry() -> (Option<u128>, Option<telemetry::ResourceSnapshot>) {
+    let ms = LAST_RECORDING_START_EPOCH_MS.swap(0, Ordering::Relaxed);
+    let snap = LAST_RECORDING_START_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    ((ms > 0).then_some(ms as u128), snap)
+}
+
+fn clear_recording_start_telemetry() {
+    LAST_RECORDING_START_EPOCH_MS.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = LAST_RECORDING_START_SNAPSHOT.lock() {
+        *g = None;
+    }
+}
+
+fn build_run_step_trace(
+    rec_started_ms: Option<u128>,
+    rec_snap: Option<telemetry::ResourceSnapshot>,
+    captured_step_name: &str,
+    captured_detail: Option<serde_json::Value>,
+) -> telemetry::StepTrace {
+    if let (Some(ms), Some(snap)) = (rec_started_ms, rec_snap) {
+        let mut trace = telemetry::StepTrace::start_with_snapshot(
+            ms,
+            snap,
+            "recording_started",
+            None,
+        );
+        trace.mark(captured_step_name, captured_detail);
+        trace
+    } else {
+        telemetry::StepTrace::start(captured_step_name, captured_detail)
+    }
+}
+
+fn append_inference_steps(
+    trace: &mut telemetry::StepTrace,
+    transcriber: &router::Transcriber,
+    fallback_step: &str,
+    fallback_detail: Option<serde_json::Value>,
+) {
+    let steps = transcriber.take_local_run_steps();
+    if steps.is_empty() {
+        trace.mark(fallback_step, fallback_detail);
+    } else {
+        for st in steps {
+            trace.push_rebased(st);
+        }
+    }
+}
+
+fn trim_and_mark_run_end(trace: &mut telemetry::StepTrace) {
+    trim_working_set();
+    trace.mark("post_run_trimmed", None);
+}
+
+struct RunTelemetryArgs<'a> {
+    kind: &'a str,
+    status: &'a str,
+    transcriber: &'a router::Transcriber,
+    duration_ms: u32,
+    chunk_count: usize,
+    rms: Option<f32>,
+    peak: Option<f32>,
+    digital_gain: Option<f32>,
+    transcribe_ms: u64,
+    post_process_ms: u64,
+    inject_ms: u64,
+    total_ms: u64,
+    recording_started_ms: Option<u128>,
+    processing_started_ms: Option<u128>,
+    output_produced_ms: Option<u128>,
+    pp_opts: Option<&'a sotto_desktop::cleaner::PostProcessOptions>,
+    target_app: String,
+    target_exe: Option<String>,
+    raw_transcript: String,
+    final_transcript: String,
+    error: Option<String>,
+    wav_bytes: Option<Vec<u8>>,
+    steps: Vec<telemetry::TelemetryStepRecord>,
+}
+
+fn record_pipeline_run(args: RunTelemetryArgs<'_>) {
+    if !telemetry::is_enabled() {
+        return;
+    }
+    let (provider, model, precision, backend, language) = provider_metadata(args.transcriber);
+    let (post_process_mode, post_process_llm_used) = match args.pp_opts {
+        Some(opts) => {
+            let mode = if opts.llm_enabled || opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM {
+                "SmartLLM"
+            } else {
+                "LocalFast"
+            };
+            (mode.to_string(), opts.llm_enabled)
+        }
+        None => ("None".to_string(), false),
+    };
+    telemetry::record_run(telemetry::TelemetryRunRecord {
+        kind: args.kind.to_string(),
+        status: args.status.to_string(),
+        provider,
+        model,
+        precision,
+        backend,
+        language,
+        capture_mode: current_capture_mode_label().to_string(),
+        duration_ms: args.duration_ms,
+        chunk_count: args.chunk_count,
+        rms: args.rms,
+        peak: args.peak,
+        digital_gain: args.digital_gain,
+        transcribe_ms: args.transcribe_ms,
+        post_process_ms: args.post_process_ms,
+        inject_ms: args.inject_ms,
+        total_ms: args.total_ms,
+        recording_started_ms: args.recording_started_ms,
+        processing_started_ms: args.processing_started_ms,
+        output_produced_ms: args.output_produced_ms,
+        post_process_mode,
+        post_process_llm_used,
+        target_app: args.target_app,
+        target_exe: args.target_exe,
+        raw_transcript: args.raw_transcript,
+        final_transcript: args.final_transcript,
+        error: args.error,
+        wav_bytes: args.wav_bytes,
+        steps: args.steps,
+    });
+}
+
+/// Synchronizes hardware capabilities, language-ranked NVIDIA models, filtered
+/// INT8/FP16/FP32 weight options, and download/warmup readiness state into Studio.
+fn sync_local_ui_state(
+    s: &StudioWindow,
+    cfg: &mut config::AppConfig,
+    transcriber: Option<&router::SharedTranscriber>,
+    persist_changes: bool,
+) {
+    use router::hardware::detect_hardware_profile;
+    use router::language::language_display_name;
+    use router::local_catalog::{
+        coerce_model_and_precision, find_model, find_precision, ranked_models_for_language_and_hardware,
+        resolve_precision_for_hardware, LocalCompany, PrecisionTier,
+    };
+    use router::local_downloader::is_model_and_runtime_ready;
+
+    let hw = detect_hardware_profile();
+    let company = LocalCompany::Nvidia;
+    let lang = cfg.transcription_language.clone();
+    let lang_label = language_display_name(&lang).to_ascii_uppercase();
+
+    s.set_local_company("nvidia".into());
+    s.set_local_hardware_summary(hw.capability_summary.clone().into());
+    s.set_local_section_title(format!("NVIDIA MODELS · {}", lang_label).into());
+
+    let coerced = coerce_model_and_precision(&cfg.local_model_id, &cfg.local_precision, &lang, hw);
+    let (sel_model_id, sel_prec) = match coerced {
+        Some((m_id, p)) => {
+            let changed = cfg.local_model_id != m_id || cfg.local_precision != p.id();
+            if changed {
+                cfg.local_model_id = m_id.to_string();
+                cfg.local_precision = p.id().to_string();
+                if persist_changes {
+                    let _ = cfg.save();
+                }
+            }
+            (m_id.to_string(), p)
+        }
+        None => (String::new(), PrecisionTier::Int8),
+    };
+
+    s.set_local_selected_model_id(sel_model_id.clone().into());
+    s.set_local_selected_precision(sel_prec.id().into());
+
+    let ranked = ranked_models_for_language_and_hardware(company, &lang, hw);
+    let mut items: Vec<LocalModelItem> = Vec::with_capacity(ranked.len());
+    let mut sel_backend = hw.preferred_backend;
+    let mut sel_download_mb = 0u64;
+    let mut sel_ready = false;
+
+    for m in ranked {
+        let model_spec = find_model(&m.id);
+        let is_model_selected = m.id == sel_model_id;
+
+        let opt_for = |tier: PrecisionTier| -> (bool, String, bool, bool, u64) {
+            if let Some(opt) = m.available_precisions.iter().find(|o| o.precision == tier) {
+                let dl = model_spec
+                    .map(|ms| is_model_and_runtime_ready(ms, tier, opt.backend))
+                    .unwrap_or(false);
+                let is_sel = is_model_selected && sel_prec == tier;
+                (true, opt.badge.clone(), dl, is_sel, opt.download_mb)
+            } else {
+                (false, String::new(), false, false, 0)
+            }
+        };
+
+        let (has_int8, int8_badge, int8_dl, int8_sel, int8_mb) = opt_for(PrecisionTier::Int8);
+        let (has_fp16, fp16_badge, fp16_dl, fp16_sel, fp16_mb) = opt_for(PrecisionTier::Fp16);
+        let (has_fp32, fp32_badge, fp32_dl, fp32_sel, fp32_mb) = opt_for(PrecisionTier::Fp32);
+
+        if is_model_selected {
+            if let Some(opt) = m.available_precisions.iter().find(|o| o.precision == sel_prec) {
+                sel_backend = opt.backend;
+            }
+            match sel_prec {
+                PrecisionTier::Int8 => {
+                    sel_ready = int8_dl;
+                    sel_download_mb = int8_mb;
+                }
+                PrecisionTier::Fp16 => {
+                    sel_ready = fp16_dl;
+                    sel_download_mb = fp16_mb;
+                }
+                PrecisionTier::Fp32 => {
+                    sel_ready = fp32_dl;
+                    sel_download_mb = fp32_mb;
+                }
+            }
+        }
+
+        items.push(LocalModelItem {
+            id: m.id.into(),
+            display_name: m.display_name.into(),
+            rank_label: format!("#{}", m.rank).into(),
+            wer_label: m.wer_label.into(),
+            language_scope: m.language_scope_badge.into(),
+            param_summary: m.param_summary.into(),
+            selected: is_model_selected,
+            has_int8,
+            int8_badge: int8_badge.into(),
+            int8_downloaded: int8_dl,
+            int8_selected: int8_sel,
+            has_fp16,
+            fp16_badge: fp16_badge.into(),
+            fp16_downloaded: fp16_dl,
+            fp16_selected: fp16_sel,
+            has_fp32,
+            fp32_badge: fp32_badge.into(),
+            fp32_downloaded: fp32_dl,
+            fp32_selected: fp32_sel,
+        });
+    }
+
+    s.set_local_models(ModelRc::from(Rc::new(VecModel::from(items))));
+
+    if !LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+        s.set_local_downloading(false);
+    }
+
+    if !sel_model_id.is_empty() {
+        // Compute selected backend directly cleanly from catalog if not matched
+        if let Some(ms) = find_model(&sel_model_id) {
+            if let Some(ps) = find_precision(ms, sel_prec) {
+                if let Some(res) = resolve_precision_for_hardware(ps, hw) {
+                    sel_backend = res.backend;
+                    sel_download_mb = res.download_mb;
+                    sel_ready = is_model_and_runtime_ready(ms, sel_prec, sel_backend);
+                }
+            }
+        }
+
+        if sel_ready {
+            s.set_local_selected_ready(true);
+            s.set_local_action_label("Warm Up".into());
+            s.set_local_engine_badge(
+                format!("✓ Ready · {}", sel_backend.short_label()).into(),
+            );
+        } else {
+            s.set_local_selected_ready(false);
+            let total_label = router::local_catalog::format_compact_mb(sel_download_mb);
+            s.set_local_action_label(
+                format!("Download & Warm Up · {}", total_label).into(),
+            );
+            s.set_local_engine_badge("".into());
+        }
+
+        let tr_handle = transcriber.cloned().or_else(|| {
+            SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone())
+        });
+        if let Some(tr) = tr_handle {
+            if let Ok(mut t) = tr.lock() {
+                t.set_local_selection(sel_model_id, sel_prec, sel_backend);
+                if t.active_provider() == router::PROVIDER_LOCAL {
+                    s.set_provider_chip_text(t.chip_text().into());
+                }
+            }
+        }
+    } else {
+        s.set_local_selected_ready(false);
+        s.set_local_action_label("Language not supported locally".into());
+        s.set_local_engine_badge("".into());
+    }
 }
 
 /// Fetches fresh model lists for providers that have keys, caches them in SQLite,
@@ -2339,6 +2788,7 @@ fn wire_studio_window(
 
     // 8b. Providers tab: select / save / test / model stepping / key visibility
     let s_weak_prov_sel = s_weak.clone();
+    let engine_state_ps = Arc::clone(engine_state);
     studio.on_select_provider(move |id| {
         let pid = id.as_str().to_string();
         if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
@@ -2362,31 +2812,50 @@ fn wire_studio_window(
             s.set_provider_id(pid.clone().into());
             let model_name = if pid == router::PROVIDER_GEMINI {
                 model_at(&s.get_gemini_models(), s.get_gemini_model_index(), router::DEFAULT_GEMINI_MODEL)
+            } else if pid == router::PROVIDER_LOCAL {
+                s.get_local_selected_model_id().as_str().to_string()
             } else {
                 model_at(&s.get_groq_models(), s.get_groq_model_index(), router::DEFAULT_GROQ_MODEL)
             };
-            let is_en_only = router::is_english_only_model(&model_name);
-            s.set_model_supports_multilingual(!is_en_only);
-            if is_en_only {
-                let current_lang = s.get_transcription_language().as_str().to_string();
-                if current_lang != "en" {
-                    s.set_transcription_language("en".into());
-                    s.set_selected_other_language_display("More Languages".into());
-                    s.set_language_dropdown_open(false);
-                    if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
-                        if let Some(ref tr) = *shared {
-                            if let Ok(mut t) = tr.lock() {
-                                t.set_language("en");
-                            }
+            let current_lang = s.get_transcription_language().as_str().to_string();
+            let (final_lang, display, supports_multi) =
+                app_logic::normalize_language_for_provider(&pid, &current_lang, &model_name);
+            s.set_model_supports_multilingual(supports_multi);
+            if !supports_multi && current_lang != "en" {
+                s.set_transcription_language(final_lang.clone().into());
+                s.set_selected_other_language_display(display.into());
+                s.set_language_dropdown_open(false);
+                if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+                    if let Some(ref tr) = *shared {
+                        if let Ok(mut t) = tr.lock() {
+                            t.set_language(&final_lang);
                         }
                     }
-                    let mut cfg = config::AppConfig::load();
-                    cfg.transcription_language = "en".to_string();
-                    let _ = cfg.save();
+                }
+                let mut cfg2 = config::AppConfig::load();
+                cfg2.transcription_language = final_lang;
+                let _ = cfg2.save();
+            }
+            if pid == router::PROVIDER_LOCAL {
+                let mut cfg2 = config::AppConfig::load();
+                sync_local_ui_state(&s, &mut cfg2, None, true);
+                if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
+                    spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_ps), "provider_selected");
                 }
             }
             wake_scroll_driver();
         }
+        let (_, model, precision, backend, lang) = snapshot_provider_metadata();
+        telemetry::record_event(
+            "provider_selected",
+            serde_json::json!({
+                "provider": pid,
+                "model": model,
+                "precision": precision,
+                "backend": backend,
+                "language": lang,
+            }),
+        );
         println!("[Providers] Active provider selected: {}", pid);
         let _ = std::io::stdout().flush();
     });
@@ -2405,23 +2874,38 @@ fn wire_studio_window(
 
             let active = s.get_provider_id().as_str().to_string();
             let raw_lang = s.get_transcription_language().as_str().to_string();
-            let active_model = if active == router::PROVIDER_GEMINI { &mmodel } else { &gmodel };
-            let is_en_only = router::is_english_only_model(active_model);
-            s.set_model_supports_multilingual(!is_en_only);
-            let lang = if is_en_only { "en".to_string() } else { raw_lang };
-            if is_en_only {
-                s.set_transcription_language("en".into());
-                s.set_selected_other_language_display("More Languages".into());
+            let active_model = if active == router::PROVIDER_GEMINI {
+                mmodel.clone()
+            } else if active == router::PROVIDER_LOCAL {
+                s.get_local_selected_model_id().as_str().to_string()
+            } else {
+                gmodel.clone()
+            };
+            let (lang, display, supports_multi) =
+                app_logic::normalize_language_for_provider(&active, &raw_lang, &active_model);
+            s.set_model_supports_multilingual(supports_multi);
+            if lang != raw_lang {
+                s.set_transcription_language(lang.clone().into());
+                s.set_selected_other_language_display(display.into());
                 s.set_language_dropdown_open(false);
             }
 
-            // Rebuild the live dispatcher preserving full multi-key rotation pools if idle.
+            let mut cfg = config::AppConfig::load();
+            cfg.active_provider = active.clone();
+            cfg.transcription_language = lang.clone();
+            sync_local_ui_state(&s, &mut cfg, None, false);
+
+            // Rebuild the live dispatcher preserving full multi-key rotation pools and local engine if idle.
             if engine_state_sp.load(Ordering::SeqCst) == 0 {
                 if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
                     if let Some(ref tr) = *shared {
                         let groq_keys = load_provider_key_pool(db, router::PROVIDER_GROQ);
                         let gemini_keys = load_provider_key_pool(db, router::PROVIDER_GEMINI);
                         let chip = if let Ok(mut t) = tr.lock() {
+                            let (prev_lmodel, prev_lprec, prev_lback, prev_engine) = {
+                                let (m, p, b) = t.local_selection();
+                                (m.to_string(), p, b, t.local_engine().clone())
+                            };
                             *t = router::Transcriber::with_key_pools(
                                 &active,
                                 groq_keys,
@@ -2429,7 +2913,11 @@ fn wire_studio_window(
                                 gemini_keys,
                                 Some(mmodel.clone()),
                                 &lang,
-                            );
+                            )
+                            .with_local_engine(prev_engine);
+                            if !prev_lmodel.is_empty() {
+                                t.set_local_selection(prev_lmodel, prev_lprec, prev_lback);
+                            }
                             Some(t.chip_text())
                         } else {
                             None
@@ -2442,13 +2930,10 @@ fn wire_studio_window(
             }
             refresh_key_pool_ui(&s, db, None);
 
-            let mut cfg = config::AppConfig::load();
-            cfg.active_provider = active;
-            cfg.transcription_language = lang;
             if let Err(e) = cfg.save() {
                 eprintln!("[Config Error] Failed to persist provider: {}", e);
             } else {
-                println!("[Providers] Active provider & models saved; encrypted keys loaded from local SQLite store.");
+                println!("[Providers] Active provider & models saved.");
             }
             s.set_provider_save_feedback(true);
             let s_timer = s.as_weak();
@@ -2467,6 +2952,67 @@ fn wire_studio_window(
         if let Some(s) = s_weak_prov_test.upgrade() {
             let db = hq_prov_test.db();
             let active = s.get_provider_id().as_str().to_string();
+            if active == router::PROVIDER_LOCAL {
+                let (model_id, prec, backend, engine) = SHARED_TRANSCRIBER
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .and_then(|tr| {
+                        tr.lock().ok().map(|t| {
+                            let (m, p, b) = t.local_selection();
+                            (m.to_string(), p, b, t.local_engine().clone())
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        let hw = router::hardware::detect_hardware_profile();
+                        (
+                            s.get_local_selected_model_id().as_str().to_string(),
+                            router::local_catalog::PrecisionTier::from_id(
+                                s.get_local_selected_precision().as_str(),
+                            )
+                            .unwrap_or(router::local_catalog::PrecisionTier::Int8),
+                            hw.preferred_backend,
+                            router::local_engine::LocalSttEngine::new(),
+                        )
+                    });
+                let ready = router::local_catalog::find_model(&model_id)
+                    .map(|ms| router::local_downloader::is_model_and_runtime_ready(ms, prec, backend))
+                    .unwrap_or(false);
+                if !ready {
+                    s.set_provider_status("Download & warm up a local model above first, then Test.".into());
+                    s.set_provider_status_ok(false);
+                    return;
+                }
+                s.set_provider_testing(true);
+                s.set_provider_status("".into());
+                let s_cb = s_weak_prov_test.clone();
+                std::thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let res = engine.warmup_and_load(&model_id, prec, backend, None);
+                    let elapsed_ms = t0.elapsed().as_millis();
+                    let (ok, msg) = match res {
+                        Ok(b) => (
+                            true,
+                            format!(
+                                "✓ Local {} ({} · {}) warmed & ready in {}ms.",
+                                model_id,
+                                prec.label(),
+                                b.short_label(),
+                                elapsed_ms
+                            ),
+                        ),
+                        Err(e) => (false, format!("✗ Local engine test failed: {}", e)),
+                    };
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(s2) = s_cb.upgrade() {
+                            s2.set_provider_testing(false);
+                            s2.set_provider_status(msg.into());
+                            s2.set_provider_status_ok(ok);
+                        }
+                    });
+                });
+                return;
+            }
             let (stored_key, _) = provider_credentials(db, &active);
             let pending_key = if active == router::PROVIDER_GEMINI {
                 let draft = s.get_gemini_new_key().as_str().trim().to_string();
@@ -2597,11 +3143,13 @@ fn wire_studio_window(
             let active = s.get_provider_id().as_str().to_string();
             let active_model = if active == router::PROVIDER_GEMINI {
                 model_at(&s.get_gemini_models(), s.get_gemini_model_index(), router::DEFAULT_GEMINI_MODEL)
+            } else if active == router::PROVIDER_LOCAL {
+                s.get_local_selected_model_id().as_str().to_string()
             } else {
                 model_at(&s.get_groq_models(), s.get_groq_model_index(), router::DEFAULT_GROQ_MODEL)
             };
             let (final_lang, display, supports_multi) =
-                app_logic::normalize_language_for_model(&lang, &active_model);
+                app_logic::normalize_language_for_provider(&active, &lang, &active_model);
             s.set_model_supports_multilingual(supports_multi);
             s.set_transcription_language(final_lang.clone().into());
             s.set_language_dropdown_open(false);
@@ -2616,10 +3164,21 @@ fn wire_studio_window(
                 }
             }
 
-            // Persist to config
+            // Persist to config & re-rank/coerce local models for the new language
             let mut cfg = config::AppConfig::load();
             cfg.transcription_language = final_lang.clone();
             let _ = cfg.save();
+            sync_local_ui_state(&s, &mut cfg, None, true);
+            telemetry::record_event(
+                "language_selected",
+                serde_json::json!({
+                    "requested": lang,
+                    "effective": final_lang,
+                    "provider": active,
+                    "local_model": cfg.local_model_id,
+                    "local_precision": cfg.local_precision,
+                }),
+            );
             println!("[Language] Transcription language set to: {}", final_lang);
             let _ = std::io::stdout().flush();
             wake_scroll_driver();
@@ -2675,6 +3234,10 @@ fn wire_studio_window(
                     println!("[Language] Model '{}' is English-only. Reset language to English.", model_name);
                 }
             }
+            telemetry::record_event(
+                "provider_model_changed",
+                serde_json::json!({ "provider": prov, "model": model_name }),
+            );
             wake_scroll_driver();
         }
     });
@@ -2698,6 +3261,274 @@ fn wire_studio_window(
         }
     });
 
+    // Local Model callbacks (Company selection, Precision variant selection, Download+Warmup, Cancel, Delete)
+    let s_weak_lc = s_weak.clone();
+    studio.on_select_local_company(move |company| {
+        if let Some(s) = s_weak_lc.upgrade() {
+            let mut cfg = config::AppConfig::load();
+            cfg.local_company = company.as_str().to_string();
+            let _ = cfg.save();
+            sync_local_ui_state(&s, &mut cfg, None, true);
+            telemetry::record_event(
+                "local_company_selected",
+                serde_json::json!({ "company": cfg.local_company }),
+            );
+            wake_scroll_driver();
+        }
+    });
+
+    let s_weak_lv = s_weak.clone();
+    studio.on_select_local_variant(move |model_id, precision_id| {
+        if let Some(s) = s_weak_lv.upgrade() {
+            let mut cfg = config::AppConfig::load();
+            cfg.local_model_id = model_id.as_str().to_string();
+            cfg.local_precision = precision_id.as_str().to_string();
+            let _ = cfg.save();
+            sync_local_ui_state(&s, &mut cfg, None, true);
+            telemetry::record_event(
+                "local_variant_selected",
+                serde_json::json!({
+                    "model": model_id.as_str(),
+                    "precision": precision_id.as_str(),
+                }),
+            );
+            s.set_provider_status("".into());
+            wake_scroll_driver();
+        }
+    });
+
+    studio.on_cancel_local_setup(move || {
+        telemetry::record_event("local_setup_cancelled", serde_json::json!({}));
+        if let Ok(guard) = LOCAL_SETUP_CANCEL.lock() {
+            if let Some(ref flag) = *guard {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+
+    let s_weak_ldel = s_weak.clone();
+    studio.on_delete_local_model(move || {
+        if let Some(s) = s_weak_ldel.upgrade() {
+            let model_id = s.get_local_selected_model_id().as_str().to_string();
+            let prec_id = s.get_local_selected_precision().as_str().to_string();
+            if let Some(prec) = router::local_catalog::PrecisionTier::from_id(&prec_id) {
+                if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+                    if let Some(ref tr) = *shared {
+                        if let Ok(t) = tr.lock() {
+                            if t.local_engine().loaded_summary().map(|(m, p, _)| m == model_id && p == prec).unwrap_or(false) {
+                                t.local_engine().unload_now();
+                            }
+                        }
+                    }
+                }
+                match router::local_downloader::delete_model_weights(&model_id, prec) {
+                    Ok(()) => {
+                        telemetry::record_event(
+                            "local_model_deleted",
+                            serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": true }),
+                        );
+                        let mut cfg = config::AppConfig::load();
+                        sync_local_ui_state(&s, &mut cfg, None, false);
+                        s.set_provider_status(
+                            format!("Deleted {} ({}) weights from disk.", model_id, prec.label()).into(),
+                        );
+                        s.set_provider_status_ok(true);
+                    }
+                    Err(e) => {
+                        telemetry::record_event(
+                            "local_model_deleted",
+                            serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": false, "error": e }),
+                        );
+                        s.set_provider_status(format!("Failed deleting weights: {}", e).into());
+                        s.set_provider_status_ok(false);
+                    }
+                }
+            }
+            wake_scroll_driver();
+        }
+    });
+
+    let s_weak_ls = s_weak.clone();
+    studio.on_start_local_setup(move || {
+        if LOCAL_SETUP_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let Some(s) = s_weak_ls.upgrade() else {
+            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
+            return;
+        };
+        let model_id = s.get_local_selected_model_id().as_str().to_string();
+        let prec_id = s.get_local_selected_precision().as_str().to_string();
+        let Some(model_spec) = router::local_catalog::find_model(&model_id) else {
+            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
+            return;
+        };
+        let Some(prec) = router::local_catalog::PrecisionTier::from_id(&prec_id) else {
+            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
+            return;
+        };
+        let Some(prec_spec) = router::local_catalog::find_precision(model_spec, prec) else {
+            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
+            return;
+        };
+        let hw = router::hardware::detect_hardware_profile();
+        let Some(resolved) = router::local_catalog::resolve_precision_for_hardware(prec_spec, hw) else {
+            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
+            return;
+        };
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
+            *guard = Some(Arc::clone(&cancel_flag));
+        }
+
+        s.set_local_downloading(true);
+        s.set_local_progress_pct(0.0);
+        s.set_local_progress_pct_label("0%".into());
+        s.set_local_progress_text("Preparing runtime & model download...".into());
+        s.set_provider_status("".into());
+        wake_scroll_driver();
+
+        let local_engine = SHARED_TRANSCRIBER
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|tr| tr.lock().ok().map(|t| t.local_engine().clone()))
+            .unwrap_or_else(router::local_engine::LocalSttEngine::new);
+
+        let s_bg = s_weak_ls.clone();
+        let target_backend = resolved.backend;
+        let setup_started = Instant::now();
+        telemetry::record_event(
+            "local_setup_started",
+            serde_json::json!({
+                "model": model_spec.id,
+                "precision": prec.id(),
+                "backend": target_backend.short_label(),
+                "download_mb": resolved.download_mb,
+            }),
+        );
+
+        std::thread::spawn(move || {
+            let s_prog = s_bg.clone();
+            let cb: router::local_downloader::SetupProgressCallback = Arc::new(move |prog| {
+                let s_ui = s_prog.clone();
+                let pct_f = (prog.percent.min(100) as f32) / 100.0;
+                let pct_lbl = format!("{}%", prog.percent.min(100));
+                let stage = prog.stage;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(s2) = s_ui.upgrade() {
+                        s2.set_local_progress_pct(pct_f);
+                        s2.set_local_progress_pct_label(pct_lbl.into());
+                        s2.set_local_progress_text(stage.into());
+                    }
+                });
+            });
+
+            let result: Result<router::local_catalog::ExecutionBackend, String> = (|| {
+                let rt = router::shared_runtime()?;
+                let installed_backend = rt.block_on(router::local_downloader::download_runtime_and_model(
+                    model_spec,
+                    prec_spec,
+                    target_backend,
+                    Arc::clone(&cancel_flag),
+                    Arc::clone(&cb),
+                ))?;
+                local_engine.warmup_and_load(
+                    model_spec.id,
+                    prec,
+                    installed_backend,
+                    Some(cb),
+                )
+            })();
+
+            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
+            if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
+                *guard = None;
+            }
+
+            let elapsed_ms = setup_started.elapsed().as_millis() as u64;
+            let warmup_steps = local_engine.take_last_warmup_steps();
+            match &result {
+                Ok(active_backend) => {
+                    telemetry::record_event(
+                        "local_setup_finished",
+                        serde_json::json!({
+                            "model": model_spec.id,
+                            "precision": prec.id(),
+                            "backend": active_backend.short_label(),
+                            "duration_ms": elapsed_ms,
+                            "ok": true,
+                            "warmup_steps": warmup_steps,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    telemetry::record_event(
+                        "local_setup_finished",
+                        serde_json::json!({
+                            "model": model_spec.id,
+                            "precision": prec.id(),
+                            "backend": target_backend.short_label(),
+                            "duration_ms": elapsed_ms,
+                            "ok": false,
+                            "error": e,
+                            "warmup_steps": warmup_steps,
+                        }),
+                    );
+                }
+            }
+
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(s2) = s_bg.upgrade() {
+                    s2.set_local_downloading(false);
+                    match result {
+                        Ok(active_backend) => {
+                            let mut cfg = config::AppConfig::load();
+                            cfg.active_provider = router::PROVIDER_LOCAL.to_string();
+                            cfg.local_model_id = model_spec.id.to_string();
+                            cfg.local_precision = prec.id().to_string();
+                            let _ = cfg.save();
+
+                            if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+                                if let Some(ref tr) = *shared {
+                                    if let Ok(mut t) = tr.lock() {
+                                        t.set_active_provider(router::PROVIDER_LOCAL);
+                                        t.set_local_selection(model_spec.id.to_string(), prec, active_backend);
+                                        s2.set_provider_chip_text(t.chip_text().into());
+                                    }
+                                }
+                            }
+                            s2.set_provider_id(router::PROVIDER_LOCAL.into());
+                            s2.set_model_supports_multilingual(true);
+                            sync_local_ui_state(&s2, &mut cfg, None, false);
+                            s2.set_provider_status(
+                                format!(
+                                    "✓ {} ({} · {}) downloaded, warmed up & active!",
+                                    model_spec.display_name,
+                                    prec.label(),
+                                    active_backend.short_label()
+                                )
+                                .into(),
+                            );
+                            s2.set_provider_status_ok(true);
+                        }
+                        Err(e) => {
+                            let mut cfg = config::AppConfig::load();
+                            sync_local_ui_state(&s2, &mut cfg, None, false);
+                            s2.set_provider_status(format!("✗ Local setup error: {}", e).into());
+                            s2.set_provider_status_ok(false);
+                        }
+                    }
+                    wake_scroll_driver();
+                }
+            });
+        });
+    });
+
     let s_weak_pp_toggle = s_weak.clone();
     studio.on_toggle_post_process_llm(move || {
         if let Some(s) = s_weak_pp_toggle.upgrade() {
@@ -2717,6 +3548,14 @@ fn wire_studio_window(
             if let Err(e) = cfg.save() {
                 eprintln!("[Config Error] Failed to persist post_process_llm_enabled: {}", e);
             }
+            telemetry::record_event(
+                "llm_post_process_toggled",
+                serde_json::json!({
+                    "enabled": next,
+                    "provider": cfg.post_process_llm_provider,
+                    "model": cfg.post_process_llm_model,
+                }),
+            );
             println!("[PostProcess LLM] Toggle changed to: {}", next);
             wake_scroll_driver();
         }
@@ -2803,8 +3642,18 @@ fn wire_studio_window(
                 media_pause_enabled: studio.get_media_pause_enabled(),
             };
             snap.apply_to(&mut cfg);
+            ACTIVE_CAPTURE_MODE.store(cfg.capture_mode.as_i32() as u8, Ordering::Relaxed);
             audio::chime::set_enabled(cfg.chimes_enabled);
             media::set_enabled(cfg.media_pause_enabled);
+            telemetry::record_event(
+                "preset_saved",
+                serde_json::json!({
+                    "capture_mode": cfg.capture_mode.label(),
+                    "trigger_mode": cfg.trigger_mode,
+                    "chimes_enabled": cfg.chimes_enabled,
+                    "media_pause_enabled": cfg.media_pause_enabled,
+                }),
+            );
 
             // Apply the capture strategy on the audio control worker so WASAPI
             // setup/teardown never blocks the Slint UI thread.
@@ -3062,6 +3911,7 @@ fn toggle_studio_window(
             wake_scroll_driver();
             studio_visible.store(true, Ordering::SeqCst);
             wake_pill_anim_timer();
+            telemetry::record_event("studio_opened", serde_json::json!({}));
             println!("[Studio Action] Studio Suite shown & focused");
         }
         let _ = std::io::stdout().flush();
@@ -3162,6 +4012,9 @@ fn spawn_audio_ctrl_worker(
                             eprintln!("[LongForm] No transcriber snapshot; long takes will not be chunked");
                         }
 
+                        if let Ok(mut g) = LAST_RECORDING_START_SNAPSHOT.lock() {
+                            *g = Some(telemetry::capture_resource_snapshot());
+                        }
                         audio::chime::play_start();
                     }
                     AudioCtrlCmd::Cancel { play_stop_chime } => {
@@ -3180,6 +4033,7 @@ fn spawn_audio_ctrl_worker(
                             audio::chime::play_stop();
                         }
                         media::resume_immediately();
+                        trim_working_set();
                     }
                     AudioCtrlCmd::Stop {
                         my_gen,
@@ -3205,6 +4059,7 @@ fn spawn_audio_ctrl_worker(
                                 active_capture = false;
                             }
                             media::resume_immediately();
+                            trim_working_set();
                             continue;
                         }
 
@@ -3228,7 +4083,9 @@ fn spawn_audio_ctrl_worker(
                         let payload_opt = match session_finish {
                             Some(sotto_desktop::long_form::LongFormFinish::Chunked(resolution)) => {
                                 if dictation_gen.load(Ordering::SeqCst) != my_gen {
+                                    drop(resolution);
                                     media::resume_immediately();
+                                    trim_working_set();
                                     continue;
                                 }
                                 let transcriber_snapshot = match transcriber.lock() {
@@ -3274,7 +4131,9 @@ fn spawn_audio_ctrl_worker(
                         };
 
                         if dictation_gen.load(Ordering::SeqCst) != my_gen {
+                            drop(payload_opt);
                             media::resume_immediately();
+                            trim_working_set();
                             continue;
                         }
 
@@ -3366,20 +4225,56 @@ fn dispatch_single_upload(
             let safety_async = safety_net;
             let processor_async = post_processor;
             let dict_gen_async = dictation_gen;
+            let duration_ms = payload.duration_ms;
+            let audio_rms = Some(payload.rms);
+            let audio_peak = Some(payload.peak);
+            let audio_gain = Some(payload.digital_gain);
+            let audio_for_telemetry = if telemetry::is_enabled() {
+                Some(payload.wav_bytes.clone())
+            } else {
+                None
+            };
+            let wav_bytes_len = payload.wav_bytes.len();
+            let (recording_started_ms, recording_start_snap) = take_recording_start_telemetry();
 
             std::thread::spawn(move || {
                 if dict_gen_async.load(Ordering::SeqCst) != my_gen {
                     println!("[Pipeline] Transcription aborted: cancelled by user");
+                    trim_working_set();
                     return;
                 }
-                match shared_tokio()
-                    .block_on(transcriber_snapshot.transcribe_with_prompt(payload.wav_bytes, None))
-                {
+                let run_started = Instant::now();
+                let mut trace = build_run_step_trace(
+                    recording_started_ms,
+                    recording_start_snap,
+                    "single_audio_captured",
+                    Some(serde_json::json!({
+                        "duration_ms": duration_ms,
+                        "wav_bytes": wav_bytes_len,
+                        "rms": audio_rms,
+                        "peak": audio_peak,
+                        "digital_gain": audio_gain,
+                    })),
+                );
+                let processing_started_ms = Some(telemetry::now_unix_ms());
+                match shared_tokio().block_on(transcriber_snapshot.transcribe_samples_or_wav(
+                    payload.wav_bytes,
+                    payload.samples_f32,
+                    None,
+                )) {
                     Ok(res) => {
+                        let output_produced_ms = Some(telemetry::now_unix_ms());
                         if dict_gen_async.load(Ordering::SeqCst) != my_gen {
                             println!("[Pipeline] Transcription completed but aborted by cancel trigger");
+                            trim_working_set();
                             return;
                         }
+                        append_inference_steps(
+                            &mut trace,
+                            &transcriber_snapshot,
+                            "transcribe_done",
+                            Some(serde_json::json!({ "latency_ms": res.latency_ms })),
+                        );
                         println!(
                             "[Transcribe Pipeline] Raw Transcript: \"{}\" in {}ms",
                             res.text, res.latency_ms
@@ -3387,30 +4282,66 @@ fn dispatch_single_upload(
                         safety_async.clear();
 
                         let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
-                        let cleaned_text = if processor_async.get_options().llm_enabled
-                            || processor_async.get_options().mode
-                                == sotto_desktop::cleaner::PostProcessMode::SmartLLM
+                        let pp_opts = processor_async.get_options();
+                        let pp_started = Instant::now();
+                        let cleaned_text = if pp_opts.llm_enabled
+                            || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
                         {
                             shared_tokio().block_on(processor_async.process_async_with_duration(
                                 &res.text,
                                 Some(&app_name),
                                 groq_for_llm.as_ref(),
                                 gemini_for_llm.as_ref(),
-                                Some(payload.duration_ms),
+                                Some(duration_ms),
                             ))
                         } else {
                             processor_async.process_local_with_duration(
                                 &res.text,
                                 Some(&app_name),
-                                Some(payload.duration_ms),
+                                Some(duration_ms),
                             )
                         };
+                        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+                        trace.mark(
+                            "post_process_done",
+                            Some(serde_json::json!({
+                                "post_process_ms": post_process_ms,
+                                "empty": cleaned_text.is_empty(),
+                            })),
+                        );
 
                         if cleaned_text.is_empty() {
                             println!(
                                 "[Cleaner] Dropped hallucinated or empty transcript: {:?}",
                                 res.text
                             );
+                            trim_and_mark_run_end(&mut trace);
+                            let (steps, _) = trace.into_steps_and_summary();
+                            record_pipeline_run(RunTelemetryArgs {
+                                kind: "single",
+                                status: "empty_filtered",
+                                transcriber: &transcriber_snapshot,
+                                duration_ms,
+                                chunk_count: 1,
+                                rms: audio_rms,
+                                peak: audio_peak,
+                                digital_gain: audio_gain,
+                                transcribe_ms: res.latency_ms as u64,
+                                post_process_ms,
+                                inject_ms: 0,
+                                total_ms: run_started.elapsed().as_millis() as u64,
+                                recording_started_ms,
+                                processing_started_ms,
+                                output_produced_ms,
+                                pp_opts: Some(&pp_opts),
+                                target_app: app_name,
+                                target_exe: exe_path,
+                                raw_transcript: res.text,
+                                final_transcript: String::new(),
+                                error: None,
+                                wav_bytes: audio_for_telemetry,
+                                steps,
+                            });
                             engine_async.store(0, Ordering::SeqCst);
                             sync_hotkey_recording(false);
                             media::resume_after_dictation();
@@ -3437,17 +4368,57 @@ fn dispatch_single_upload(
                             println!("[Pipeline] Text injection aborted by cancel trigger");
                             return;
                         }
-                        if let Err(e) = inject::inject_text_with_target(&cleaned_text, target_hwnd) {
-                            eprintln!("[Inject Error] Failed to inject text: {}", e);
-                        }
+                        let inject_started = Instant::now();
+                        let inject_err = inject::inject_text_with_target(&cleaned_text, target_hwnd)
+                            .err()
+                            .map(|e| {
+                                eprintln!("[Inject Error] Failed to inject text: {}", e);
+                                e
+                            });
+                        let inject_ms = inject_started.elapsed().as_millis() as u64;
+                        trace.mark(
+                            "inject_done",
+                            Some(serde_json::json!({
+                                "inject_ms": inject_ms,
+                                "ok": inject_err.is_none(),
+                            })),
+                        );
 
                         media::resume_after_dictation();
+                        trim_and_mark_run_end(&mut trace);
+                        let (steps, _) = trace.into_steps_and_summary();
+
+                        record_pipeline_run(RunTelemetryArgs {
+                            kind: "single",
+                            status: "success",
+                            transcriber: &transcriber_snapshot,
+                            duration_ms,
+                            chunk_count: 1,
+                            rms: audio_rms,
+                            peak: audio_peak,
+                            digital_gain: audio_gain,
+                            transcribe_ms: res.latency_ms as u64,
+                            post_process_ms,
+                            inject_ms,
+                            total_ms: run_started.elapsed().as_millis() as u64,
+                            recording_started_ms,
+                            processing_started_ms,
+                            output_produced_ms,
+                            pp_opts: Some(&pp_opts),
+                            target_app: app_name.clone(),
+                            target_exe: exe_path.clone(),
+                            raw_transcript: res.text,
+                            final_transcript: cleaned_text.clone(),
+                            error: inject_err,
+                            wav_bytes: audio_for_telemetry,
+                            steps,
+                        });
 
                         let _ = app_icon::prewarm_app_icon(&app_name, exe_path.as_deref());
                         let exe_path_clone = exe_path.clone();
                         history_async.enqueue_insert(
                             cleaned_text.clone(),
-                            payload.duration_ms as i32,
+                            duration_ms as i32,
                             app_name,
                             move |rec| {
                                 let exe_path_ui = exe_path_clone.clone();
@@ -3473,6 +4444,41 @@ fn dispatch_single_upload(
                     }
                     Err(e) => {
                         eprintln!("[Transcribe Pipeline Error] {}", e);
+                        append_inference_steps(
+                            &mut trace,
+                            &transcriber_snapshot,
+                            "transcribe_error",
+                            Some(serde_json::json!({ "error": &e })),
+                        );
+                        trim_and_mark_run_end(&mut trace);
+                        let (steps, _) = trace.into_steps_and_summary();
+                        let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+                        let pp_opts = processor_async.get_options();
+                        record_pipeline_run(RunTelemetryArgs {
+                            kind: "single",
+                            status: "error",
+                            transcriber: &transcriber_snapshot,
+                            duration_ms,
+                            chunk_count: 1,
+                            rms: audio_rms,
+                            peak: audio_peak,
+                            digital_gain: audio_gain,
+                            transcribe_ms: run_started.elapsed().as_millis() as u64,
+                            post_process_ms: 0,
+                            inject_ms: 0,
+                            total_ms: run_started.elapsed().as_millis() as u64,
+                            recording_started_ms,
+                            processing_started_ms,
+                            output_produced_ms: None,
+                            pp_opts: Some(&pp_opts),
+                            target_app: app_name,
+                            target_exe: exe_path,
+                            raw_transcript: String::new(),
+                            final_transcript: String::new(),
+                            error: Some(e),
+                            wav_bytes: audio_for_telemetry,
+                            steps,
+                        });
                         engine_async.store(4, Ordering::SeqCst);
                         sync_hotkey_recording(false);
                         media::resume_after_dictation();
@@ -3504,6 +4510,16 @@ fn dispatch_single_upload(
             });
         }
         None => {
+            let (recording_started_ms, _) = take_recording_start_telemetry();
+            trim_working_set();
+            telemetry::record_event(
+                "dictation_audio_rejected_acoustic",
+                serde_json::json!({
+                    "provider": snapshot_provider_metadata().0,
+                    "capture_mode": current_capture_mode_label(),
+                    "recording_started_utc": recording_started_ms.map(telemetry::format_unix_ms_utc),
+                }),
+            );
             println!("[Pipeline] Dictation rejected by acoustic filters; resetting to Idle");
             engine_state.store(0, Ordering::SeqCst);
             sync_hotkey_recording(false);
@@ -3542,6 +4558,7 @@ fn start_dictation(
     }
 
     // 2. Mark start time & sync trigger state immediately
+    LAST_RECORDING_START_EPOCH_MS.store(telemetry::now_unix_ms() as u64, Ordering::Relaxed);
     if let Ok(mut start_guard) = recording_start.lock() {
         *start_guard = Some(Instant::now());
     }
@@ -3568,9 +4585,29 @@ fn start_dictation(
         if let Ok(mut start_guard) = recording_start.lock() {
             *start_guard = None;
         }
+        telemetry::record_event(
+            "error_reported",
+            serde_json::json!({ "stage": "audio_start", "message": "audio control worker channel unavailable" }),
+        );
         reset_pill_to_idle(pill_weak.clone());
         return;
     }
+
+    let (provider, model, precision, backend, language) = snapshot_provider_metadata();
+    let (target_app, _) = get_process_info_for_hwnd(target_hwnd.load(Ordering::SeqCst));
+    telemetry::record_event(
+        "dictation_started",
+        serde_json::json!({
+            "gen": my_gen,
+            "provider": provider,
+            "model": model,
+            "precision": precision,
+            "backend": backend,
+            "language": language,
+            "capture_mode": current_capture_mode_label(),
+            "target_app": target_app,
+        }),
+    );
 
     println!("[Pipeline] State -> 1: Listening (Audio Capture Queued)");
     let _ = std::io::stdout().flush();
@@ -3585,21 +4622,32 @@ fn cancel_dictation(
     safety_net: &Arc<audio::AudioSafetyNet>,
 ) {
     dictation_gen.fetch_add(1, Ordering::SeqCst);
+    clear_recording_start_telemetry();
     let prev = engine_state.swap(0, Ordering::SeqCst);
     sync_hotkey_recording(false);
     if prev == 0 {
         return;
     }
 
-    if let Ok(mut start_guard) = recording_start.lock() {
-        *start_guard = None;
-    }
+    let elapsed_ms = if let Ok(mut start_guard) = recording_start.lock() {
+        start_guard.take().map(|t| t.elapsed().as_millis() as u64)
+    } else {
+        None
+    };
     safety_net.clear();
     reset_pill_to_idle(pill_weak.clone());
 
     let _ = send_audio_ctrl(AudioCtrlCmd::Cancel {
         play_stop_chime: prev == 1,
     });
+
+    telemetry::record_event(
+        "dictation_cancelled",
+        serde_json::json!({
+            "previous_state": prev,
+            "elapsed_ms": elapsed_ms,
+        }),
+    );
 
     println!("[Pipeline] Cancelled dictation! Returned to Idle (State 0)");
     let _ = std::io::stdout().flush();
@@ -3675,15 +4723,74 @@ fn spawn_long_form_resolution(
     dictation_gen: Arc<std::sync::atomic::AtomicU64>,
     my_gen: u64,
 ) {
+    let (recording_started_ms, recording_start_snap) = take_recording_start_telemetry();
     std::thread::spawn(move || {
+        let run_started = Instant::now();
+        let wait_started_ms = telemetry::now_unix_ms();
         let outcome = resolution.wait();
+        let wait_ms = run_started.elapsed().as_millis() as u64;
+        let transcribe_ms = if outcome.transcribe_ms > 0 {
+            outcome.transcribe_ms
+        } else {
+            wait_ms
+        };
+        let processing_started_ms = outcome.processing_started_ms.or(Some(wait_started_ms));
+        let output_produced_ms = outcome.output_produced_ms;
+        let wav_for_telemetry = if telemetry::is_enabled() {
+            telemetry::stitch_wav_segments(&outcome.audio_chunks)
+        } else {
+            None
+        };
+        let chunk_count = outcome.chunk_count;
 
         if dictation_gen.load(Ordering::SeqCst) != my_gen {
             println!("[LongForm] Resolution completed but aborted by cancel trigger");
+            trim_working_set();
             return;
         }
 
+        let mut trace = build_run_step_trace(
+            recording_started_ms,
+            recording_start_snap,
+            "long_form_wait_done",
+            Some(serde_json::json!({
+                "duration_ms": outcome.total_duration_ms,
+                "chunks": chunk_count,
+            })),
+        );
+        for st in outcome.steps {
+            trace.push_rebased(st);
+        }
+
         if let Some(error) = outcome.error {
+            trim_and_mark_run_end(&mut trace);
+            let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+            let pp_opts = post_processor.get_options();
+            record_pipeline_run(RunTelemetryArgs {
+                kind: "long_form",
+                status: "error",
+                transcriber: &transcriber_snapshot,
+                duration_ms: outcome.total_duration_ms,
+                chunk_count,
+                rms: None,
+                peak: None,
+                digital_gain: None,
+                transcribe_ms,
+                post_process_ms: 0,
+                inject_ms: 0,
+                total_ms: wait_ms,
+                recording_started_ms,
+                processing_started_ms,
+                output_produced_ms: None,
+                pp_opts: Some(&pp_opts),
+                target_app: app_name,
+                target_exe: exe_path,
+                raw_transcript: String::new(),
+                final_transcript: String::new(),
+                error: Some(error.clone()),
+                wav_bytes: wav_for_telemetry,
+                steps: trace.into_steps_and_summary().0,
+            });
             // Keep completed chunks as text and unresolved chunks as audio, in
             // their exact original order, so retry does not re-upload work that
             // already succeeded.
@@ -3733,14 +4840,40 @@ fn spawn_long_form_resolution(
 
         if raw_text.trim().is_empty() {
             println!("[LongForm] All chunks were silent; resetting to Idle");
+            trim_and_mark_run_end(&mut trace);
+            let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+            let pp_opts = post_processor.get_options();
+            record_pipeline_run(RunTelemetryArgs {
+                kind: "long_form",
+                status: "empty_filtered",
+                transcriber: &transcriber_snapshot,
+                duration_ms,
+                chunk_count,
+                rms: None,
+                peak: None,
+                digital_gain: None,
+                transcribe_ms,
+                post_process_ms: 0,
+                inject_ms: 0,
+                total_ms: run_started.elapsed().as_millis() as u64,
+                recording_started_ms,
+                processing_started_ms,
+                output_produced_ms,
+                pp_opts: Some(&pp_opts),
+                target_app: app_name,
+                target_exe: exe_path,
+                raw_transcript: raw_text,
+                final_transcript: String::new(),
+                error: None,
+                wav_bytes: wav_for_telemetry,
+                steps: trace.into_steps_and_summary().0,
+            });
             engine_state.store(0, Ordering::SeqCst);
             media::resume_after_dictation();
             let p1 = pill_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(p) = p1.upgrade() {
                     p.set_active_state(0);
-                    p.set_timer_sec(0);
-                    p.set_timer_text("0:00".into());
                 }
             });
             return;
@@ -3749,9 +4882,10 @@ fn spawn_long_form_resolution(
         let groq_for_llm = transcriber_snapshot.groq_client();
         let gemini_for_llm = transcriber_snapshot.gemini_client();
         let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
-        let cleaned_text = if post_processor.get_options().llm_enabled
-            || post_processor.get_options().mode
-                == sotto_desktop::cleaner::PostProcessMode::SmartLLM
+        let pp_opts = post_processor.get_options();
+        let pp_started = Instant::now();
+        let cleaned_text = if pp_opts.llm_enabled
+            || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
         {
             shared_tokio().block_on(post_processor.process_async_with_duration(
                 &raw_text,
@@ -3767,12 +4901,46 @@ fn spawn_long_form_resolution(
                 Some(duration_ms),
             )
         };
+        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+        trace.mark(
+            "post_process_done",
+            Some(serde_json::json!({
+                "post_process_ms": post_process_ms,
+                "chars": cleaned_text.len(),
+            })),
+        );
 
         if cleaned_text.is_empty() {
             println!(
                 "[Cleaner] Dropped hallucinated or empty long-form transcript: {:?}",
                 raw_text
             );
+            trim_and_mark_run_end(&mut trace);
+            record_pipeline_run(RunTelemetryArgs {
+                kind: "long_form",
+                status: "empty_filtered",
+                transcriber: &transcriber_snapshot,
+                duration_ms,
+                chunk_count,
+                rms: None,
+                peak: None,
+                digital_gain: None,
+                transcribe_ms,
+                post_process_ms,
+                inject_ms: 0,
+                total_ms: run_started.elapsed().as_millis() as u64,
+                recording_started_ms,
+                processing_started_ms,
+                output_produced_ms,
+                pp_opts: Some(&pp_opts),
+                target_app: app_name,
+                target_exe: exe_path,
+                raw_transcript: raw_text,
+                final_transcript: String::new(),
+                error: None,
+                wav_bytes: wav_for_telemetry,
+                steps: trace.into_steps_and_summary().0,
+            });
             engine_state.store(0, Ordering::SeqCst);
             media::resume_after_dictation();
             let p1 = pill_weak.clone();
@@ -3810,11 +4978,50 @@ fn spawn_long_form_resolution(
             println!("[LongForm] Text injection aborted by cancel trigger");
             return;
         }
-        if let Err(e) = inject::inject_text_with_target(&cleaned_text, target_hwnd) {
-            eprintln!("[Inject Error] Failed to inject long-form text: {}", e);
-        }
+        let inject_started = Instant::now();
+        let inject_err = inject::inject_text_with_target(&cleaned_text, target_hwnd)
+            .err()
+            .map(|e| {
+                eprintln!("[Inject Error] Failed to inject long-form text: {}", e);
+                e
+            });
+        let inject_ms = inject_started.elapsed().as_millis() as u64;
 
         media::resume_after_dictation();
+        trace.mark(
+            "inject_done",
+            Some(serde_json::json!({
+                "inject_ms": inject_ms,
+                "injected": inject_err.is_none(),
+            })),
+        );
+        trim_and_mark_run_end(&mut trace);
+
+        record_pipeline_run(RunTelemetryArgs {
+            kind: "long_form",
+            status: "success",
+            transcriber: &transcriber_snapshot,
+            duration_ms,
+            chunk_count,
+            rms: None,
+            peak: None,
+            digital_gain: None,
+            transcribe_ms,
+            post_process_ms,
+            inject_ms,
+            total_ms: run_started.elapsed().as_millis() as u64,
+            recording_started_ms,
+            processing_started_ms,
+            output_produced_ms,
+            pp_opts: Some(&pp_opts),
+            target_app: app_name.clone(),
+            target_exe: exe_path.clone(),
+            raw_transcript: raw_text,
+            final_transcript: cleaned_text.clone(),
+            error: inject_err,
+            wav_bytes: wav_for_telemetry,
+            steps: trace.into_steps_and_summary().0,
+        });
 
         let _ = app_icon::prewarm_app_icon(&app_name, exe_path.as_deref());
         let exe_path_clone = exe_path.clone();
@@ -3853,6 +5060,7 @@ fn spawn_long_form_resolution(
 fn resolve_retry_segments(
     transcriber: &router::Transcriber,
     segments: Vec<audio::RetrySegment>,
+    trace: &mut telemetry::StepTrace,
 ) -> Result<(String, u128), (String, Vec<audio::RetrySegment>)> {
     let mut resolved: Vec<audio::RetrySegment> = Vec::with_capacity(segments.len());
     let mut stitched = String::new();
@@ -3867,6 +5075,10 @@ fn resolve_retry_segments(
 
         match segment {
             audio::RetrySegment::Text(text) => {
+                trace.mark(
+                    "retry_segment_cached_text",
+                    Some(serde_json::json!({ "chars": text.len() })),
+                );
                 let joined =
                     audio::stitch_transcripts([stitched.as_str(), text.as_str()]);
                 stitched = joined;
@@ -3882,6 +5094,16 @@ fn resolve_retry_segments(
                     .block_on(transcriber.transcribe_with_prompt(wav_bytes.clone(), prompt_opt))
                 {
                     Ok(result) => {
+                        append_inference_steps(
+                            trace,
+                            transcriber,
+                            "retry_segment_transcribed",
+                            Some(serde_json::json!({
+                                "duration_ms": duration_ms,
+                                "latency_ms": result.latency_ms,
+                                "chars": result.text.len(),
+                            })),
+                        );
                         let joined = audio::stitch_transcripts([
                             stitched.as_str(),
                             result.text.as_str(),
@@ -3891,6 +5113,15 @@ fn resolve_retry_segments(
                         resolved.push(audio::RetrySegment::Text(result.text));
                     }
                     Err(e) => {
+                        append_inference_steps(
+                            trace,
+                            transcriber,
+                            "retry_segment_error",
+                            Some(serde_json::json!({
+                                "duration_ms": duration_ms,
+                                "error": e,
+                            })),
+                        );
                         failure = Some(e);
                         resolved.push(audio::RetrySegment::audio(wav_bytes, duration_ms));
                     }
@@ -3948,17 +5179,51 @@ fn retry_dictation(
             let history_async = Arc::clone(history_queue);
             let target_hwnd = cached.target_hwnd;
             let duration_ms = cached.duration_ms;
+            let chunk_count = cached.segments.len();
+            let wav_for_telemetry = if telemetry::is_enabled() {
+                let chunks: Vec<Vec<u8>> = cached
+                    .segments
+                    .iter()
+                    .filter_map(|s| match s {
+                        audio::RetrySegment::Audio { wav_bytes, .. } => Some(wav_bytes.clone()),
+                        audio::RetrySegment::Text(_) => None,
+                    })
+                    .collect();
+                telemetry::stitch_wav_segments(&chunks)
+            } else {
+                None
+            };
+            telemetry::record_event(
+                "retry_triggered",
+                serde_json::json!({
+                    "attempt": cached.retry_count,
+                    "segments": chunk_count,
+                    "duration_ms": duration_ms,
+                }),
+            );
             let cached_segments = cached.segments;
             let processor_async = Arc::clone(post_processor);
 
             std::thread::spawn(move || {
-                match resolve_retry_segments(&transcriber_snapshot, cached_segments) {
+                let run_started = Instant::now();
+                let processing_started_ms = Some(telemetry::now_unix_ms());
+                let mut trace = telemetry::StepTrace::start(
+                    "retry_started",
+                    Some(serde_json::json!({
+                        "segments": chunk_count,
+                        "duration_ms": duration_ms,
+                    })),
+                );
+                match resolve_retry_segments(&transcriber_snapshot, cached_segments, &mut trace) {
                     Ok((raw_text, latency_ms)) => {
+                        let output_produced_ms = Some(telemetry::now_unix_ms());
                         println!("[Safety Net] Retry succeeded! Raw Transcript: \"{}\" in {}ms", raw_text, latency_ms);
                         safety_async.clear(); // Successfully transcribed, purge audio buffer from RAM
 
                         let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
-                        let cleaned_text = if processor_async.get_options().llm_enabled || processor_async.get_options().mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM {
+                        let pp_opts = processor_async.get_options();
+                        let pp_started = Instant::now();
+                        let cleaned_text = if pp_opts.llm_enabled || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM {
                             shared_tokio().block_on(processor_async.process_async_with_duration(
                                 &raw_text,
                                 Some(&app_name),
@@ -3969,9 +5234,43 @@ fn retry_dictation(
                         } else {
                             processor_async.process_local_with_duration(&raw_text, Some(&app_name), Some(duration_ms))
                         };
+                        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+                        trace.mark(
+                            "post_process_done",
+                            Some(serde_json::json!({
+                                "post_process_ms": post_process_ms,
+                                "chars": cleaned_text.len(),
+                            })),
+                        );
 
                         if cleaned_text.is_empty() {
                             println!("[Cleaner] Dropped hallucinated or empty retry transcript: {:?}", raw_text);
+                            trim_and_mark_run_end(&mut trace);
+                            record_pipeline_run(RunTelemetryArgs {
+                                kind: "retry",
+                                status: "empty_filtered",
+                                transcriber: &transcriber_snapshot,
+                                duration_ms,
+                                chunk_count,
+                                rms: None,
+                                peak: None,
+                                digital_gain: None,
+                                transcribe_ms: latency_ms as u64,
+                                post_process_ms,
+                                inject_ms: 0,
+                                total_ms: run_started.elapsed().as_millis() as u64,
+                                recording_started_ms: None,
+                                processing_started_ms,
+                                output_produced_ms,
+                                pp_opts: Some(&pp_opts),
+                                target_app: app_name,
+                                target_exe: exe_path,
+                                raw_transcript: raw_text,
+                                final_transcript: String::new(),
+                                error: None,
+                                wav_bytes: wav_for_telemetry,
+                                steps: trace.into_steps_and_summary().0,
+                            });
                             engine_async.store(0, Ordering::SeqCst);
                             let p1 = pill_async.clone();
                             let _ = slint::invoke_from_event_loop(move || {
@@ -3997,9 +5296,48 @@ fn retry_dictation(
                         });
 
                         // Inject text with target window focus restoration
-                        if let Err(e) = inject::inject_text_with_target(&cleaned_text, target_hwnd) {
-                            eprintln!("[Inject Error] Failed to inject retry text: {}", e);
-                        }
+                        let inject_started = Instant::now();
+                        let inject_err = inject::inject_text_with_target(&cleaned_text, target_hwnd)
+                            .err()
+                            .map(|e| {
+                                eprintln!("[Inject Error] Failed to inject retry text: {}", e);
+                                e
+                            });
+                        let inject_ms = inject_started.elapsed().as_millis() as u64;
+                        trace.mark(
+                            "inject_done",
+                            Some(serde_json::json!({
+                                "inject_ms": inject_ms,
+                                "injected": inject_err.is_none(),
+                            })),
+                        );
+                        trim_and_mark_run_end(&mut trace);
+
+                        record_pipeline_run(RunTelemetryArgs {
+                            kind: "retry",
+                            status: "success",
+                            transcriber: &transcriber_snapshot,
+                            duration_ms,
+                            chunk_count,
+                            rms: None,
+                            peak: None,
+                            digital_gain: None,
+                            transcribe_ms: latency_ms as u64,
+                            post_process_ms,
+                            inject_ms,
+                            total_ms: run_started.elapsed().as_millis() as u64,
+                            recording_started_ms: None,
+                            processing_started_ms,
+                            output_produced_ms,
+                            pp_opts: Some(&pp_opts),
+                            target_app: app_name.clone(),
+                            target_exe: exe_path.clone(),
+                            raw_transcript: raw_text,
+                            final_transcript: cleaned_text.clone(),
+                            error: inject_err,
+                            wav_bytes: wav_for_telemetry,
+                            steps: trace.into_steps_and_summary().0,
+                        });
 
                         // Asynchronously enqueue dictation into SQLite WAL DB
                         let _ = app_icon::prewarm_app_icon(&app_name, exe_path.as_deref());
@@ -4033,6 +5371,34 @@ fn retry_dictation(
                         }
                     }
                     Err((e, snapshot)) => {
+                        trim_and_mark_run_end(&mut trace);
+                        let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+                        let pp_opts = processor_async.get_options();
+                        record_pipeline_run(RunTelemetryArgs {
+                            kind: "retry",
+                            status: "error",
+                            transcriber: &transcriber_snapshot,
+                            duration_ms,
+                            chunk_count,
+                            rms: None,
+                            peak: None,
+                            digital_gain: None,
+                            transcribe_ms: run_started.elapsed().as_millis() as u64,
+                            post_process_ms: 0,
+                            inject_ms: 0,
+                            total_ms: run_started.elapsed().as_millis() as u64,
+                            recording_started_ms: None,
+                            processing_started_ms,
+                            output_produced_ms: None,
+                            pp_opts: Some(&pp_opts),
+                            target_app: app_name,
+                            target_exe: exe_path,
+                            raw_transcript: String::new(),
+                            final_transcript: String::new(),
+                            error: Some(e.clone()),
+                            wav_bytes: wav_for_telemetry,
+                            steps: trace.into_steps_and_summary().0,
+                        });
                         // Keep already-transcribed text and only the unresolved
                         // audio, in order, for another retry.
                         safety_async.save_segments(snapshot, duration_ms, target_hwnd);
@@ -4184,6 +5550,117 @@ fn main() -> Result<(), slint::PlatformError> {
     let is_cleaner_test = args.iter().any(|arg| arg == "--cleaner-test");
     let is_post_process_test = args.iter().any(|arg| arg == "--post-process-test");
     let is_capture_bench = args.iter().any(|arg| arg == "--capture-bench");
+    let is_local_stt_test = args.iter().any(|arg| arg == "--local-stt-test");
+
+    if is_local_stt_test {
+        let cfg = config::AppConfig::load();
+        telemetry::init(true);
+        let hw = router::hardware::detect_hardware_profile();
+        let model_id = if cfg.local_model_id.is_empty() {
+            "parakeet-tdt-0.6b-v2".to_string()
+        } else {
+            cfg.local_model_id.clone()
+        };
+        let prec = router::local_catalog::PrecisionTier::from_id(&cfg.local_precision)
+            .unwrap_or(router::local_catalog::PrecisionTier::Fp16);
+
+        telemetry::record_event(
+            "local_stt_diagnostic_started",
+            serde_json::json!({
+                "model": model_id,
+                "precision": prec.id(),
+                "hardware": telemetry::default_hardware_detail(),
+            }),
+        );
+
+        let eng = router::local_engine::LocalSttEngine::new();
+        let active_backend = eng
+            .warmup_and_load(&model_id, prec, hw.preferred_backend, None)
+            .map_err(slint::PlatformError::Other)?;
+        let warmup_steps = eng.take_last_warmup_steps();
+
+        telemetry::record_event(
+            "local_stt_diagnostic_warmed",
+            serde_json::json!({
+                "model": model_id,
+                "precision": prec.id(),
+                "backend": active_backend.short_label(),
+                "steps": warmup_steps,
+            }),
+        );
+
+        if let Some(wav_path) = args.iter().find_map(|a| a.strip_prefix("--wav=")) {
+            let mut trace = telemetry::StepTrace::start(
+                "diagnostic_wav_read_start",
+                Some(serde_json::json!({ "wav_path": wav_path })),
+            );
+            let wav_bytes = std::fs::read(wav_path)
+                .map_err(|e| slint::PlatformError::Other(format!("WAV read error: {}", e)))?;
+            let duration_ms = telemetry::wav_duration_ms(&wav_bytes);
+            trace.mark(
+                "diagnostic_wav_loaded",
+                Some(serde_json::json!({
+                    "wav_bytes": wav_bytes.len(),
+                    "duration_ms": duration_ms,
+                })),
+            );
+            let processing_started_ms = Some(telemetry::now_unix_ms());
+            let out = eng
+                .transcribe_wav(&wav_bytes, &model_id, prec, active_backend, &cfg.transcription_language)
+                .map_err(slint::PlatformError::Other)?;
+            let output_produced_ms = Some(telemetry::now_unix_ms());
+            for st in eng.take_last_inference_steps() {
+                trace.push_rebased(st);
+            }
+            trim_and_mark_run_end(&mut trace);
+            println!(
+                "[LocalSttTest] backend={} duration={}ms transcribe={}ms rtfx={:.2}x text={:?}",
+                out.backend.short_label(),
+                duration_ms,
+                out.latency_ms,
+                if out.latency_ms > 0 {
+                    duration_ms as f64 / out.latency_ms as f64
+                } else {
+                    0.0
+                },
+                out.text
+            );
+            telemetry::record_run(telemetry::TelemetryRunRecord {
+                kind: "diagnostic".to_string(),
+                status: "success".to_string(),
+                provider: "local".to_string(),
+                model: model_id.clone(),
+                precision: Some(prec.id().to_string()),
+                backend: Some(out.backend.short_label().to_string()),
+                language: cfg.transcription_language.clone(),
+                capture_mode: cfg.capture_mode.label().to_string(),
+                duration_ms,
+                chunk_count: 1,
+                rms: None,
+                peak: None,
+                digital_gain: None,
+                transcribe_ms: out.latency_ms,
+                post_process_ms: 0,
+                inject_ms: 0,
+                total_ms: out.latency_ms,
+                recording_started_ms: None,
+                processing_started_ms,
+                output_produced_ms,
+                post_process_mode: "None".to_string(),
+                post_process_llm_used: false,
+                target_app: "LocalSttDiagnostic".to_string(),
+                target_exe: None,
+                raw_transcript: out.text.clone(),
+                final_transcript: out.text,
+                error: None,
+                wav_bytes: Some(wav_bytes),
+                steps: trace.into_steps_and_summary().0,
+            });
+        }
+
+        telemetry::flush();
+        return Ok(());
+    }
 
     if is_capture_bench {
         let mode = match args
@@ -5057,6 +6534,8 @@ fn load_or_create_ipc_token() -> String {
     // 2. Load persisted customization settings, then initialize the in-memory
     // audio recorder with the selected capture strategy.
     let app_cfg = config::AppConfig::load();
+    ACTIVE_CAPTURE_MODE.store(app_cfg.capture_mode.as_i32() as u8, Ordering::Relaxed);
+    telemetry::init(app_cfg.telemetry_enabled);
     media::init(app_cfg.media_pause_enabled);
     audio::chime::set_enabled(app_cfg.chimes_enabled);
     let recorder_opt = match audio::recorder::AudioRecorder::new_with_mode(app_cfg.capture_mode) {
@@ -5106,17 +6585,53 @@ fn load_or_create_ipc_token() -> String {
         gemini_model,
         &app_cfg.transcription_language,
     )));
-    if let Ok(t) = transcriber.lock() {
+    if let Ok(mut t) = transcriber.lock() {
+        let hw = router::hardware::detect_hardware_profile();
+        if let Some((lmodel, lprec)) = router::local_catalog::coerce_model_and_precision(
+            &app_cfg.local_model_id,
+            &app_cfg.local_precision,
+            &app_cfg.transcription_language,
+            hw,
+        ) {
+            let lbackend = router::local_catalog::find_model(lmodel)
+                .and_then(|ms| router::local_catalog::find_precision(ms, lprec))
+                .and_then(|ps| router::local_catalog::resolve_precision_for_hardware(ps, hw))
+                .map(|r| r.backend)
+                .unwrap_or(hw.preferred_backend);
+            t.set_local_selection(lmodel.to_string(), lprec, lbackend);
+        }
         println!(
             "[Providers] Active: {} (model: {}){}",
             t.active_provider(),
             t.active_model(),
-            if t.has_usable_key() { "" } else { " — no API key, add one under Studio -> Providers" }
+            if t.has_usable_key() {
+                ""
+            } else if t.active_provider() == router::PROVIDER_LOCAL {
+                " — weights not downloaded yet, set up under Studio -> Providers"
+            } else {
+                " — no API key, add one under Studio -> Providers"
+            }
         );
     }
     if let Ok(mut guard) = SHARED_TRANSCRIBER.lock() {
         *guard = Some(Arc::clone(&transcriber));
     }
+    let (prov_s, model_s, prec_s, back_s, lang_s) = snapshot_provider_metadata();
+    telemetry::record_event(
+        "app_started",
+        serde_json::json!({
+            "is_startup_flag": is_startup,
+            "telemetry_dir": telemetry::default_telemetry_dir().to_string_lossy(),
+            "provider": prov_s,
+            "model": model_s,
+            "local_precision": prec_s,
+            "local_backend": back_s,
+            "language": lang_s,
+            "capture_mode": app_cfg.capture_mode.label(),
+            "llm_polish_enabled": app_cfg.post_process_llm_enabled,
+            "hardware": telemetry::default_hardware_detail(),
+        }),
+    );
 
     // Background provider model-list refresh (never blocks startup or dictation).
     {
@@ -5132,6 +6647,11 @@ fn load_or_create_ipc_token() -> String {
 
     // Authoritative state machine: 0: Idle, 1: Listening, 2: Transcribing, 3: Success, 4: Error
     let engine_state = Arc::new(AtomicU8::new(0));
+    spawn_local_prewarm_if_needed(
+        Arc::clone(&transcriber),
+        Arc::clone(&engine_state),
+        "startup",
+    );
     let recording_start = Arc::new(Mutex::new(None::<Instant>));
     let target_hwnd = Arc::new(AtomicIsize::new(0));
     let dictation_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -5378,6 +6898,14 @@ fn load_or_create_ipc_token() -> String {
                 app_cfg.secondary_trigger.as_ref().map(|b| b.display()).unwrap_or_else(|| "—".to_string()),
                 hotkey_mode
             );
+            telemetry::record_event(
+                "hotkey_registered",
+                serde_json::json!({
+                    "primary": app_cfg.primary_trigger.display(),
+                    "secondary": app_cfg.secondary_trigger.as_ref().map(|b| b.display()),
+                    "mode": format!("{:?}", hotkey_mode),
+                }),
+            );
             // Share the LIVE manager with the Studio panel so trigger changes
             // apply to the engine driving dictation.
             let shared = std::sync::Arc::new(mgr);
@@ -5387,6 +6915,10 @@ fn load_or_create_ipc_token() -> String {
             Some(shared)
         }
         Err(e) => {
+            telemetry::record_event(
+                "hotkey_register_failed",
+                serde_json::json!({ "error": e }),
+            );
             eprintln!("[Sotto Engine Error] Failed to register global hotkeys: {}", e);
             None
         }
@@ -5898,24 +7430,129 @@ fn load_or_create_ipc_token() -> String {
         }
     };
 
-    // 12. Conservative Inactivity Trimming (45 Seconds Threshold)
-    // Ensures physical memory remains warm during active dictation workflows,
-    // avoiding soft page fault latency penalties between consecutive sentences.
+    // 12. Conservative Inactivity Trimming (45s WS trim, 5m CPU compaction) + GPU VRAM Pressure Watchdog.
+    // Keeps local GPU weights warm continuously unless external processes consume significant VRAM,
+    // while keeping host Working Set minimal (~<20 MB) and shedding idle CPU ORT arenas at 5 minutes.
     let inactivity_timer = inactivity.clone();
     let engine_state_trim = Arc::clone(&engine_state);
     let safety_trim = Arc::clone(&safety_net);
     let hq_trim = Arc::clone(&history_queue);
+    let transcriber_trim = Arc::clone(&transcriber);
+    let mut gpu_pressure_streak: u32 = 0;
+    let mut pressure_evicted: bool = false;
+    let mut pressure_clear_streak: u32 = 0;
     let conservative_timer = slint::Timer::default();
     conservative_timer.start(
         slint::TimerMode::Repeated,
         Duration::from_secs(5),
         move || {
-            // Only trim if currently in Idle state (state 0)
+            // Only manage idle memory / GPU pressure when currently in Idle state (state 0)
             if engine_state_trim.load(Ordering::SeqCst) == 0 {
+                let mut evicted_local_gpu = false;
+                let mut compacted_local_cpu = false;
+
+                if let Ok(t) = transcriber_trim.try_lock() {
+                    if t.has_gpu_resident_local_model() {
+                        let gpu = router::hardware::sample_gpu_live_metrics();
+                        if let Some(snap) = router::hardware::evaluate_gpu_vram_pressure(&gpu) {
+                            match snap.decision {
+                                router::hardware::GpuVramPressure::Critical => {
+                                    if t.unload_local_now() {
+                                        evicted_local_gpu = true;
+                                        pressure_evicted = true;
+                                        gpu_pressure_streak = 0;
+                                        pressure_clear_streak = 0;
+                                    }
+                                }
+                                router::hardware::GpuVramPressure::Elevated => {
+                                    gpu_pressure_streak = gpu_pressure_streak.saturating_add(1);
+                                    if gpu_pressure_streak >= 2 && t.unload_local_now() {
+                                        evicted_local_gpu = true;
+                                        pressure_evicted = true;
+                                        gpu_pressure_streak = 0;
+                                        pressure_clear_streak = 0;
+                                    }
+                                }
+                                router::hardware::GpuVramPressure::Clear => {
+                                    gpu_pressure_streak = 0;
+                                }
+                            }
+                            if evicted_local_gpu {
+                                println!(
+                                    "[GPU Pressure] Unloaded local model cleanly (other={:.0} MB, sotto={:.0} MB, free={:.0}/{:?} MB, budget={:?} MB)",
+                                    snap.other_mb,
+                                    snap.sotto_mb,
+                                    snap.free_mb,
+                                    snap.total_mb,
+                                    snap.budget_mb,
+                                );
+                                telemetry::record_event(
+                                    "local_model_gpu_pressure_unloaded",
+                                    serde_json::json!({
+                                        "decision": match snap.decision {
+                                            router::hardware::GpuVramPressure::Critical => "critical",
+                                            router::hardware::GpuVramPressure::Elevated => "elevated",
+                                            router::hardware::GpuVramPressure::Clear => "clear",
+                                        },
+                                        "other_vram_mb": snap.other_mb,
+                                        "sotto_vram_mb": snap.sotto_mb,
+                                        "vram_used_mb": snap.used_mb,
+                                        "vram_free_mb": snap.free_mb,
+                                        "vram_total_mb": snap.total_mb,
+                                        "dxgi_budget_mb": snap.budget_mb,
+                                    }),
+                                );
+                            }
+                        }
+                    } else {
+                        gpu_pressure_streak = 0;
+                        if pressure_evicted && t.is_local_ready_and_unloaded() {
+                            let (_, prec, backend) = t.local_selection();
+                            if backend == router::local_catalog::ExecutionBackend::Cpu
+                                || router::hardware::has_gpu_headroom_for_preload(
+                                    &router::hardware::sample_gpu_live_metrics(),
+                                    estimated_model_vram_mb(prec),
+                                )
+                            {
+                                pressure_clear_streak = pressure_clear_streak.saturating_add(1);
+                                if pressure_clear_streak >= 4 {
+                                    pressure_evicted = false;
+                                    pressure_clear_streak = 0;
+                                    drop(t);
+                                    spawn_local_prewarm_if_needed(
+                                        Arc::clone(&transcriber_trim),
+                                        Arc::clone(&engine_state_trim),
+                                        "gpu_pressure_cleared",
+                                    );
+                                    return;
+                                }
+                            } else {
+                                pressure_clear_streak = 0;
+                            }
+                        }
+                    }
+
+                    if !evicted_local_gpu
+                        && t.compact_local_cpu_if_idle(router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT)
+                    {
+                        telemetry::record_event(
+                            "local_model_deep_idle_compacted",
+                            serde_json::json!({
+                                "timeout_secs": router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT.as_secs(),
+                            }),
+                        );
+                        compacted_local_cpu = true;
+                    }
+                }
+
                 let evicted_audio = safety_trim.evict_if_expired();
-                if inactivity_timer.check_and_trim(Duration::from_secs(45)) || evicted_audio {
+                if inactivity_timer.check_and_trim(Duration::from_secs(45))
+                    || evicted_audio
+                    || evicted_local_gpu
+                    || compacted_local_cpu
+                {
                     hq_trim.db().shrink_memory();
-                    if evicted_audio {
+                    if evicted_audio || evicted_local_gpu || compacted_local_cpu {
                         trim_working_set();
                     }
                     println!("[Memory Optimizer] Idle maintenance applied (working set trimmed)");
@@ -5946,6 +7583,8 @@ fn load_or_create_ipc_token() -> String {
     }) {
         let _ = ack_rx.recv_timeout(Duration::from_millis(600));
     }
+    telemetry::record_event("app_exiting", serde_json::json!({}));
+    telemetry::flush();
     media::shutdown();
     res
 }

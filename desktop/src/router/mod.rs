@@ -3,6 +3,10 @@
 
 pub mod groq;
 pub mod gemini;
+pub mod hardware;
+pub mod local_catalog;
+pub mod local_downloader;
+pub mod local_engine;
 pub mod transcriber;
 pub mod language;
 pub mod key_pool;
@@ -49,7 +53,7 @@ pub use groq::{GroqClient, TranscriptionResult, DEFAULT_GROQ_MODEL, DEFAULT_PROM
 pub use gemini::{GeminiClient, DEFAULT_GEMINI_MODEL};
 pub use transcriber::{
     SharedTranscriber, Transcriber, FALLBACK_GEMINI_MODELS, FALLBACK_GROQ_MODELS,
-    PROVIDER_GEMINI, PROVIDER_GROQ,
+    PROVIDER_GEMINI, PROVIDER_GROQ, PROVIDER_LOCAL,
 };
 pub use language::{
     is_english_only_model, language_display_name, prompt_for_gemini, LanguageDef, OTHER_LANGUAGES,

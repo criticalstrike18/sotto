@@ -42,6 +42,7 @@ pub mod inject;
 pub mod hotkey;
 pub mod tray;
 pub mod db;
+pub mod telemetry;
 pub mod app_icon;
 pub mod config;
 pub mod cleaner;

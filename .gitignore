@@ -22,12 +22,13 @@ idea.md
 codebase_architecture_guide.html
 integration_test_out.txt
 
-# Logs & Screen captures
+# Logs, Evals & Screen captures
 *.log
 **/*.log
 desktop-screen.png
 take_screenshot.ps1
 /studio_*.bmp
+desktop/evals/
 
 # OS files
 .DS_Store

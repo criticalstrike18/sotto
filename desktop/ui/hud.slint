@@ -2,7 +2,7 @@
 // Desktop Floating Pill & Studio Suite Slint UI
 
 import { Button, ScrollView, ListView, LineEdit } from "std-widgets.slint";
-import { HistoryItem, LanguageItem, ApiKeyItem } from "components/types.slint";
+import { HistoryItem, LanguageItem, ApiKeyItem, LocalModelItem } from "components/types.slint";
 import { KeyPoolManager } from "components/key_pool_manager.slint";
 import { StatChip } from "components/stat_chip.slint";
 import { SectionHeader } from "components/section_header.slint";
@@ -715,7 +715,7 @@ export component StudioWindow inherits Window {
     callback custom-drag-scroll(float);
     callback set-trigger-mode(int);
 
-    // Providers tab state ("groq" | "gemini")
+    // Providers tab state ("groq" | "gemini" | "local")
     in-out property <string> provider-id: "groq";
     in-out property <[ApiKeyItem]> groq-key-pool: [];
     in-out property <[ApiKeyItem]> gemini-key-pool: [];
@@ -741,6 +741,26 @@ export component StudioWindow inherits Window {
     callback test-provider();
     callback open-provider-site(string);
     callback toggle-key-visible(string);
+
+    // Local Model state
+    in-out property <string> local-company: "nvidia";
+    in-out property <string> local-hardware-summary: "Detecting CPU / GPU...";
+    in-out property <string> local-section-title: "NVIDIA MODELS (RANKED BY ACCURACY)";
+    in-out property <[LocalModelItem]> local-models: [];
+    in-out property <string> local-selected-model-id: "";
+    in-out property <string> local-selected-precision: "int8";
+    in-out property <bool> local-selected-ready: false;
+    in-out property <string> local-action-label: "Download & Warm Up Engine";
+    in-out property <bool> local-downloading: false;
+    in-out property <float> local-progress-pct: 0.0;
+    in-out property <string> local-progress-pct-label: "0%";
+    in-out property <string> local-progress-text: "";
+    in-out property <string> local-engine-badge: "";
+    callback select-local-company(string);
+    callback select-local-variant(string, string);
+    callback start-local-setup();
+    callback cancel-local-setup();
+    callback delete-local-model();
 
     // Language selection state
     in-out property <string> transcription-language: "en";
@@ -865,7 +885,7 @@ export component StudioWindow inherits Window {
             HorizontalLayout {
                 alignment: space-between;
 
-                // Integrated Brand Lockup (transparent SVG waveform mark + optical Playfair SVG wordmark)
+                // Integrated Brand Lockup (crisp vector waveform mark + Sotto wordmark)
                 brand-logo := HorizontalLayout {
                     height: 36px;
                     spacing: Theme.space-8;
@@ -881,19 +901,17 @@ export component StudioWindow inherits Window {
                             source: @image-url("../assets/icons/sotto-tray-dark.svg");
                             colorize: Theme.ink-primary;
                             image-fit: contain;
-                            image-rendering: smooth;
                         }
                     }
 
                     VerticalLayout {
                         alignment: center;
                         Image {
-                            width: 72px;
-                            height: 23px;
+                            width: 88px;
+                            height: 28px;
                             source: @image-url("../assets/icons/sotto-wordmark.svg");
                             colorize: Theme.ink-primary;
                             image-fit: contain;
-                            image-rendering: smooth;
                         }
                     }
                 }
@@ -962,7 +980,9 @@ export component StudioWindow inherits Window {
                         StatChip {
                             icon-svg: root.provider-id == "gemini"
                                 ? @image-url("../assets/icons/sparkle.svg")
-                                : @image-url("../assets/icons/bolt.svg");
+                                : (root.provider-id == "local"
+                                    ? @image-url("../assets/icons/local-chip.svg")
+                                    : @image-url("../assets/icons/bolt.svg"));
                             has-svg: true;
                             label: root.provider-chip-text;
                         }
@@ -1263,7 +1283,9 @@ export component StudioWindow inherits Window {
                                 chip-height: 24px;
                                 icon-svg: root.provider-id == "gemini"
                                     ? @image-url("../assets/icons/sparkle.svg")
-                                    : @image-url("../assets/icons/bolt.svg");
+                                    : (root.provider-id == "local"
+                                        ? @image-url("../assets/icons/local-chip.svg")
+                                        : @image-url("../assets/icons/bolt.svg"));
                                 has-svg: true;
                                 label: root.provider-chip-text;
                             }
@@ -1354,6 +1376,19 @@ export component StudioWindow inherits Window {
                         }
                     }
 
+                    // Full-width Card: Local Model
+                    ProviderCard {
+                        logo: @image-url("../assets/icons/local-chip.svg");
+                        logo-w: 20;
+                        logo-h: 20;
+                        title: "Local Model";
+                        meta: root.local-hardware-summary;
+                        selected: root.provider-id == "local";
+                        clicked => {
+                            root.select-provider("local");
+                        }
+                    }
+
                     // Active provider key + models (Groq)
                     if root.provider-id == "groq" : VerticalLayout {
                         spacing: Theme.space-8;
@@ -1437,6 +1472,478 @@ export component StudioWindow inherits Window {
                                 clicked => {
                                     root.gemini-model-index = gidx;
                                     root.model-changed("gemini", gidx);
+                                }
+                            }
+                        }
+                    }
+
+                    // Active provider setup + models (Local Model)
+                    if root.provider-id == "local" : VerticalLayout {
+                        spacing: Theme.space-12;
+
+                        // Engine selector header + compact NVIDIA pill
+                        VerticalLayout {
+                            spacing: Theme.space-8;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+
+                                Text {
+                                    text: "LOCAL ENGINE";
+                                    font-size: Theme.type-eyebrow.size;
+                                    font-weight: Theme.type-eyebrow.weight;
+                                    color: Theme.ink-secondary;
+                                    font-family: Theme.font-mono;
+                                    letter-spacing: 0.5px;
+                                    vertical-alignment: center;
+                                }
+
+                                InfoTooltip {
+                                    align-right: true;
+                                    tip: "Offline ONNX inference using TensorRT-RTX, CUDA, or CPU. Models automatically unload from VRAM after 5 minutes idle.";
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.space-8;
+                                alignment: start;
+
+                                Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: root.local-company == "nvidia" ? Theme.selected-bg : Theme.sunken-bg;
+                                    border-width: 1px;
+                                    border-color: root.local-company == "nvidia" ? Theme.accent : Theme.line;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-12;
+                                        padding-right: Theme.space-12;
+                                        spacing: Theme.space-8;
+                                        alignment: center;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Image {
+                                                source: @image-url("../assets/icons/nvidia.svg");
+                                                width: 16px;
+                                                height: 16px;
+                                                image-fit: contain;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "NVIDIA";
+                                            font-size: Theme.type-label.size;
+                                            font-weight: 600;
+                                            color: Theme.ink-primary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-local-company("nvidia");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Ranked Model List Header
+                        Text {
+                            text: root.local-section-title;
+                            font-size: Theme.type-eyebrow.size;
+                            font-weight: Theme.type-eyebrow.weight;
+                            color: Theme.ink-secondary;
+                            font-family: Theme.font-mono;
+                            letter-spacing: 0.5px;
+                        }
+
+                        if root.local-models.length == 0 : Rectangle {
+                            border-radius: Theme.radius-lg;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.line;
+
+                            VerticalLayout {
+                                padding: Theme.space-16;
+                                spacing: Theme.space-4;
+
+                                Text {
+                                    text: "Selected language is not supported by NVIDIA local models yet.";
+                                    font-size: Theme.type-title.size;
+                                    font-weight: 600;
+                                    color: Theme.ink-primary;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: "Choose English or a supported European language below, or use Groq / Gemini.";
+                                    font-size: Theme.type-caption.size;
+                                    color: Theme.ink-secondary;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: Theme.space-8;
+
+                            for lm in root.local-models : Rectangle {
+                                border-radius: Theme.radius-lg;
+                                background: lm.selected ? Theme.selected-bg : Theme.card-bg;
+                                border-width: 1px;
+                                border-color: lm.selected ? Theme.accent : Theme.line;
+
+                                VerticalLayout {
+                                    padding: Theme.space-12;
+                                    spacing: Theme.space-8;
+
+                                    // Model title, language scope & WER rank row
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: Theme.space-8;
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+                                            alignment: start;
+
+                                            Text {
+                                                text: lm.rank-label;
+                                                font-size: Theme.type-label.size;
+                                                font-weight: 700;
+                                                font-family: Theme.font-mono;
+                                                color: lm.selected ? Theme.accent : Theme.ink-secondary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: lm.display-name;
+                                                font-size: Theme.type-title.size;
+                                                font-weight: 600;
+                                                color: Theme.ink-primary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: Theme.chrome-bg;
+                                                    border-width: 1px;
+                                                    border-color: Theme.line;
+
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-6;
+                                                        padding-right: Theme.space-6;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: lm.language-scope;
+                                                            font-size: Theme.type-caption.size;
+                                                            color: Theme.ink-muted;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: lm.wer-label;
+                                            font-size: Theme.type-caption.size;
+                                            font-family: Theme.font-mono;
+                                            color: Theme.success;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    // Hardware-compatible weight options (INT8 / FP16 / FP32)
+                                    HorizontalLayout {
+                                        spacing: Theme.space-8;
+                                        alignment: start;
+
+                                        if lm.has-int8 : Rectangle {
+                                            height: 30px;
+                                            border-radius: Theme.radius-sm;
+                                            background: lm.int8-selected ? Theme.chrome-bg : Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: lm.int8-selected ? Theme.accent : (lm.int8-downloaded ? Theme.success-deep : Theme.line);
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                spacing: Theme.space-6;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: "INT8 · " + lm.int8-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: lm.int8-selected ? 600 : 500;
+                                                    color: lm.int8-selected ? Theme.ink-primary : Theme.ink-alt;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if lm.int8-downloaded : Text {
+                                                    text: "✓";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 700;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            int8-touch := TouchArea {
+                                                clicked => {
+                                                    root.select-local-variant(lm.id, "int8");
+                                                }
+                                            }
+                                        }
+
+                                        if lm.has-fp16 : Rectangle {
+                                            height: 30px;
+                                            border-radius: Theme.radius-sm;
+                                            background: lm.fp16-selected ? Theme.chrome-bg : Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: lm.fp16-selected ? Theme.accent : (lm.fp16-downloaded ? Theme.success-deep : Theme.line);
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                spacing: Theme.space-6;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: "FP16 · " + lm.fp16-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: lm.fp16-selected ? 600 : 500;
+                                                    color: lm.fp16-selected ? Theme.ink-primary : Theme.ink-alt;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if lm.fp16-downloaded : Text {
+                                                    text: "✓";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 700;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            fp16-touch := TouchArea {
+                                                clicked => {
+                                                    root.select-local-variant(lm.id, "fp16");
+                                                }
+                                            }
+                                        }
+
+                                        if lm.has-fp32 : Rectangle {
+                                            height: 30px;
+                                            border-radius: Theme.radius-sm;
+                                            background: lm.fp32-selected ? Theme.chrome-bg : Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: lm.fp32-selected ? Theme.accent : (lm.fp32-downloaded ? Theme.success-deep : Theme.line);
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                spacing: Theme.space-6;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: "FP32 · " + lm.fp32-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: lm.fp32-selected ? 600 : 500;
+                                                    color: lm.fp32-selected ? Theme.ink-primary : Theme.ink-alt;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if lm.fp32-downloaded : Text {
+                                                    text: "✓";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 700;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            fp32-touch := TouchArea {
+                                                clicked => {
+                                                    root.select-local-variant(lm.id, "fp32");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Download (0-90%) & Warmup Initialization (90-100%) Card
+                        if root.local-models.length > 0 : Rectangle {
+                            border-radius: Theme.radius-lg;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: root.local-downloading ? Theme.accent : Theme.line;
+
+                            VerticalLayout {
+                                padding: Theme.space-12;
+                                spacing: Theme.space-8;
+
+                                if root.local-downloading : VerticalLayout {
+                                    spacing: Theme.space-8;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: Theme.space-8;
+
+                                        Text {
+                                            text: root.local-progress-text;
+                                            font-size: Theme.type-label.size;
+                                            color: Theme.ink-primary;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: root.local-progress-pct-label;
+                                            font-size: Theme.type-meta.size;
+                                            font-weight: 600;
+                                            font-family: Theme.font-mono;
+                                            color: root.local-progress-pct >= 0.9 ? Theme.success : Theme.accent;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    // Two-stage progress track (0-90% Download, 90-100% Engine Init & Warmup)
+                                    Rectangle {
+                                        height: 8px;
+                                        border-radius: Theme.radius-pill;
+                                        background: Theme.sunken-bg;
+                                        clip: true;
+
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            height: parent.height;
+                                            width: parent.width * Math.min(1.0, Math.max(0.0, root.local-progress-pct));
+                                            border-radius: Theme.radius-pill;
+                                            background: root.local-progress-pct >= 0.9 ? Theme.success : Theme.action-bg;
+                                        }
+                                    }
+
+                                    if root.local-progress-pct < 0.9 : HorizontalLayout {
+                                        alignment: end;
+
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.chrome-bg;
+                                            border-width: 1px;
+                                            border-color: Theme.line-strong;
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                alignment: center;
+                                                Text {
+                                                    text: "Cancel";
+                                                    font-size: Theme.type-caption.size;
+                                                    color: Theme.ink-alt;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            cancel-dl-touch := TouchArea {
+                                                clicked => {
+                                                    root.cancel-local-setup();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !root.local-downloading : HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: Theme.space-8;
+
+                                    Rectangle {
+                                        height: 36px;
+                                        border-radius: Theme.radius-md;
+                                        background: dl-btn-touch.pressed
+                                            ? Theme.action-pressed
+                                            : (dl-btn-touch.has-hover
+                                                ? (root.local-selected-ready ? Theme.line : Theme.accent-deep)
+                                                : (root.local-selected-ready ? Theme.chrome-bg : Theme.action-bg));
+                                        border-width: root.local-selected-ready ? 1px : 0px;
+                                        border-color: Theme.line-strong;
+
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-16;
+                                            padding-right: Theme.space-16;
+                                            alignment: center;
+
+                                            Text {
+                                                text: root.local-action-label;
+                                                font-size: Theme.type-label.size;
+                                                font-weight: 600;
+                                                color: root.local-selected-ready ? Theme.ink-primary : Theme.white;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        dl-btn-touch := TouchArea {
+                                            clicked => {
+                                                root.start-local-setup();
+                                            }
+                                        }
+                                    }
+
+                                    if root.local-selected-ready : HorizontalLayout {
+                                        spacing: Theme.space-8;
+                                        alignment: end;
+
+                                        Text {
+                                            text: root.local-engine-badge;
+                                            font-size: Theme.type-caption.size;
+                                            font-family: Theme.font-mono;
+                                            color: Theme.success;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            height: 32px;
+                                            border-radius: Theme.radius-sm;
+                                            background: del-touch.pressed ? Theme.danger-pressed : (del-touch.has-hover ? Theme.danger-hover : Theme.sunken-bg);
+                                            border-width: 1px;
+                                            border-color: Theme.line;
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                alignment: center;
+                                                Text {
+                                                    text: "Delete";
+                                                    font-size: Theme.type-caption.size;
+                                                    color: Theme.error-soft;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            del-touch := TouchArea {
+                                                clicked => {
+                                                    root.delete-local-model();
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1709,7 +2216,7 @@ export component StudioWindow inherits Window {
                     // =================================================================
                     // AI POST-PROCESSING / SMART POLISH (Optional)
                     // =================================================================
-                    HorizontalLayout {
+                    if root.provider-id != "local" : HorizontalLayout {
                         alignment: space-between;
                         VerticalLayout {
                             alignment: center;
@@ -1727,7 +2234,7 @@ export component StudioWindow inherits Window {
                         }
                     }
 
-                    Rectangle {
+                    if root.provider-id != "local" : Rectangle {
                         background: Theme.card-bg;
                         border-radius: Theme.radius-lg;
                         border-width: 1px;

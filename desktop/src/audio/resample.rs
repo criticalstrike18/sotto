@@ -68,6 +68,84 @@ pub fn downmix_interleaved_to_mono(interleaved: &[f32], channels: u16) -> Vec<f3
     mono
 }
 
+/// Resamples a mono f32 stream from `source_sample_rate` to `target_sample_rate` (16,000 Hz)
+/// using a Blackman-windowed sinc anti-aliasing filter.
+pub fn resample_sinc(
+    input: &[f32],
+    source_sample_rate: u32,
+    target_sample_rate: u32,
+) -> Vec<f32> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+
+    if source_sample_rate == target_sample_rate
+        || source_sample_rate == 0
+        || target_sample_rate == 0
+    {
+        return input.to_vec();
+    }
+
+    let ratio = (source_sample_rate as f64) / (target_sample_rate as f64);
+    let output_len = ((input.len() as f64) / ratio).round() as usize;
+    if output_len == 0 {
+        return Vec::new();
+    }
+    let mut output = Vec::with_capacity(output_len);
+
+    // Scale low-pass cutoff down by 1/ratio when downsampling so energy above the
+    // target Nyquist frequency (e.g. 8 kHz for 16 kHz output) does not alias back.
+    const HALF_ZERO_CROSSINGS: f64 = 6.0;
+    let cutoff = if ratio > 1.0 { 1.0 / ratio } else { 1.0 };
+    let half_support = HALF_ZERO_CROSSINGS / cutoff;
+    let max_idx = (input.len() - 1) as isize;
+
+    for i in 0..output_len {
+        let center = (i as f64) * ratio;
+        let start = (center - half_support).ceil().max(0.0) as isize;
+        let end = (center + half_support).floor().min(max_idx as f64) as isize;
+
+        if start > max_idx || start > end {
+            if (center.floor() as usize) < input.len() {
+                output.push(input[center.floor() as usize]);
+            }
+            continue;
+        }
+
+        let mut sum = 0.0f64;
+        let mut weight_sum = 0.0f64;
+
+        for idx in start..=end {
+            let dist = (idx as f64) - center;
+            let u = dist / half_support;
+            if u.abs() >= 1.0 {
+                continue;
+            }
+            // Blackman window over [-half_support, +half_support]
+            let pi_u = std::f64::consts::PI * u;
+            let window = 0.42 + 0.50 * pi_u.cos() + 0.08 * (2.0 * pi_u).cos();
+            let x = dist * cutoff;
+            let sinc = if x.abs() < 1e-9 {
+                1.0
+            } else {
+                let pi_x = std::f64::consts::PI * x;
+                pi_x.sin() / pi_x
+            };
+            let weight = sinc * window;
+            sum += (input[idx as usize] as f64) * weight;
+            weight_sum += weight;
+        }
+
+        if weight_sum.abs() > 1e-12 {
+            output.push((sum / weight_sum) as f32);
+        } else if (center.floor() as usize) < input.len() {
+            output.push(input[center.floor() as usize]);
+        }
+    }
+
+    output
+}
+
 /// Resamples a mono f32 stream from `source_sample_rate` to `target_sample_rate` (16,000 Hz).
 /// Uses an anti-aliased linear interpolation filter.
 pub fn resample_linear(
@@ -158,6 +236,42 @@ mod tests {
 
         let output_16k = resample_linear(&input_48k, 48000, 16000);
         assert_eq!(output_16k.len(), 16000);
+    }
+
+    #[test]
+    fn test_resample_sinc_preserves_passband_and_rejects_aliasing() {
+        // 440 Hz in-band tone at 48 kHz -> 16 kHz should preserve length and amplitude.
+        let in_band: Vec<f32> = (0..48000)
+            .map(|i| ((i as f32) * 440.0 * 2.0 * std::f32::consts::PI / 48000.0).sin())
+            .collect();
+        let out_band = resample_sinc(&in_band, 48000, 16000);
+        assert_eq!(out_band.len(), 16000);
+        let rms_band = (out_band[1000..15000]
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum::<f64>()
+            / 14000.0)
+            .sqrt();
+        assert!((rms_band - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.03);
+
+        // 18 kHz out-of-band tone (>8 kHz Nyquist) at 48 kHz should be strongly attenuated (>35 dB).
+        let high_tone: Vec<f32> = (0..48000)
+            .map(|i| ((i as f32) * 18000.0 * 2.0 * std::f32::consts::PI / 48000.0).sin())
+            .collect();
+        let out_high = resample_sinc(&high_tone, 48000, 16000);
+        assert_eq!(out_high.len(), 16000);
+        let rms_high = (out_high[1000..15000]
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum::<f64>()
+            / 14000.0)
+            .sqrt();
+        assert!(rms_high < 0.015, "18 kHz alias energy leaked through: rms={}", rms_high);
+
+        // 44.1 kHz non-integer ratio output length check
+        let in_44k = vec![0.25f32; 44100];
+        let out_44k = resample_sinc(&in_44k, 44100, 16000);
+        assert_eq!(out_44k.len(), 16000);
     }
 
     #[test]

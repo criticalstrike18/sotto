@@ -77,6 +77,39 @@ impl BiquadHighPass {
     }
 }
 
+/// Target active-speech RMS sweet spot for Whisper & NeMo acoustic encoders (~ -21.4 dBFS).
+pub const TARGET_VOCAL_ACTIVE_RMS: f32 = 0.085;
+
+/// Computes the normalized Root Mean Square (RMS) energy in `[0.0, 1.0]` for `f32` samples.
+pub fn compute_rms_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let x = s as f64;
+            x * x
+        })
+        .sum();
+
+    ((sum_sq / (samples.len() as f64)).sqrt() as f32).min(1.0)
+}
+
+/// Computes the normalized peak amplitude in `[0.0, 1.0]` for `f32` samples.
+pub fn compute_peak_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+
+    samples
+        .iter()
+        .map(|&s| s.abs())
+        .fold(0.0f32, f32::max)
+        .min(1.0)
+}
+
 /// Computes the normalized Root Mean Square (RMS) energy in `[0.0, 1.0]`.
 pub fn compute_rms(samples: &[i16]) -> f32 {
     if samples.is_empty() {
@@ -104,6 +137,43 @@ pub fn compute_peak(samples: &[i16]) -> f32 {
     ((max_abs as f32) / 32768.0).min(1.0)
 }
 
+fn validate_metrics(len: usize, sample_rate: u32, min_duration_ms: u32, silence_threshold_rms: f32, rms: f32, peak: f32) -> AudioValidation {
+    if sample_rate == 0 || len == 0 {
+        return AudioValidation::DiscardGhostTap { duration_ms: 0 };
+    }
+
+    let duration_ms = ((len as f64) / (sample_rate as f64) * 1000.0) as u32;
+    if duration_ms < min_duration_ms {
+        return AudioValidation::DiscardGhostTap { duration_ms };
+    }
+    if rms < silence_threshold_rms {
+        return AudioValidation::DiscardSilence { rms };
+    }
+
+    AudioValidation::Valid {
+        duration_ms,
+        rms,
+        peak,
+    }
+}
+
+/// Inspects recording duration and RMS energy in `f32` to filter out accidental key taps and silence.
+pub fn validate_audio_f32(
+    samples: &[f32],
+    sample_rate: u32,
+    min_duration_ms: u32,
+    silence_threshold_rms: f32,
+) -> AudioValidation {
+    validate_metrics(
+        samples.len(),
+        sample_rate,
+        min_duration_ms,
+        silence_threshold_rms,
+        compute_rms_f32(samples),
+        compute_peak_f32(samples),
+    )
+}
+
 /// Inspects recording duration and RMS energy to filter out accidental key taps and silence.
 pub fn validate_audio(
     samples: &[i16],
@@ -111,28 +181,68 @@ pub fn validate_audio(
     min_duration_ms: u32,
     silence_threshold_rms: f32,
 ) -> AudioValidation {
-    if sample_rate == 0 || samples.is_empty() {
-        return AudioValidation::DiscardGhostTap { duration_ms: 0 };
+    validate_metrics(
+        samples.len(),
+        sample_rate,
+        min_duration_ms,
+        silence_threshold_rms,
+        compute_rms(samples),
+        compute_peak(samples),
+    )
+}
+
+fn trailing_silence_truncate_len<T>(
+    samples: &[T],
+    sample_rate: u32,
+    speech_threshold_rms: f32,
+    pad_ms: u32,
+    frame_rms_fn: impl Fn(&[T]) -> f32,
+) -> Option<usize> {
+    if samples.is_empty() || sample_rate == 0 {
+        return None;
+    }
+    let frame_samples = (sample_rate as usize * 20) / 1000;
+    if frame_samples == 0 || samples.len() <= frame_samples {
+        return None;
     }
 
-    let duration_ms = ((samples.len() as f64) / (sample_rate as f64) * 1000.0) as u32;
-
-    // 1. Ghost-tap filter (tap shorter than minimum duration)
-    if duration_ms < min_duration_ms {
-        return AudioValidation::DiscardGhostTap { duration_ms };
+    let pad_samples = (sample_rate as usize * pad_ms as usize) / 1000;
+    let mut last_speech_idx = None;
+    let mut end_idx = samples.len();
+    while end_idx >= frame_samples {
+        let start_idx = end_idx - frame_samples;
+        if frame_rms_fn(&samples[start_idx..end_idx]) >= speech_threshold_rms {
+            last_speech_idx = Some(end_idx);
+            break;
+        }
+        end_idx = start_idx;
     }
 
-    // 2. Silence / Muted mic filter
-    let rms = compute_rms(samples);
-    if rms < silence_threshold_rms {
-        return AudioValidation::DiscardSilence { rms };
-    }
+    let speech_end = last_speech_idx?;
+    let safe_end = (speech_end + pad_samples).min(samples.len());
+    (safe_end < samples.len()).then_some(safe_end)
+}
 
-    let peak = compute_peak(samples);
-    AudioValidation::Valid {
-        duration_ms,
-        rms,
-        peak,
+/// Trims trailing silence from an `f32` buffer before quantization so quiet decay
+/// is evaluated in full dynamic range.
+pub fn trim_trailing_silence_f32(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    speech_threshold_rms: f32,
+    pad_ms: u32,
+) -> usize {
+    if let Some(safe_end) = trailing_silence_truncate_len(
+        samples,
+        sample_rate,
+        speech_threshold_rms,
+        pad_ms,
+        compute_rms_f32,
+    ) {
+        let trimmed = samples.len() - safe_end;
+        samples.truncate(safe_end);
+        trimmed
+    } else {
+        0
     }
 }
 
@@ -147,81 +257,127 @@ pub fn trim_trailing_silence(
     speech_threshold_rms: f32,
     pad_ms: u32,
 ) -> usize {
-    if samples.is_empty() || sample_rate == 0 {
-        return 0;
+    if let Some(safe_end) = trailing_silence_truncate_len(
+        samples,
+        sample_rate,
+        speech_threshold_rms,
+        pad_ms,
+        compute_rms,
+    ) {
+        let trimmed = samples.len() - safe_end;
+        samples.truncate(safe_end);
+        trimmed
+    } else {
+        0
     }
-
-    let frame_samples = (sample_rate as usize * 20) / 1000; // 20ms frame
-    if frame_samples == 0 || samples.len() <= frame_samples {
-        return 0;
-    }
-
-    let pad_samples = (sample_rate as usize * pad_ms as usize) / 1000;
-    let mut last_speech_idx = None;
-
-    // Scan backwards in 20ms frames
-    let mut end_idx = samples.len();
-    while end_idx >= frame_samples {
-        let start_idx = end_idx - frame_samples;
-        let frame_rms = compute_rms(&samples[start_idx..end_idx]);
-        if frame_rms >= speech_threshold_rms {
-            last_speech_idx = Some(end_idx);
-            break;
-        }
-        end_idx = start_idx;
-    }
-
-    if let Some(speech_end) = last_speech_idx {
-        let safe_end = (speech_end + pad_samples).min(samples.len());
-        if safe_end < samples.len() {
-            let trimmed_count = samples.len() - safe_end;
-            samples.truncate(safe_end);
-            return trimmed_count;
-        }
-    }
-
-    0
 }
 
-/// Speech-Aware Dynamic Automatic Gain Control (AGC) with Tanh Soft-Knee Limiter.
-/// Evaluates both the vocal body (RMS) and transient peaks. Faint whispers and distant voices
-/// are cleanly elevated to optimal transcription amplitude (~ -22 dBFS) while transients
-/// that push past 0.85 are smoothly rounded by a hyperbolic tangent soft-limiter to prevent clipping clicks.
-pub fn apply_digital_gain(samples: &mut [i16], target_peak: f32, max_gain: f32) -> f32 {
+fn percentile_f32(values: &mut [f32], pct: usize) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let idx = ((values.len() - 1) * pct.min(100)) / 100;
+    let (_, &mut val, _) = values.select_nth_unstable_by(idx, |a, b| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    val
+}
+
+/// Speech-Aware Dynamic Automatic Gain Control (AGC) in `f32` with Tanh Soft-Knee Limiter.
+/// Evaluates active-speech RMS and 98th-percentile 20ms frame peaks so isolated transient
+/// clicks (mouse/keyboard taps) never starve quiet speech, while compressing transients > 0.85.
+pub fn apply_digital_gain_f32(samples: &mut [f32], target_peak: f32, max_gain: f32) -> f32 {
     if samples.is_empty() {
         return 1.0;
     }
 
-    let current_peak = compute_peak(samples);
-    let current_rms = compute_rms(samples);
-
-    if current_peak < 0.0005 || current_peak >= target_peak {
+    let raw_peak = compute_peak_f32(samples);
+    let raw_rms = compute_rms_f32(samples);
+    if raw_peak < 0.0005 {
         return 1.0;
     }
 
-    // Target vocal RMS sweet spot for Whisper acoustic encoder: ~0.065 (-24 dBFS)
-    let rms_gain = if current_rms > 0.0005 {
-        0.065 / current_rms
-    } else {
-        target_peak / current_peak
-    };
-    let peak_gain = target_peak / current_peak;
+    const FRAME_LEN: usize = 320; // 20 ms @ 16 kHz
+    let (active_rms, noise_floor, sustained_peak) = if samples.len() >= FRAME_LEN * 2 {
+        let mut frame_rms = Vec::with_capacity(samples.len() / FRAME_LEN);
+        let mut frame_peaks = Vec::with_capacity(samples.len() / FRAME_LEN);
+        for chunk in samples.chunks_exact(FRAME_LEN) {
+            let mut sum_sq = 0.0f64;
+            let mut pk = 0.0f32;
+            for &s in chunk {
+                let x = s as f64;
+                sum_sq += x * x;
+                pk = pk.max(s.abs());
+            }
+            frame_rms.push((sum_sq / FRAME_LEN as f64).sqrt() as f32);
+            frame_peaks.push(pk);
+        }
+        let mut rms_sorted = frame_rms.clone();
+        let nf = percentile_f32(&mut rms_sorted, 15);
+        let sus_pk = percentile_f32(&mut frame_peaks, 98).max(0.0005);
 
-    // Allow vocal-body boosting up to 1.5x of peak gain, capped by max_gain
-    let desired_gain = rms_gain.min(peak_gain * 1.5).max(peak_gain);
+        let speech_gate = (nf * 2.2).max(0.0015);
+        let click_ceiling = (sus_pk * 1.5).max(0.01);
+        let mut active_sq = 0.0f64;
+        let mut active_count = 0usize;
+        for (&r, &pk) in frame_rms.iter().zip(frame_peaks.iter()) {
+            // Exclude isolated transient clicks above 98th-percentile frame peak from speech RMS.
+            if r >= speech_gate && pk <= click_ceiling {
+                active_sq += (r as f64) * (r as f64);
+                active_count += 1;
+            }
+        }
+        let act_rms = if active_count >= 3 || (active_count > 0 && active_count * 10 >= frame_rms.len()) {
+            (active_sq / active_count as f64).sqrt() as f32
+        } else {
+            // Fallback to median frame RMS so a single outlier spike never skews continuous speech.
+            percentile_f32(&mut rms_sorted, 50).max(0.0005)
+        };
+        (act_rms, nf, sus_pk)
+    } else {
+        (raw_rms, raw_rms, raw_peak)
+    };
+
+    if sustained_peak >= target_peak && active_rms >= TARGET_VOCAL_ACTIVE_RMS {
+        return 1.0;
+    }
+
+    // Do not amplify already-loud speech (e.g. active_rms >= 0.085) unless an explicit
+    // high peak-limiting target (>0.80) was requested (e.g. soft-knee compression tests).
+    if active_rms >= TARGET_VOCAL_ACTIVE_RMS && target_peak <= 0.80 && raw_peak >= 0.35 {
+        return 1.0;
+    }
+
+    let peak_gain = (target_peak / sustained_peak.max(0.0005)).max(1.0);
+    let rms_gain = if active_rms > 0.0005 {
+        (TARGET_VOCAL_ACTIVE_RMS / active_rms).max(1.0)
+    } else {
+        peak_gain
+    };
+
+    // Allow vocal-body boosting up to 1.6x of sustained peak headroom so the tanh
+    // soft-knee limiter absorbs occasional spikes without starving quiet speech.
+    let mut desired_gain = if target_peak > 0.80 || active_rms < 0.04 {
+        rms_gain.min(peak_gain * 1.6).max(peak_gain)
+    } else {
+        rms_gain.min(peak_gain * 1.6)
+    };
+    // Avoid over-amplifying room hiss / breath noise into phantom words.
+    if noise_floor > 0.0005 && active_rms > noise_floor * 1.5 {
+        let noise_cap = (0.032 / noise_floor).max(1.0);
+        desired_gain = desired_gain.min(noise_cap);
+    }
     let applied_gain = desired_gain.min(max_gain).max(1.0);
 
     if applied_gain <= 1.01 {
         return 1.0;
     }
 
-    // Soft-knee limiting: values below knee_threshold are scaled linearly.
-    // Values above knee_threshold are smoothly compressed using tanh.
     let knee_threshold = 0.85f32;
     let inv_knee = 1.0 / (1.0 - knee_threshold);
 
     for s in samples.iter_mut() {
-        let x = (*s as f32) / 32768.0 * applied_gain;
+        let x = *s * applied_gain;
         let abs_x = x.abs();
         let y = if abs_x <= knee_threshold {
             x
@@ -230,10 +386,30 @@ pub fn apply_digital_gain(samples: &mut [i16], target_peak: f32, max_gain: f32) 
             let compressed = knee_threshold + (1.0 - knee_threshold) * (over * inv_knee).tanh();
             if x >= 0.0 { compressed } else { -compressed }
         };
-        *s = (y.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        *s = y.clamp(-1.0, 1.0);
     }
 
     applied_gain
+}
+
+/// Speech-Aware Dynamic Automatic Gain Control (AGC) with Tanh Soft-Knee Limiter.
+pub fn apply_digital_gain(samples: &mut [i16], target_peak: f32, max_gain: f32) -> f32 {
+    if samples.is_empty() {
+        return 1.0;
+    }
+    let mut floats: Vec<f32> = samples.iter().map(|&s| (s as f32) / 32768.0).collect();
+    let gain = apply_digital_gain_f32(&mut floats, target_peak, max_gain);
+    if gain > 1.0 {
+        for (dst, &src) in samples.iter_mut().zip(floats.iter()) {
+            let clamped = src.clamp(-1.0, 1.0);
+            *dst = if clamped >= 0.0 {
+                (clamped * 32767.0).round() as i16
+            } else {
+                (clamped * 32768.0).round() as i16
+            };
+        }
+    }
+    gain
 }
 
 #[cfg(test)]
@@ -348,6 +524,29 @@ mod tests {
         // Target length should be around 16000 + 1600 = 17600
         assert_eq!(audio.len(), 17600);
         assert_eq!(trimmed, 14400); // 900ms of dead silence trimmed
+    }
+
+    #[test]
+    fn test_f32_agc_boosts_quiet_speech_despite_isolated_click() {
+        // 2 seconds of quiet speech (~0.005 RMS) + one 1ms isolated click peaking at 0.90.
+        let mut samples: Vec<f32> = (0..32_000)
+            .map(|i| {
+                let t = (i as f32) / 16000.0;
+                (t * 260.0 * 2.0 * std::f32::consts::PI).sin() * 0.007
+            })
+            .collect();
+        for s in &mut samples[8000..8016] {
+            *s = 0.90;
+        }
+        let gain = apply_digital_gain_f32(&mut samples, 0.72, 24.0);
+        assert!(
+            gain > 8.0,
+            "Isolated click must not prevent boosting quiet speech, got gain={}",
+            gain
+        );
+        let boosted_speech_rms = compute_rms_f32(&samples[16000..32000]);
+        assert!(boosted_speech_rms > 0.05, "Speech RMS remained too low: {}", boosted_speech_rms);
+        assert!(compute_peak_f32(&samples) <= 1.0);
     }
 }
 

@@ -9,6 +9,7 @@ export component ProviderCard inherits Rectangle {
     in property <int> logo-w: 20;
     in property <int> logo-h: 20;
     in property <string> title: "";
+    in property <string> meta: "";
     in property <bool> selected: false;
 
     out property <length> logo-cy: logo-img.y + logo-img.height / 2;
@@ -31,11 +32,11 @@ export component ProviderCard inherits Rectangle {
     HorizontalLayout {
         padding-left: Theme.space-16;
         padding-right: Theme.space-16;
-        alignment: start;
+        spacing: Theme.space-12;
+        alignment: root.meta != "" ? space-between : start;
 
         VerticalLayout {
             alignment: center;
-            horizontal-stretch: 1;
 
             logo-row := HorizontalLayout {
                 spacing: Theme.space-8;
@@ -55,6 +56,18 @@ export component ProviderCard inherits Rectangle {
                     color: root.selected ? Theme.ink-primary : Theme.ink-alt;
                     vertical-alignment: center;
                 }
+            }
+        }
+
+        if root.meta != "" : VerticalLayout {
+            alignment: center;
+
+            Text {
+                text: root.meta;
+                font-size: Theme.type-caption.size;
+                font-family: Theme.font-mono;
+                color: root.selected ? Theme.accent : Theme.ink-muted;
+                vertical-alignment: center;
             }
         }
     }

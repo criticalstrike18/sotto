@@ -4,15 +4,29 @@
 // providers without restarting the engine.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::gemini::{GeminiClient, DEFAULT_GEMINI_MODEL};
 use super::groq::{GroqClient, TranscriptionResult, DEFAULT_GROQ_MODEL};
+use super::hardware::detect_hardware_profile;
+use super::local_catalog::{
+    find_model, find_precision, recommended_default_selection, resolve_precision_for_hardware,
+    ExecutionBackend, LocalCompany, PrecisionTier,
+};
+use super::local_downloader::is_model_and_runtime_ready;
+use super::local_engine::LocalSttEngine;
 
 pub const PROVIDER_GROQ: &str = "groq";
 pub const PROVIDER_GEMINI: &str = "gemini";
+pub const PROVIDER_LOCAL: &str = "local";
 
 pub const FALLBACK_GROQ_MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
 pub const FALLBACK_GEMINI_MODELS: &[&str] = &[DEFAULT_GEMINI_MODEL];
+
+/// Local inference runs cleanly on <= 20s-26s pause-split WAV segments (~640-832 KB PCM16).
+/// Tighter chunks cap Conformer attention tensors (`O(T^2)`) & audio RAM far lower without hurting quality.
+pub const LOCAL_CHUNK_SOFT_BYTES: usize = 16_000 * 2 * 20;
+pub const LOCAL_CHUNK_HARD_BYTES: usize = 16_000 * 2 * 26;
 
 /// Gemini's `generateContent` inlineData request body is limited to ~20 MB and
 /// base64 expands audio by 4/3, so a 14 MB WAV stays safely below the cap.
@@ -27,6 +41,10 @@ pub struct Transcriber {
     active_provider: String,
     groq: Option<GroqClient>,
     gemini: Option<GeminiClient>,
+    local_engine: LocalSttEngine,
+    local_model_id: String,
+    local_precision: PrecisionTier,
+    local_backend: ExecutionBackend,
     language: String,
 }
 
@@ -61,10 +79,24 @@ impl Transcriber {
         }
         gemini.set_language(language.to_string());
 
+        let hw = detect_hardware_profile();
+        let (default_local_model, default_local_prec) =
+            recommended_default_selection(LocalCompany::Nvidia, language, hw)
+                .unwrap_or(("parakeet-tdt-0.6b-v2", PrecisionTier::Int8));
+        let default_local_backend = find_model(default_local_model)
+            .and_then(|m| find_precision(m, default_local_prec))
+            .and_then(|p| resolve_precision_for_hardware(p, hw))
+            .map(|r| r.backend)
+            .unwrap_or(hw.preferred_backend);
+
         Self {
             active_provider: normalize_provider(active).to_string(),
             groq: Some(groq),
             gemini: Some(gemini),
+            local_engine: LocalSttEngine::new(),
+            local_model_id: default_local_model.to_string(),
+            local_precision: default_local_prec,
+            local_backend: default_local_backend,
             language: language.to_string(),
         }
     }
@@ -132,10 +164,24 @@ impl Transcriber {
         }
         gemini.set_language(language.to_string());
 
+        let hw = detect_hardware_profile();
+        let (default_local_model, default_local_prec) =
+            recommended_default_selection(LocalCompany::Nvidia, language, hw)
+                .unwrap_or(("parakeet-tdt-0.6b-v2", PrecisionTier::Int8));
+        let default_local_backend = find_model(default_local_model)
+            .and_then(|m| find_precision(m, default_local_prec))
+            .and_then(|p| resolve_precision_for_hardware(p, hw))
+            .map(|r| r.backend)
+            .unwrap_or(hw.preferred_backend);
+
         Self {
             active_provider: normalize_provider(active).to_string(),
             groq: Some(groq),
             gemini: Some(gemini),
+            local_engine: LocalSttEngine::new(),
+            local_model_id: default_local_model.to_string(),
+            local_precision: default_local_prec,
+            local_backend: default_local_backend,
             language: language.to_string(),
         }
     }
@@ -170,12 +216,69 @@ impl Transcriber {
                     g.set_model(model);
                 }
             }
+            PROVIDER_LOCAL => {
+                self.local_model_id = model;
+            }
             _ => {
                 if let Some(g) = self.groq.as_mut() {
                     g.set_model(model);
                 }
             }
         }
+    }
+
+    pub fn set_local_selection(
+        &mut self,
+        model_id: String,
+        precision: PrecisionTier,
+        backend: ExecutionBackend,
+    ) {
+        self.local_model_id = model_id;
+        self.local_precision = precision;
+        self.local_backend = backend;
+    }
+
+    pub fn with_local_engine(mut self, engine: LocalSttEngine) -> Self {
+        self.local_engine = engine;
+        self
+    }
+
+    pub fn local_selection(&self) -> (&str, PrecisionTier, ExecutionBackend) {
+        (&self.local_model_id, self.local_precision, self.local_backend)
+    }
+
+    pub fn local_engine(&self) -> &LocalSttEngine {
+        &self.local_engine
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.active_provider == PROVIDER_LOCAL
+    }
+
+    pub fn take_local_run_steps(&self) -> Vec<crate::telemetry::TelemetryStepRecord> {
+        self.local_engine.take_last_inference_steps()
+    }
+
+    pub fn unload_local_if_idle(&self, idle_timeout: Duration) -> bool {
+        self.local_engine.unload_if_idle(idle_timeout)
+    }
+
+    pub fn unload_local_now(&self) -> bool {
+        self.local_engine.unload_now()
+    }
+
+    pub fn compact_local_cpu_if_idle(&self, idle_timeout: Duration) -> bool {
+        self.local_engine.compact_cpu_if_idle(idle_timeout)
+    }
+
+    pub fn has_gpu_resident_local_model(&self) -> bool {
+        self.local_engine.has_gpu_resident_model()
+    }
+
+    pub fn is_local_ready_and_unloaded(&self) -> bool {
+        self.active_provider == PROVIDER_LOCAL
+            && !self.local_engine.is_loaded()
+            && self.has_usable_key()
     }
 
     /// Cloned Groq client for the Smart-LLM post-processing path (None if absent).
@@ -195,6 +298,7 @@ impl Transcriber {
     pub fn provider_model(&self, provider: &str) -> &str {
         match normalize_provider(provider) {
             PROVIDER_GEMINI => self.gemini.as_ref().map(|g| g.model()).unwrap_or(DEFAULT_GEMINI_MODEL),
+            PROVIDER_LOCAL => &self.local_model_id,
             _ => self.groq.as_ref().map(|g| g.model()).unwrap_or(DEFAULT_GROQ_MODEL),
         }
     }
@@ -202,17 +306,23 @@ impl Transcriber {
     pub fn has_usable_key(&self) -> bool {
         match self.active_provider.as_str() {
             PROVIDER_GEMINI => self.gemini.as_ref().map(|g| g.has_api_key()).unwrap_or(false),
+            PROVIDER_LOCAL => find_model(&self.local_model_id)
+                .map(|m| is_model_and_runtime_ready(m, self.local_precision, self.local_backend))
+                .unwrap_or(false),
             _ => self.groq.as_ref().map(|g| g.has_api_key()).unwrap_or(false),
         }
     }
 
     /// Safe per-chunk WAV budgets for the active provider's request encoding.
-    /// Groq uses multipart (raw WAV), while Gemini inlines base64 JSON.
+    /// Groq uses multipart (raw WAV), Gemini inlines base64 JSON, and Local keeps
+    /// segments bounded to <= 45s for fast TensorRT-RTX / CUDA / CPU decoding.
     ///
-    /// When Gemini has a key it can receive a failed Groq chunk, so the smaller
-    /// Gemini budget applies even if Groq is active: a Groq-sized 24 MB chunk
-    /// would expand past Gemini's inline request limit and lose the failover.
+    /// When Groq is active and Gemini has a key, Gemini can receive a failed Groq
+    /// chunk so the smaller Gemini budget applies. Local mode NEVER fails over to cloud.
     pub fn chunk_limits(&self) -> (usize, usize) {
+        if self.active_provider == PROVIDER_LOCAL {
+            return (LOCAL_CHUNK_SOFT_BYTES, LOCAL_CHUNK_HARD_BYTES);
+        }
         let gemini_reachable = self
             .gemini
             .as_ref()
@@ -234,24 +344,60 @@ impl Transcriber {
     pub fn chip_text(&self) -> String {
         match self.active_provider.as_str() {
             PROVIDER_GEMINI => format!("Gemini {}", self.active_model()),
+            PROVIDER_LOCAL => format!(
+                "Local {} ({})",
+                self.local_model_id,
+                self.local_precision.label()
+            ),
             _ => format!("Groq {}", self.active_model()),
         }
     }
 
     /// Runs transcription through the active provider's client.
-    /// If all keys of the active provider fail or exhaust, seamlessly falls back to the other provider.
+    /// If all keys of a cloud provider fail or exhaust, seamlessly falls back to the other cloud provider.
+    /// Local mode guarantees strict offline privacy with zero cloud failover.
     pub async fn transcribe(&self, wav_bytes: Vec<u8>) -> Result<TranscriptionResult, String> {
         self.transcribe_with_prompt(wav_bytes, None).await
     }
 
-    /// Prompt-aware variant used by long-recording chunk stitching. The prompt
-    /// is normally the tail of the previous chunk's transcript, so the provider
-    /// keeps spelling, casing, and punctuation continuous across the split.
-    pub async fn transcribe_with_prompt(
+    /// Transcribes pre-filtered 16 kHz mono `f32` samples directly when Local mode
+    /// is active (avoiding WAV encode/decode roundtrips), or falls back to `wav_bytes`.
+    pub async fn transcribe_samples_or_wav(
         &self,
         wav_bytes: Vec<u8>,
+        samples_f32: Option<Vec<f32>>,
         prompt: Option<&str>,
     ) -> Result<TranscriptionResult, String> {
+        if self.active_provider == PROVIDER_LOCAL {
+            let wav_len = wav_bytes.len();
+            let engine = self.local_engine.clone();
+            let model_id = self.local_model_id.clone();
+            let precision = self.local_precision;
+            let backend = self.local_backend;
+            let language = self.language.clone();
+
+            let out = tokio::task::spawn_blocking(move || match samples_f32 {
+                Some(samples) => {
+                    engine.transcribe_samples(&samples, &model_id, precision, backend, &language)
+                }
+                None => engine.transcribe_wav(&wav_bytes, &model_id, precision, backend, &language),
+            })
+            .await
+            .map_err(|e| format!("Local inference worker failed: {}", e))??;
+
+            return Ok(TranscriptionResult {
+                text: out.text,
+                latency_ms: out.latency_ms as u128,
+                wav_bytes_len: wav_len,
+                model: format!(
+                    "{} ({} / {})",
+                    self.local_model_id,
+                    self.local_precision.label(),
+                    out.backend.short_label()
+                ),
+            });
+        }
+
         if self.active_provider == PROVIDER_GEMINI {
             let primary_err = match self.gemini.as_ref().filter(|g| g.has_api_key()) {
                 Some(gemini) => match gemini.transcribe_with_prompt(wav_bytes.clone(), prompt).await {
@@ -293,6 +439,27 @@ impl Transcriber {
         }
     }
 
+    /// Blocking counterpart to [`transcribe_samples_or_wav`].
+    pub fn transcribe_blocking_samples_or_wav(
+        &self,
+        wav_bytes: Vec<u8>,
+        samples_f32: Option<Vec<f32>>,
+        prompt: Option<&str>,
+    ) -> Result<TranscriptionResult, String> {
+        super::shared_runtime()?.block_on(self.transcribe_samples_or_wav(wav_bytes, samples_f32, prompt))
+    }
+
+    /// Prompt-aware variant used by long-recording chunk stitching. The prompt
+    /// is normally the tail of the previous chunk's transcript, so the provider
+    /// keeps spelling, casing, and punctuation continuous across the split.
+    pub async fn transcribe_with_prompt(
+        &self,
+        wav_bytes: Vec<u8>,
+        prompt: Option<&str>,
+    ) -> Result<TranscriptionResult, String> {
+        self.transcribe_samples_or_wav(wav_bytes, None, prompt).await
+    }
+
     /// Synchronous convenience wrapper for non-async calling threads.
     pub fn transcribe_blocking(&self, wav_bytes: Vec<u8>) -> Result<TranscriptionResult, String> {
         self.transcribe_blocking_with_prompt(wav_bytes, None)
@@ -314,6 +481,8 @@ pub fn normalize_provider(p: &str) -> &str {
     let lower = p.trim().to_lowercase();
     if lower == PROVIDER_GEMINI {
         PROVIDER_GEMINI
+    } else if lower == PROVIDER_LOCAL {
+        PROVIDER_LOCAL
     } else {
         PROVIDER_GROQ
     }
@@ -367,5 +536,29 @@ mod tests {
             gemini_only.chunk_limits(),
             (GEMINI_INLINE_SOFT_BYTES, GEMINI_INLINE_HARD_BYTES)
         );
+    }
+
+    #[test]
+    fn local_provider_uses_local_chunk_limits_and_no_cloud_failover() {
+        let mut local = Transcriber::new(
+            PROVIDER_LOCAL,
+            key("groq-key"),
+            None,
+            key("gemini-key"),
+            None,
+        );
+        assert_eq!(local.active_provider(), PROVIDER_LOCAL);
+        assert_eq!(
+            local.chunk_limits(),
+            (LOCAL_CHUNK_SOFT_BYTES, LOCAL_CHUNK_HARD_BYTES),
+            "Local provider must keep small 20s-26s chunks even when cloud keys exist"
+        );
+        local.set_local_selection(
+            "parakeet-tdt-0.6b-v2".to_string(),
+            PrecisionTier::Int8,
+            ExecutionBackend::Cpu,
+        );
+        assert!(local.chip_text().starts_with("Local parakeet-tdt-0.6b-v2"));
+        assert!(!local.unload_local_if_idle(Duration::ZERO));
     }
 }

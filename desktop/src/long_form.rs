@@ -43,9 +43,16 @@ pub struct LongFormOutcome {
     /// Final stitched transcript. Empty when `error` is set.
     pub text: String,
     pub total_duration_ms: u32,
+    pub chunk_count: usize,
     /// Ordered snapshot for the safety net. On success every entry is `Text`;
     /// on failure, unresolved chunks are `Audio` and completed ones `Text`.
     pub segments: Vec<RetrySegment>,
+    /// Captured WAV buffers per chunk when telemetry dataset recording is enabled.
+    pub audio_chunks: Vec<Vec<u8>>,
+    pub processing_started_ms: Option<u128>,
+    pub output_produced_ms: Option<u128>,
+    pub transcribe_ms: u64,
+    pub steps: Vec<crate::telemetry::TelemetryStepRecord>,
     pub error: Option<String>,
 }
 
@@ -57,6 +64,11 @@ impl LongFormResolution {
             Some(Ok(outcome)) => outcome,
             Some(Err(_)) => WorkerOutcome {
                 segments: Vec::new(),
+                audio_chunks: Vec::new(),
+                processing_started_ms: None,
+                output_produced_ms: None,
+                transcribe_ms: 0,
+                steps: Vec::new(),
                 error: Some("Chunk transcription worker panicked".to_string()),
             },
             None => WorkerOutcome::default(),
@@ -73,10 +85,17 @@ impl LongFormResolution {
             String::new()
         };
 
+        let chunk_count = outcome.segments.len();
         LongFormOutcome {
             text,
             total_duration_ms: self.total_duration_ms,
+            chunk_count,
             segments: outcome.segments,
+            audio_chunks: outcome.audio_chunks,
+            processing_started_ms: outcome.processing_started_ms,
+            output_produced_ms: outcome.output_produced_ms,
+            transcribe_ms: outcome.transcribe_ms,
+            steps: outcome.steps,
             error: outcome.error,
         }
     }
@@ -85,6 +104,11 @@ impl LongFormResolution {
 #[derive(Default)]
 struct WorkerOutcome {
     segments: Vec<RetrySegment>,
+    audio_chunks: Vec<Vec<u8>>,
+    processing_started_ms: Option<u128>,
+    output_produced_ms: Option<u128>,
+    transcribe_ms: u64,
+    steps: Vec<crate::telemetry::TelemetryStepRecord>,
     error: Option<String>,
 }
 
@@ -92,6 +116,7 @@ struct WorkerOutcome {
 /// recorder starts; `finish` or `cancel` consumes it on stop/cancel.
 pub struct LongFormSession {
     recorder: Arc<Mutex<Option<AudioRecorder>>>,
+    retain_f32: bool,
     stop_tx: Option<Sender<()>>,
     job_tx: Option<Sender<PreparedChunk>>,
     pump: Option<JoinHandle<()>>,
@@ -105,6 +130,7 @@ impl LongFormSession {
         recorder: Arc<Mutex<Option<AudioRecorder>>>,
         transcriber: Transcriber,
     ) -> Self {
+        let retain_f32 = transcriber.is_local();
         {
             let mut guard = match recorder.lock() {
                 Ok(guard) => guard,
@@ -113,6 +139,7 @@ impl LongFormSession {
             if let Some(rec) = guard.as_mut() {
                 let (soft, hard) = transcriber.chunk_limits();
                 rec.set_chunk_limits(soft, hard);
+                rec.set_retain_f32_samples(retain_f32);
             }
         }
 
@@ -122,10 +149,11 @@ impl LongFormSession {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let pump_recorder = Arc::clone(&recorder);
         let pump_tx = job_tx.clone();
-        let pump = thread::spawn(move || pump_loop(pump_recorder, pump_tx, stop_rx));
+        let pump = thread::spawn(move || pump_loop(pump_recorder, retain_f32, pump_tx, stop_rx));
 
         Self {
             recorder,
+            retain_f32,
             stop_tx: Some(stop_tx),
             job_tx: Some(job_tx),
             pump: Some(pump),
@@ -217,7 +245,7 @@ impl LongFormSession {
 
             match polled {
                 Ok(Some(sealed)) => {
-                    if let Some(prepared) = chunker::prepare_chunk(sealed.pcm16k) {
+                    if let Some(prepared) = chunker::prepare_chunk_f32(sealed.samples16k, self.retain_f32) {
                         if let Err(e) = self.send_prepared(prepared) {
                             eprintln!("[LongForm] Failed to queue a sealed chunk: {}", e);
                             return;
@@ -261,6 +289,7 @@ impl LongFormSession {
 
 fn pump_loop(
     recorder: Arc<Mutex<Option<AudioRecorder>>>,
+    retain_f32: bool,
     job_tx: Sender<PreparedChunk>,
     stop_rx: Receiver<()>,
 ) {
@@ -285,7 +314,7 @@ fn pump_loop(
             Ok(Some(sealed)) => {
                 // Filtering/AGC/WAV encoding happens outside the recorder lock
                 // so an audio callback never waits for this pass.
-                if let Some(prepared) = chunker::prepare_chunk(sealed.pcm16k) {
+                if let Some(prepared) = chunker::prepare_chunk_f32(sealed.samples16k, retain_f32) {
                     println!(
                         "[LongForm] Sealed chunk queued: {}ms ({} bytes WAV)",
                         prepared.duration_ms,
@@ -340,12 +369,17 @@ fn run_worker(rx: Receiver<PreparedChunk>, transcriber: Transcriber) -> WorkerOu
         };
         let prompt_opt = (!prompt.is_empty()).then_some(prompt.as_str());
 
-        // Clone only for the call: on failure the original WAV is retained in
-        // the retry snapshot, and on success the original is dropped. A panic
-        // inside the provider client must not take down the whole take: treat
-        // it like a failed request and keep every earlier segment.
+        let capture_for_telemetry = crate::telemetry::is_enabled();
+        // Clone only for the call: on failure (or telemetry capture) the original
+        // WAV is retained; otherwise it is dropped as soon as transcription returns.
+        // A panic inside the provider client must not take down the whole take.
+        if outcome.processing_started_ms.is_none() {
+            outcome.processing_started_ms = Some(crate::telemetry::now_unix_ms());
+        }
+        let wav_for_call = job.wav_bytes.clone();
+        let samples_for_call = job.samples_f32;
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            transcriber.transcribe_blocking_with_prompt(job.wav_bytes.clone(), prompt_opt)
+            transcriber.transcribe_blocking_samples_or_wav(wav_for_call, samples_for_call, prompt_opt)
         }));
         let result = match attempt {
             Ok(result) => result,
@@ -353,22 +387,50 @@ fn run_worker(rx: Receiver<PreparedChunk>, transcriber: Transcriber) -> WorkerOu
         };
         match result {
             Ok(result) => {
+                outcome.output_produced_ms = Some(crate::telemetry::now_unix_ms());
+                outcome.transcribe_ms = outcome.transcribe_ms.saturating_add(result.latency_ms as u64);
+                let chunk_steps = transcriber.take_local_run_steps();
+                if chunk_steps.is_empty() {
+                    let trace = crate::telemetry::StepTrace::start(
+                        "chunk_transcribed",
+                        Some(serde_json::json!({
+                            "chunk_index": outcome.segments.len() + 1,
+                            "duration_ms": job.duration_ms,
+                            "latency_ms": result.latency_ms,
+                        })),
+                    );
+                    outcome.steps.extend(trace.into_steps_and_summary().0);
+                } else {
+                    outcome.steps.extend(chunk_steps);
+                }
                 println!(
                     "[LongForm] Chunk transcribed in {}ms ({} chars): \"{}\"",
                     result.latency_ms,
                     result.text.chars().count(),
                     truncate_for_log(&result.text, 120)
                 );
+                if capture_for_telemetry {
+                    outcome.audio_chunks.push(job.wav_bytes);
+                }
                 outcome.segments.push(RetrySegment::Text(result.text));
             }
             Err(e) => {
+                outcome.output_produced_ms = None;
+                let chunk_steps = transcriber.take_local_run_steps();
+                outcome.steps.extend(chunk_steps);
                 eprintln!("[LongForm] Chunk transcription failed: {}", e);
                 outcome.error = Some(e);
+                if capture_for_telemetry {
+                    outcome.audio_chunks.push(job.wav_bytes.clone());
+                }
                 outcome
                     .segments
                     .push(RetrySegment::audio(job.wav_bytes, job.duration_ms));
             }
         }
+        // Release per-chunk transient working-set pages immediately so active RAM stays
+        // flat across chunks instead of climbing during long dictations.
+        crate::trim_working_set();
     }
 
     outcome
@@ -377,6 +439,7 @@ fn run_worker(rx: Receiver<PreparedChunk>, transcriber: Transcriber) -> WorkerOu
 fn prepared_from_payload(payload: AudioPayload) -> PreparedChunk {
     PreparedChunk {
         wav_bytes: payload.wav_bytes,
+        samples_f32: payload.samples_f32,
         duration_ms: payload.duration_ms,
         rms: payload.rms,
         peak: payload.peak,
@@ -415,6 +478,7 @@ mod tests {
         let payload = AudioPayload {
             wav_bytes: vec![1, 2, 3],
             pcm_samples: vec![10, 20],
+            samples_f32: None,
             duration_ms: 42,
             rms: 0.1,
             peak: 0.2,

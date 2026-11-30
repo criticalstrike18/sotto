@@ -277,9 +277,8 @@ fn test_all_click_paths() {
 
         let cards: Vec<_> =
             ElementHandle::find_by_element_id(&studio, "ProviderCard::card-touch").collect();
-        if !cards.is_empty() {
-            cards[0].single_click(PointerEventButton::Left).await;
-        }
+        assert!(cards.len() >= 3, "Providers tab must render Groq, Gemini, and Local Model cards");
+        cards[0].single_click(PointerEventButton::Left).await;
         click("KeyPoolManager::add-touch", ElementHandle::find_by_element_id(&studio, "KeyPoolManager::add-touch").next()).await;
         click("KeyPoolManager::del-touch", ElementHandle::find_by_element_id(&studio, "KeyPoolManager::del-touch").next()).await;
         let models: Vec<_> =
@@ -305,6 +304,7 @@ fn test_all_click_paths() {
         studio.on_select_language(move |code| ls_c.borrow_mut().push(code.to_string()));
         click_providers(&studio, "StudioWindow::c1-touch").await;
         click_providers(&studio, "StudioWindow::c2-touch").await;
+        cards[2].single_click(PointerEventButton::Left).await;
 
         // Phase 9: StudioWindow Customization tab interactions (triggers, toggles, hotkey slot actions, save, stage preview pill).
         studio.set_active_tab(2);
@@ -371,7 +371,11 @@ fn test_all_click_paths() {
         Some((102, "Second virtualized item".to_string())),
         "live virtualized HistoryCard copy click must forward exact (id, transcript)"
     );
-    assert_eq!(*prov_selected.borrow(), vec!["groq".to_string()], "clicking first ProviderCard selects groq");
+    assert_eq!(
+        *prov_selected.borrow(),
+        vec!["groq".to_string(), "local".to_string()],
+        "clicking first and third ProviderCards selects groq then local"
+    );
     assert_eq!(*lang_selected.borrow(), vec!["es".to_string(), "ja".to_string()], "2-column dropdown clicks must fire select_language");
     assert_eq!(*key_added.borrow(), vec![("gemini".to_string(), "AIza_pool_added_99".to_string())]);
     assert_eq!(*key_removed.borrow(), vec![("gemini".to_string(), "AIza_existing_pool_1".to_string())]);

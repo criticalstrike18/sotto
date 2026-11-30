@@ -169,8 +169,7 @@ impl CaptureTiming {
 }
 
 pub fn timing_log_path() -> PathBuf {
-    let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let dir = Path::new(&appdata).join("Sotto");
+    let dir = crate::config::sotto_app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
     dir.join("capture_timing.jsonl")
 }
