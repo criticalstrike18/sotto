@@ -7,6 +7,10 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/criticalstrike18/sotto"
 readme = "../README.md"
 
+[features]
+default = []
+local-telemetry = []
+
 [lib]
 name = "sotto_desktop"
 path = "src/lib.rs"

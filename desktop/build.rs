@@ -41,7 +41,11 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/icons/sotto.ico");
     println!("cargo:rerun-if-changed=src/main.rs");
-    println!("cargo:rerun-if-changed=src/telemetry.rs");
+    println!("cargo:rerun-if-changed=src/telemetry/mod.rs");
+    println!("cargo:rerun-if-changed=src/telemetry/noop.rs");
+    if std::env::var_os("CARGO_FEATURE_LOCAL_TELEMETRY").is_some() {
+        println!("cargo:rerun-if-changed=src/telemetry/recorder.rs");
+    }
     let build_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

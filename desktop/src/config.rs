@@ -203,8 +203,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub post_process_style: i32,
 
-    // Local telemetry & validation dataset capture (on by default in release builds)
-    #[serde(default = "default_true")]
+    // Local telemetry & validation dataset capture (staging opt-in via `local-telemetry` feature)
+    #[serde(default = "default_telemetry_enabled")]
     pub telemetry_enabled: bool,
 }
 
@@ -248,7 +248,7 @@ impl Default for AppConfig {
             post_process_llm_provider: default_llm_provider(),
             post_process_llm_model: default_llm_model(),
             post_process_style: 0,
-            telemetry_enabled: true,
+            telemetry_enabled: default_telemetry_enabled(),
         }
     }
 }
@@ -492,15 +492,15 @@ mod tests {
         assert_eq!(cfg.local_company, "nvidia");
         assert!(cfg.local_model_id.is_empty());
         assert!(cfg.local_precision.is_empty());
-        assert!(cfg.telemetry_enabled);
+        assert_eq!(cfg.telemetry_enabled, cfg!(feature = "local-telemetry"));
     }
 
     #[test]
-    fn telemetry_defaults_enabled_for_legacy_configs() {
+    fn telemetry_defaults_match_build_feature_for_legacy_configs() {
         let mut value = serde_json::to_value(AppConfig::default()).unwrap();
         value.as_object_mut().unwrap().remove("telemetry_enabled");
         let cfg: AppConfig = serde_json::from_value(value).unwrap();
-        assert!(cfg.telemetry_enabled);
+        assert_eq!(cfg.telemetry_enabled, cfg!(feature = "local-telemetry"));
     }
 
     #[test]
@@ -528,6 +528,10 @@ mod tests {
                 .join("Sotto")
         );
     }
+}
+
+fn default_telemetry_enabled() -> bool {
+    cfg!(feature = "local-telemetry")
 }
 
 fn default_local_company() -> String {

@@ -30,6 +30,9 @@ take_screenshot.ps1
 /studio_*.bmp
 desktop/evals/
 
+# Staging-only telemetry & WAV dataset recorder (untracked/omitted copies ignored on release-main)
+desktop/src/telemetry/recorder.rs
+
 # OS files
 .DS_Store
 Thumbs.db
