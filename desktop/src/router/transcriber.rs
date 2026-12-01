@@ -11,7 +11,7 @@ use super::groq::{GroqClient, TranscriptionResult, DEFAULT_GROQ_MODEL};
 use super::hardware::detect_hardware_profile;
 use super::local_catalog::{
     find_model, find_precision, recommended_default_selection, resolve_precision_for_hardware,
-    ExecutionBackend, LocalCompany, PrecisionTier,
+    supports_language, ExecutionBackend, LocalCompany, PrecisionTier,
 };
 use super::local_downloader::is_model_and_runtime_ready;
 use super::local_engine::LocalSttEngine;
@@ -303,12 +303,42 @@ impl Transcriber {
         }
     }
 
+    /// Returns a human-readable reason why local transcription cannot start right now,
+    /// or `None` when the selected local model, weights, runtime, and language are ready.
+    pub fn local_preflight_error(&self) -> Option<String> {
+        if self.active_provider != PROVIDER_LOCAL {
+            return None;
+        }
+        let model_id = self.local_model_id.trim();
+        if model_id.is_empty() {
+            return Some(format!(
+                "No local model supports language '{}'. Open Studio to switch language or provider.",
+                self.language
+            ));
+        }
+        let Some(model) = find_model(model_id) else {
+            return Some(format!("Selected local model '{}' was not found.", model_id));
+        };
+        if !supports_language(model, &self.language) {
+            return Some(format!(
+                "{} does not support language '{}'. Switch language or pick a compatible model in Studio.",
+                model.display_name, self.language
+            ));
+        }
+        if !is_model_and_runtime_ready(model, self.local_precision, self.local_backend) {
+            return Some(format!(
+                "{} ({}) is not downloaded yet. Open Studio to download & warm up.",
+                model.display_name,
+                self.local_precision.label()
+            ));
+        }
+        None
+    }
+
     pub fn has_usable_key(&self) -> bool {
         match self.active_provider.as_str() {
             PROVIDER_GEMINI => self.gemini.as_ref().map(|g| g.has_api_key()).unwrap_or(false),
-            PROVIDER_LOCAL => find_model(&self.local_model_id)
-                .map(|m| is_model_and_runtime_ready(m, self.local_precision, self.local_backend))
-                .unwrap_or(false),
+            PROVIDER_LOCAL => self.local_preflight_error().is_none(),
             _ => self.groq.as_ref().map(|g| g.has_api_key()).unwrap_or(false),
         }
     }
@@ -369,6 +399,9 @@ impl Transcriber {
         prompt: Option<&str>,
     ) -> Result<TranscriptionResult, String> {
         if self.active_provider == PROVIDER_LOCAL {
+            if let Some(err) = self.local_preflight_error() {
+                return Err(err);
+            }
             let wav_len = wav_bytes.len();
             let engine = self.local_engine.clone();
             let model_id = self.local_model_id.clone();
@@ -560,5 +593,33 @@ mod tests {
         );
         assert!(local.chip_text().starts_with("Local parakeet-tdt-0.6b-v2"));
         assert!(!local.unload_local_if_idle(Duration::ZERO));
+    }
+
+    #[test]
+    fn local_unsupported_language_and_empty_model_block_preflight() {
+        let mut local = Transcriber::with_language(
+            PROVIDER_LOCAL,
+            None,
+            None,
+            None,
+            None,
+            "hi",
+        );
+        local.set_local_selection(
+            "parakeet-tdt-0.6b-v2".to_string(),
+            PrecisionTier::Int8,
+            ExecutionBackend::Cpu,
+        );
+        assert!(!local.has_usable_key());
+        let err = local.local_preflight_error().expect("hi must fail local preflight");
+        assert!(err.contains("does not support language 'hi'"));
+
+        local.set_local_selection(String::new(), PrecisionTier::Int8, ExecutionBackend::Cpu);
+        let empty_err = local.local_preflight_error().expect("empty model id must fail preflight");
+        assert!(empty_err.contains("No local model supports"));
+
+        let rt = crate::router::shared_runtime().unwrap();
+        let res = rt.block_on(local.transcribe_samples_or_wav(vec![0u8; 64], Some(vec![0.0; 1600]), None));
+        assert!(res.is_err());
     }
 }

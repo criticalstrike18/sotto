@@ -141,6 +141,152 @@ pub fn is_rate_hallucination(text: &str, duration_ms: u32) -> bool {
     words_per_sec > MAX_HUMAN_WORDS_PER_SEC
 }
 
+fn is_numeric_token(clean_token: &str) -> bool {
+    if clean_token.is_empty() {
+        return false;
+    }
+    if clean_token.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        clean_token.to_ascii_lowercase().as_str(),
+        "zero"
+            | "one"
+            | "two"
+            | "three"
+            | "four"
+            | "five"
+            | "six"
+            | "seven"
+            | "eight"
+            | "nine"
+            | "ten"
+            | "eleven"
+            | "twelve"
+            | "thirteen"
+            | "fourteen"
+            | "fifteen"
+            | "sixteen"
+            | "seventeen"
+            | "eighteen"
+            | "nineteen"
+            | "twenty"
+            | "thirty"
+            | "forty"
+            | "fifty"
+            | "sixty"
+            | "seventy"
+            | "eighty"
+            | "ninety"
+            | "hundred"
+            | "thousand"
+            | "million"
+            | "billion"
+    )
+}
+
+fn should_dedup_stutter(current: &str, next: &str) -> bool {
+    let cur_trimmed = current.trim_end();
+    if cur_trimmed.ends_with(['.', '?', '!', ':', ';', ')']) {
+        return false;
+    }
+    let current_clean = cur_trimmed.trim_matches(|c: char| !c.is_alphanumeric());
+    let next_clean = next.trim_matches(|c: char| !c.is_alphanumeric());
+    if current_clean.is_empty() || !current_clean.eq_ignore_ascii_case(next_clean) {
+        return false;
+    }
+    // Preserve repeated numeric tokens like "twenty, twenty five" or spoken digits.
+    !is_numeric_token(current_clean)
+}
+
+fn is_sentence_boundary_before_space(word_before_space: &str) -> bool {
+    let trimmed = word_before_space.trim_end_matches(['"', '\'', ')', ']']);
+    let Some(last) = trimmed.chars().last() else {
+        return false;
+    };
+    if last == '?' || last == '!' {
+        return trimmed.chars().any(|c| c.is_alphanumeric());
+    }
+    if last != '.' {
+        return false;
+    }
+    let stem = &trimmed[..trimmed.len() - 1];
+    // Skip dotted acronyms / abbreviations ("e.g.", "U.S.", "etc.", "1.") and domains without spaces.
+    if stem.contains('.') {
+        return false;
+    }
+    let alpha_count = stem.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count < 2 {
+        return false;
+    }
+    !matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "etc" | "vs" | "approx" | "eg" | "ie"
+    )
+}
+
+/// Visits lowercase alphabetic characters at sentence boundaries (and string start when `capitalize_start` is true).
+/// Stops early if the visitor returns `false`.
+fn visit_lowercase_sentence_starts(
+    text: &str,
+    capitalize_start: bool,
+    mut on_hit: impl FnMut(usize, char) -> bool,
+) {
+    let mut capitalize_next = capitalize_start;
+    let mut cur_word_start = 0usize;
+    let mut saw_whitespace_after_word = false;
+
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if !saw_whitespace_after_word && cur_word_start < idx {
+                if is_sentence_boundary_before_space(&text[cur_word_start..idx]) {
+                    capitalize_next = true;
+                }
+            }
+            saw_whitespace_after_word = true;
+            continue;
+        }
+        if saw_whitespace_after_word {
+            cur_word_start = idx;
+            saw_whitespace_after_word = false;
+        }
+        if capitalize_next {
+            if ch.is_alphabetic() {
+                if ch.is_lowercase() && !on_hit(idx, ch) {
+                    return;
+                }
+                capitalize_next = false;
+            } else if !matches!(ch, '"' | '\'' | '(' | '[') {
+                capitalize_next = false;
+            }
+        }
+    }
+}
+
+fn needs_sentence_capitalization(text: &str, capitalize_start: bool) -> bool {
+    let mut needed = false;
+    visit_lowercase_sentence_starts(text, capitalize_start, |_, _| {
+        needed = true;
+        false
+    });
+    needed
+}
+
+fn capitalize_sentence_starts(text: &str, capitalize_start: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    visit_lowercase_sentence_starts(text, capitalize_start, |idx, ch| {
+        out.push_str(&text[cursor..idx]);
+        for uc in ch.to_uppercase() {
+            out.push(uc);
+        }
+        cursor = idx + ch.len_utf8();
+        true
+    });
+    out.push_str(&text[cursor..]);
+    out
+}
+
 /// Sotto Zero-Latency Local Text Sanitizer Engine.
 pub struct SottoSanitizer;
 
@@ -149,9 +295,9 @@ impl SottoSanitizer {
     /// 1. Rejects Whisper hallucinations (returns empty string).
     /// 2. Fast-path: Returns `Cow::Borrowed` with 0 heap allocations if text is already clean.
     /// 3. Removes verbal hesitation ticks (`um`, `uh`, `ah`, `erm`, `hmm`).
-    /// 4. Deduplicates accidental stutters (`"I I"`, `"to to"`, `"the the"`).
+    /// 4. Deduplicates accidental stutters (`"I I"`, `"to to"`, `"the the"`), preserving numeric runs.
     /// 5. Normalizes whitespace and fixes edge punctuation.
-    /// 6. Restores sentence capitalization if leading filler word was stripped.
+    /// 6. Restores capitalization at string and sentence starts after filler removal.
     pub fn clean<'a>(text: &'a str) -> Cow<'a, str> {
         let trimmed = text.trim();
         if is_hallucination(trimmed) {
@@ -166,37 +312,31 @@ impl SottoSanitizer {
 
         // Fast-path: Check for any need of modification without heap allocation
         let has_double_spaces = target.contains("  ");
-        let has_edge_punct = target.starts_with(|c: char| c == ',' || c == ';' || c == '.' || c == '-')
-            || target.ends_with(|c: char| c == ',' || c == ';');
+        let starts_with_edge_punct =
+            target.starts_with(|c: char| c == ',' || c == ';' || c == '.' || c == '-');
+        let has_edge_punct =
+            starts_with_edge_punct || target.ends_with(|c: char| c == ',' || c == ';');
+        let starts_with_filler = RE_FILLERS
+            .find(target)
+            .map(|m| m.start() == 0)
+            .unwrap_or(false);
+        let capitalize_start = starts_with_edge_punct || starts_with_filler;
+        let has_trigger_word = starts_with_filler || RE_FILLERS.is_match(target);
 
-        let mut has_trigger_word = false;
         let mut has_stutter = false;
-
-        let words: Vec<&str> = target.split_whitespace().collect();
-        for i in 0..words.len() {
-            let clean = words[i].trim_matches(|c: char| !c.is_alphanumeric());
-            if clean.eq_ignore_ascii_case("um")
-                || clean.eq_ignore_ascii_case("uh")
-                || clean.eq_ignore_ascii_case("uhm")
-                || clean.eq_ignore_ascii_case("ah")
-                || clean.eq_ignore_ascii_case("erm")
-                || clean.eq_ignore_ascii_case("hmm")
-                || clean.eq_ignore_ascii_case("er")
-            {
-                has_trigger_word = true;
-                break;
-            }
-
-            if i + 1 < words.len() {
-                let next_clean = words[i + 1].trim_matches(|c: char| !c.is_alphanumeric());
-                if !clean.is_empty() && clean.eq_ignore_ascii_case(next_clean) {
+        let mut prev_word: Option<&str> = None;
+        for word in target.split_whitespace() {
+            if let Some(prev) = prev_word {
+                if should_dedup_stutter(prev, word) {
                     has_stutter = true;
                     break;
                 }
             }
+            prev_word = Some(word);
         }
+        let needs_caps = needs_sentence_capitalization(target, capitalize_start);
 
-        if !has_double_spaces && !has_edge_punct && !has_trigger_word && !has_stutter {
+        if !has_double_spaces && !has_edge_punct && !has_trigger_word && !has_stutter && !needs_caps {
             // ZERO ALLOCATIONS FAST PATH: Text is already clean!
             return pre_cleaned;
         }
@@ -211,17 +351,10 @@ impl SottoSanitizer {
         let mut i = 0;
         while i < tokens.len() {
             let current = tokens[i];
-            let current_clean = current.trim_matches(|c: char| !c.is_alphanumeric());
-
-            if i + 1 < tokens.len() {
-                let next = tokens[i + 1];
-                let next_clean = next.trim_matches(|c: char| !c.is_alphanumeric());
-                if !current_clean.is_empty() && current_clean.eq_ignore_ascii_case(next_clean) {
-                    // Stutter detected (e.g. "to" then "to", or "I," then "I")
-                    // Skip current stumble word, proceed to next
-                    i += 1;
-                    continue;
-                }
+            if i + 1 < tokens.len() && should_dedup_stutter(current, tokens[i + 1]) {
+                // Stutter detected (e.g. "to" then "to", or "I," then "I")
+                i += 1;
+                continue;
             }
             deduped.push(current);
             i += 1;
@@ -243,19 +376,8 @@ impl SottoSanitizer {
             return Cow::Borrowed("");
         }
 
-        // 5. Restore sentence capitalization if leading filler word was stripped
-        let mut chars = cleaned.chars();
-        let first_char = chars.next().unwrap();
-        if first_char.is_alphabetic() && first_char.is_lowercase() {
-            let mut res = String::with_capacity(cleaned.len());
-            for c in first_char.to_uppercase() {
-                res.push(c);
-            }
-            res.push_str(chars.as_str());
-            Cow::Owned(res)
-        } else {
-            Cow::Owned(cleaned.to_string())
-        }
+        // 5. Restore sentence capitalization when leading filler/edge-punct was stripped and after terminators
+        Cow::Owned(capitalize_sentence_starts(cleaned, capitalize_start))
     }
 }
 
@@ -389,5 +511,38 @@ mod tests {
         // Legitimate non-trailing usage of "thanks" should remain preserved
         let t8 = "Special thanks to the engineering team for the release.";
         assert_eq!(sanitize_transcript(t8), "Special thanks to the engineering team for the release.");
+    }
+
+    #[test]
+    fn test_mid_transcript_sentence_capitalization_and_preserves() {
+        assert_eq!(
+            sanitize_transcript("That's not needed. Uh the other thing works."),
+            "That's not needed. The other thing works."
+        );
+        assert_eq!(
+            sanitize_transcript("It fills everything. Uh and that's concerning."),
+            "It fills everything. And that's concerning."
+        );
+        assert_eq!(
+            sanitize_transcript("Wait? Um really! Ah yes."),
+            "Wait? Really! Yes."
+        );
+        assert_eq!(
+            sanitize_transcript("Check sanitizer.rs and e.g. fast paths in U.S. builds."),
+            "Check sanitizer.rs and e.g. fast paths in U.S. builds."
+        );
+    }
+
+    #[test]
+    fn test_preserves_numeric_sequences_and_sentence_boundaries() {
+        assert_eq!(
+            sanitize_transcript("It starts from twenty, twenty five MB."),
+            "It starts from twenty, twenty five MB."
+        );
+        assert_eq!(
+            sanitize_transcript("Dial five five zero and then 10, 10 today."),
+            "Dial five five zero and then 10, 10 today."
+        );
+        assert_eq!(sanitize_transcript("Done. Done."), "Done. Done.");
     }
 }

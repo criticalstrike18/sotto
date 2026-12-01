@@ -904,8 +904,11 @@ pub fn find_precision(model: &LocalModelSpec, precision: PrecisionTier) -> Optio
 
 pub fn normalize_language_code(lang_code: &str) -> String {
     let trimmed = lang_code.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed == "auto" {
+    if trimmed.is_empty() {
         return "en".to_string();
+    }
+    if trimmed == "auto" {
+        return "auto".to_string();
     }
     trimmed
         .split(|c| c == '-' || c == '_')
@@ -916,11 +919,18 @@ pub fn normalize_language_code(lang_code: &str) -> String {
 
 pub fn supports_language(model: &LocalModelSpec, lang_code: &str) -> bool {
     let norm = normalize_language_code(lang_code);
+    if norm == "auto" {
+        return model.arch == LocalModelArch::NemoConformerTdt
+            && model.supported_languages.len() > 1;
+    }
     model.supported_languages.iter().any(|&l| l == norm)
 }
 
 pub fn wer_for_language(model: &LocalModelSpec, lang_code: &str) -> (f32, &'static str) {
     let norm = normalize_language_code(lang_code);
+    if norm == "auto" {
+        return (model.default_multilingual_wer_pct, "Multilingual Auto-Detect");
+    }
     if let Some(b) = model.benchmarks.iter().find(|b| b.lang_code == norm) {
         return (b.wer_pct, b.benchmark_source);
     }
@@ -941,10 +951,14 @@ pub fn resolve_precision_for_hardware(
     spec: &PrecisionSpec,
     hw: &HardwareProfile,
 ) -> Option<ResolvedPrecisionOption> {
-    use crate::router::local_downloader::has_wheels_for_platform;
+    use crate::router::local_downloader::{
+        estimated_runtime_extracted_bytes_for, estimated_trt_cache_bytes, format_bytes_human,
+        has_wheels_for_platform, runtime_download_bytes_for,
+    };
 
-    let download_mb = (spec.total_download_bytes() + 524_288) / 1_048_576;
-    let size_label = format_compact_mb(download_mb);
+    let weights_bytes = spec.total_download_bytes();
+    let weights_mb = (weights_bytes + 524_288) / 1_048_576;
+    let size_label = format_compact_mb(weights_mb);
 
     // 1. NVIDIA GPU path (TensorRT-RTX or CUDA, only when wheels exist for host OS/arch)
     if let Some(gpu) = hw.best_gpu.as_ref().filter(|g| g.is_nvidia) {
@@ -964,13 +978,23 @@ pub fn resolve_precision_for_hardware(
             if vram_effective_mb >= spec.min_gpu_vram_mb
                 && hw.system_ram_total_mb >= spec.min_host_ram_for_gpu_mb
             {
+                let rt_dl = runtime_download_bytes_for(&hw.os, &hw.arch, gpu_backend);
+                let rt_ext = estimated_runtime_extracted_bytes_for(&hw.os, &hw.arch, gpu_backend);
+                let trt_cache = estimated_trt_cache_bytes(spec, gpu_backend);
+                let download_mb = (weights_bytes.saturating_add(rt_dl) + 524_288) / 1_048_576;
+                let disk_bytes = weights_bytes
+                    .saturating_add(rt_ext)
+                    .saturating_add(trt_cache);
                 let badge = size_label;
                 let tooltip = format!(
-                    "{} {} runs on {} ({:.1} GB VRAM)",
+                    "{} {} on {} ({:.1} GB VRAM) · {} weights + {} runtime (~{} total disk)",
                     spec.precision.label(),
                     gpu_backend.short_label(),
                     gpu.name,
-                    gpu.vram_total_mb as f64 / 1024.0
+                    gpu.vram_total_mb as f64 / 1024.0,
+                    format_bytes_human(weights_bytes),
+                    format_bytes_human(rt_dl),
+                    format_bytes_human(disk_bytes),
                 );
                 return Some(ResolvedPrecisionOption {
                     precision: spec.precision,
@@ -988,16 +1012,22 @@ pub fn resolve_precision_for_hardware(
         if has_wheels_for_platform(&hw.os, &hw.arch, ExecutionBackend::Cpu)
             && hw.system_ram_total_mb >= min_cpu_ram
         {
+            let rt_dl = runtime_download_bytes_for(&hw.os, &hw.arch, ExecutionBackend::Cpu);
+            let rt_ext =
+                estimated_runtime_extracted_bytes_for(&hw.os, &hw.arch, ExecutionBackend::Cpu);
+            let download_mb = (weights_bytes.saturating_add(rt_dl) + 524_288) / 1_048_576;
+            let disk_bytes = weights_bytes.saturating_add(rt_ext);
             let badge = if hw.best_gpu.as_ref().is_some_and(|g| g.is_nvidia) {
                 format!("{} · CPU", size_label)
             } else {
                 size_label
             };
             let tooltip = format!(
-                "{} runs on {} CPU threads ({:.1} GB RAM)",
+                "{} on {} CPU threads ({:.1} GB RAM) · ~{} total disk",
                 spec.precision.label(),
                 hw.cpu_threads,
-                hw.system_ram_total_mb as f64 / 1024.0
+                hw.system_ram_total_mb as f64 / 1024.0,
+                format_bytes_human(disk_bytes),
             );
             return Some(ResolvedPrecisionOption {
                 precision: spec.precision,
@@ -1279,5 +1309,38 @@ mod tests {
             ranked_arm.iter().all(|m| m.available_precisions.iter().all(|p| p.backend == ExecutionBackend::Cpu)),
             "Linux aarch64 lacks CUDA wheels and must route to CPU cleanly"
         );
+    }
+
+    #[test]
+    fn test_auto_language_routes_to_multilingual_parakeet_v3() {
+        assert_eq!(normalize_language_code("auto"), "auto");
+        assert_eq!(normalize_language_code(" AUTO "), "auto");
+        assert_eq!(normalize_language_code(""), "en");
+        assert_eq!(normalize_language_code("en-US"), "en");
+
+        let hw = hw_rtx_12gb_32gb_ram();
+        let ranked = ranked_models_for_language_and_hardware(LocalCompany::Nvidia, "auto", &hw);
+        let ids: Vec<&str> = ranked.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["parakeet-tdt-0.6b-v3"],
+            "auto language detection must select multilingual parakeet-v3, not English-only or prompted AED"
+        );
+    }
+
+    #[test]
+    fn test_resolve_precision_includes_runtime_and_disk_estimate() {
+        let hw = hw_rtx_12gb_32gb_ram();
+        let v2 = find_model("parakeet-tdt-0.6b-v2").unwrap();
+        let fp16 = find_precision(v2, PrecisionTier::Fp16).unwrap();
+        let opt = resolve_precision_for_hardware(fp16, &hw).unwrap();
+        let raw_weights_mb = (fp16.total_download_bytes() + 524_288) / 1_048_576;
+        assert!(
+            opt.download_mb > raw_weights_mb,
+            "download_mb ({}) must exceed raw weights ({}) because GPU runtime wheels are included",
+            opt.download_mb,
+            raw_weights_mb
+        );
+        assert!(opt.tooltip.contains("total disk"));
     }
 }

@@ -7,12 +7,17 @@ use crate::router::local_catalog::{
 };
 use crate::router::shared_http_client;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const DOWNLOAD_CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_MAX_ATTEMPTS: usize = 4;
+const DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct LocalSetupProgress {
@@ -373,6 +378,256 @@ pub fn delete_model_weights(model_id: &str, precision: PrecisionTier) -> Result<
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalStorageEstimate {
+    /// Bytes still needing network transfer (missing runtime wheels + missing model artifacts).
+    pub remaining_download_bytes: u64,
+    /// Full installed footprint on disk (weights + shared assets + extracted runtime + TRT cache).
+    pub total_disk_footprint_bytes: u64,
+    /// Additional free disk space needed from the current state to complete setup and warmup.
+    pub additional_disk_required_bytes: u64,
+}
+
+fn part_path_for(dest: &Path) -> PathBuf {
+    dest.with_extension(format!(
+        "{}.part",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
+    ))
+}
+
+fn existing_part_len_clamped(dest: &Path, expected_bytes: u64) -> u64 {
+    let part = part_path_for(dest);
+    let Ok(meta) = fs::metadata(&part) else {
+        return 0;
+    };
+    if expected_bytes > 0 && meta.len() > expected_bytes {
+        0
+    } else {
+        meta.len()
+    }
+}
+
+pub fn runtime_download_bytes_for(os: &str, arch: &str, backend: ExecutionBackend) -> u64 {
+    if os == std::env::consts::OS && arch == std::env::consts::ARCH {
+        return runtime_wheels_for_backend(backend)
+            .iter()
+            .map(|w| w.expected_bytes)
+            .sum();
+    }
+    if !has_wheels_for_platform(os, arch, backend) {
+        return 0;
+    }
+    match backend {
+        ExecutionBackend::TensorRtRtx => 89_000_000,
+        ExecutionBackend::Cuda => 1_975_000_000,
+        ExecutionBackend::Cpu => 18_000_000,
+    }
+}
+
+pub fn estimated_runtime_extracted_bytes_for(os: &str, arch: &str, backend: ExecutionBackend) -> u64 {
+    let dl = runtime_download_bytes_for(os, arch, backend);
+    match backend {
+        ExecutionBackend::TensorRtRtx => dl.saturating_mul(21) / 10,
+        ExecutionBackend::Cuda => dl.saturating_mul(18) / 10,
+        ExecutionBackend::Cpu => dl.saturating_mul(20) / 10,
+    }
+}
+
+pub fn estimated_trt_cache_bytes(precision: &PrecisionSpec, backend: ExecutionBackend) -> u64 {
+    if backend != ExecutionBackend::TensorRtRtx {
+        return 0;
+    }
+    let encoder_bytes: u64 = precision
+        .artifacts
+        .iter()
+        .filter(|a| !a.shared_slot && a.filename.contains("encoder"))
+        .map(|a| a.expected_bytes)
+        .sum();
+    // Precompiled TensorRT-RTX EPContext engine closely tracks ~1.05x encoder weights.
+    encoder_bytes.saturating_mul(11) / 10
+}
+
+fn is_trt_cache_present(model_id: &str, precision: PrecisionTier) -> bool {
+    tensorrt_cache_dir(model_id, precision)
+        .join("ep_ctx")
+        .join("encoder_ep_ctx.onnx")
+        .is_file()
+}
+
+/// Computes remaining download bytes, total installed disk footprint, and additional
+/// free space required right now for `model` + `precision` on `requested_backend`.
+pub fn estimate_local_storage(
+    model: &LocalModelSpec,
+    precision: &PrecisionSpec,
+    requested_backend: ExecutionBackend,
+) -> LocalStorageEstimate {
+    let target_backend = resolve_installed_runtime_backend(requested_backend).unwrap_or(requested_backend);
+    let runtime_missing = !is_runtime_ready(target_backend);
+    let runtime_dl = if runtime_missing {
+        runtime_download_bytes_for(std::env::consts::OS, std::env::consts::ARCH, target_backend)
+    } else {
+        0
+    };
+    let runtime_extracted_full = estimated_runtime_extracted_bytes_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        target_backend,
+    );
+    let max_wheel_dl = if runtime_missing {
+        runtime_wheels_for_backend(target_backend)
+            .iter()
+            .map(|w| w.expected_bytes)
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut missing_artifact_dl: u64 = 0;
+    let mut missing_artifact_disk: u64 = 0;
+    let mut full_artifacts_bytes: u64 = 0;
+    for a in precision.artifacts {
+        full_artifacts_bytes = full_artifacts_bytes.saturating_add(a.expected_bytes);
+        let target = artifact_target_path(model, precision.precision, a);
+        if !is_artifact_present_and_valid(&target, a) {
+            missing_artifact_dl = missing_artifact_dl.saturating_add(a.expected_bytes);
+            let already_part = existing_part_len_clamped(&target, a.expected_bytes);
+            missing_artifact_disk = missing_artifact_disk
+                .saturating_add(a.expected_bytes.saturating_sub(already_part));
+        }
+    }
+
+    let trt_cache_full = estimated_trt_cache_bytes(precision, target_backend);
+    let trt_cache_missing = if target_backend == ExecutionBackend::TensorRtRtx
+        && !is_trt_cache_present(model.id, precision.precision)
+    {
+        trt_cache_full
+    } else {
+        0
+    };
+
+    let remaining_download_bytes = runtime_dl.saturating_add(missing_artifact_dl);
+    let total_disk_footprint_bytes = full_artifacts_bytes
+        .saturating_add(runtime_extracted_full)
+        .saturating_add(trt_cache_full);
+
+    let additional_runtime_disk = if runtime_missing {
+        runtime_extracted_full.saturating_add(max_wheel_dl)
+    } else {
+        0
+    };
+    let raw_needed = additional_runtime_disk
+        .saturating_add(missing_artifact_disk)
+        .saturating_add(trt_cache_missing);
+    let additional_disk_required_bytes = if raw_needed > 0 {
+        raw_needed.saturating_add(DISK_HEADROOM_BYTES)
+    } else {
+        0
+    };
+
+    LocalStorageEstimate {
+        remaining_download_bytes,
+        total_disk_footprint_bytes,
+        additional_disk_required_bytes,
+    }
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 {
+        format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
+    } else {
+        format!("{} MB", (bytes + 524_288) / 1_048_576)
+    }
+}
+
+fn existing_ancestor_for_disk_query(path: &Path) -> PathBuf {
+    for anc in path.ancestors() {
+        if !anc.as_os_str().is_empty() && anc.exists() {
+            return anc.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Returns free disk space in bytes available to the caller for the volume containing `path`.
+pub fn available_disk_bytes_for_path(path: &Path) -> Option<u64> {
+    let query_dir = existing_ancestor_for_disk_query(path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = query_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Some(free_avail);
+        }
+        None
+    }
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("df")
+            .arg("-kP")
+            .arg(&query_dir)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let data_line = stdout.lines().nth(1)?;
+        let avail_kb: u64 = data_line.split_whitespace().nth(3)?.parse().ok()?;
+        Some(avail_kb.saturating_mul(1024))
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = query_dir;
+        None
+    }
+}
+
+fn validate_disk_space(
+    target_dir: &Path,
+    available_bytes: Option<u64>,
+    required_bytes: u64,
+) -> Result<(), String> {
+    if required_bytes == 0 {
+        return Ok(());
+    }
+    if let Some(avail) = available_bytes {
+        if avail < required_bytes {
+            return Err(format!(
+                "Insufficient free disk space in {:?}: need ~{} (weights + runtime + engine cache), only {} available.",
+                target_dir,
+                format_bytes_human(required_bytes),
+                format_bytes_human(avail),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-flight check verifying enough free disk space exists before starting large downloads.
+pub fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), String> {
+    if required_bytes == 0 {
+        return Ok(());
+    }
+    let avail = available_disk_bytes_for_path(target_dir);
+    validate_disk_space(target_dir, avail, required_bytes)
+}
+
 /// Downloads required runtime wheels (if not cached) and missing/corrupt model files,
 /// reporting monotonic progress in `0..=90%` (leaving `90..=100%` for engine initialization + warmup)
 /// and recording per-step RAM / CPU / GPU telemetry into `events.jsonl`.
@@ -417,6 +672,9 @@ pub async fn download_runtime_and_model(
 
     let total_bytes: u64 = wheels.iter().map(|w| w.expected_bytes).sum::<u64>()
         + missing_artifacts.iter().map(|a| a.expected_bytes).sum::<u64>();
+
+    let storage_est = estimate_local_storage(model, precision, backend);
+    check_free_disk_space(&sotto_data_root(), storage_est.additional_disk_required_bytes)?;
 
     if total_bytes == 0 {
         trace.mark_and_emit(
@@ -620,6 +878,78 @@ fn scale_download_pct(done: u64, total: u64) -> u8 {
     ((done.saturating_mul(90)) / total).min(90) as u8
 }
 
+fn hash_file_contents(path: &Path) -> std::io::Result<(u64, Sha256)> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut len: u64 = 0;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        len = len.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    Ok((len, hasher))
+}
+
+fn content_range_starts_at(headers: &reqwest::header::HeaderMap, expected_start: u64) -> bool {
+    let Some(val) = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return true;
+    };
+    let Some(rest) = val.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((start_str, _)) = rest.split_once('-') else {
+        return false;
+    };
+    start_str.trim().parse::<u64>().ok() == Some(expected_start)
+}
+
+fn verify_and_promote_part(
+    part_path: &Path,
+    dest: &Path,
+    expected_bytes: u64,
+    expected_sha256: Option<&str>,
+    written: u64,
+    hasher: Sha256,
+) -> Result<(), String> {
+    if written == 0 {
+        let _ = fs::remove_file(part_path);
+        return Err("Downloaded empty file".to_string());
+    }
+    if let Some(expected_hash) = expected_sha256 {
+        if expected_bytes > 0 && written != expected_bytes {
+            let _ = fs::remove_file(part_path);
+            return Err(format!(
+                "Size mismatch for {}: expected {} bytes, got {}",
+                dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+                expected_bytes,
+                written
+            ));
+        }
+        let actual_hash = format_hex_lower(&hasher.finalize());
+        if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+            let _ = fs::remove_file(part_path);
+            return Err(format!(
+                "SHA-256 verification failed for {}: expected {}, got {}",
+                dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+                expected_hash,
+                actual_hash
+            ));
+        }
+    }
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(part_path, dest)
+        .map_err(|e| format!("Failed promoting {:?} -> {:?}: {}", part_path, dest, e))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_file_verified(
     client: &reqwest::Client,
@@ -636,122 +966,225 @@ async fn download_file_verified(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {:?}: {}", parent, e))?;
     }
-    let part_path = dest.with_extension(format!(
-        "{}.part",
-        dest.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
-    ));
+    let part_path = part_path_for(dest);
 
-    let mut resp = client
-        .get(url)
-        .timeout(Duration::from_secs(600))
-        .send()
-        .await
-        .map_err(|e| format!("Network error fetching {}: {}", url, e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} fetching {}", resp.status(), url));
+    // Fast path: if a complete `.part` already exists from an interrupted run,
+    // verify and promote it without touching the network.
+    if let Ok(meta) = fs::metadata(&part_path) {
+        if expected_bytes > 0 && meta.len() > expected_bytes {
+            let _ = fs::remove_file(&part_path);
+        } else if expected_bytes > 0 && meta.len() == expected_bytes {
+            if let Some(expected_hash) = expected_sha256 {
+                if let Ok((len, hasher)) = hash_file_contents(&part_path) {
+                    if verify_and_promote_part(&part_path, dest, expected_bytes, Some(expected_hash), len, hasher).is_ok() {
+                        let done = base_done.saturating_add(len).min(total_bytes);
+                        progress(LocalSetupProgress {
+                            percent: scale_download_pct(done, total_bytes),
+                            stage: stage.to_string(),
+                            bytes_downloaded: done,
+                            bytes_total: total_bytes,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
-    let mut file = File::create(&part_path)
-        .map_err(|e| format!("Failed creating staging file {:?}: {}", part_path, e))?;
-    let mut hasher = Sha256::new();
-    let mut written: u64 = 0;
-    let mut last_report = Instant::now();
+    let mut cached_hash: Option<(u64, Sha256)> = None;
+    let mut last_err = String::new();
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Stream error reading {}: {}", url, e))?
-    {
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
         if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = fs::remove_file(&part_path);
             return Err("Download cancelled".to_string());
         }
-        file.write_all(&chunk)
-            .map_err(|e| format!("Disk write error on {:?}: {}", part_path, e))?;
-        hasher.update(&chunk);
-        written = written.saturating_add(chunk.len() as u64);
 
-        if last_report.elapsed() >= Duration::from_millis(90) {
-            let current_done = base_done.saturating_add(written).min(total_bytes);
+        let mut resume_from = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        if expected_bytes > 0 && resume_from > expected_bytes {
+            let _ = fs::remove_file(&part_path);
+            cached_hash = None;
+            resume_from = 0;
+        }
+
+        let mut req = client.get(url);
+        if resume_from > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={}-", resume_from));
+        }
+
+        let resp = match tokio::time::timeout(DOWNLOAD_CONNECT_HEADER_TIMEOUT, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                last_err = format!("Network error fetching {}: {}", url, e);
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(_) => {
+                last_err = format!("Timed out waiting for headers from {}", url);
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        };
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
+            let _ = fs::remove_file(&part_path);
+            cached_hash = None;
+            last_err = format!("HTTP 416 restarting {}", url);
+            if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                continue;
+            }
+            return Err(last_err);
+        }
+
+        if !status.is_success() {
+            let msg = format!("HTTP {} fetching {}", status, url);
+            let retryable = status.is_server_error()
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT;
+            if retryable && attempt < DOWNLOAD_MAX_ATTEMPTS {
+                last_err = msg;
+                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                continue;
+            }
+            return Err(msg);
+        }
+
+        let can_resume = resume_from > 0
+            && status == reqwest::StatusCode::PARTIAL_CONTENT
+            && content_range_starts_at(resp.headers(), resume_from);
+
+        let (mut file, mut hasher, mut written) = if can_resume {
+            let h = if expected_sha256.is_some() {
+                if let Some((cached_len, ref cached_h)) = cached_hash {
+                    if cached_len == resume_from {
+                        cached_h.clone()
+                    } else {
+                        let (_, fresh_h) = hash_file_contents(&part_path)
+                            .map_err(|e| format!("Failed hashing partial {:?}: {}", part_path, e))?;
+                        fresh_h
+                    }
+                } else {
+                    let (_, fresh_h) = hash_file_contents(&part_path)
+                        .map_err(|e| format!("Failed hashing partial {:?}: {}", part_path, e))?;
+                    fresh_h
+                }
+            } else {
+                Sha256::new()
+            };
+            let f = OpenOptions::new()
+                .append(true)
+                .open(&part_path)
+                .map_err(|e| format!("Failed opening partial file {:?}: {}", part_path, e))?;
+            let current_done = base_done.saturating_add(resume_from).min(total_bytes);
             progress(LocalSetupProgress {
                 percent: scale_download_pct(current_done, total_bytes),
-                stage: stage.to_string(),
+                stage: format!("{} (Resuming)", stage),
                 bytes_downloaded: current_done,
                 bytes_total: total_bytes,
             });
-            last_report = Instant::now();
+            (f, h, resume_from)
+        } else {
+            let f = File::create(&part_path)
+                .map_err(|e| format!("Failed creating staging file {:?}: {}", part_path, e))?;
+            (f, Sha256::new(), 0)
+        };
+
+        let mut last_report = Instant::now();
+        let mut resp = resp;
+        let mut stream_err: Option<String> = None;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = file.flush();
+                return Err("Download cancelled".to_string());
+            }
+            match tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    file.write_all(&chunk)
+                        .map_err(|e| format!("Disk write error on {:?}: {}", part_path, e))?;
+                    if expected_sha256.is_some() {
+                        hasher.update(&chunk);
+                    }
+                    written = written.saturating_add(chunk.len() as u64);
+
+                    if last_report.elapsed() >= Duration::from_millis(90) {
+                        let current_done = base_done.saturating_add(written).min(total_bytes);
+                        progress(LocalSetupProgress {
+                            percent: scale_download_pct(current_done, total_bytes),
+                            stage: stage.to_string(),
+                            bytes_downloaded: current_done,
+                            bytes_total: total_bytes,
+                        });
+                        last_report = Instant::now();
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    stream_err = Some(format!("Stream error reading {}: {}", url, e));
+                    break;
+                }
+                Err(_) => {
+                    stream_err = Some(format!(
+                        "Stream stalled (no data for {}s) reading {}",
+                        DOWNLOAD_CHUNK_IDLE_TIMEOUT.as_secs(),
+                        url
+                    ));
+                    break;
+                }
+            }
         }
-    }
 
-    file.flush()
-        .map_err(|e| format!("Disk flush error on {:?}: {}", part_path, e))?;
-    drop(file);
+        file.flush()
+            .map_err(|e| format!("Disk flush error on {:?}: {}", part_path, e))?;
+        drop(file);
 
-    if written == 0 {
-        let _ = fs::remove_file(&part_path);
-        return Err(format!("Downloaded empty file from {}", url));
-    }
-
-    if let Some(expected_hash) = expected_sha256 {
-        if expected_bytes > 0 && written != expected_bytes {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!(
-                "Size mismatch for {}: expected {} bytes, got {}",
-                dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                expected_bytes,
-                written
-            ));
+        if let Some(err) = stream_err {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Download cancelled".to_string());
+            }
+            cached_hash = Some((written, hasher));
+            last_err = err;
+            if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                eprintln!(
+                    "[Local Download] {} — resuming from {} bytes (attempt {}/{})",
+                    last_err, written, attempt + 1, DOWNLOAD_MAX_ATTEMPTS
+                );
+                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                continue;
+            }
+            return Err(last_err);
         }
-        let actual_hash = format_hex_lower(&hasher.finalize());
-        if !actual_hash.eq_ignore_ascii_case(expected_hash) {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!(
-                "SHA-256 verification failed for {}: expected {}, got {}",
-                dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                expected_hash,
-                actual_hash
-            ));
-        }
+
+        verify_and_promote_part(&part_path, dest, expected_bytes, expected_sha256, written, hasher)?;
+        let final_done = base_done.saturating_add(written).min(total_bytes);
+        progress(LocalSetupProgress {
+            percent: scale_download_pct(final_done, total_bytes),
+            stage: stage.to_string(),
+            bytes_downloaded: final_done,
+            bytes_total: total_bytes,
+        });
+        return Ok(());
     }
 
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&part_path, dest)
-        .map_err(|e| format!("Failed promoting {:?} -> {:?}: {}", part_path, dest, e))?;
-
-    let final_done = base_done.saturating_add(written).min(total_bytes);
-    progress(LocalSetupProgress {
-        percent: scale_download_pct(final_done, total_bytes),
-        stage: stage.to_string(),
-        bytes_downloaded: final_done,
-        bytes_total: total_bytes,
-    });
-    Ok(())
+    Err(if last_err.is_empty() {
+        format!("Download failed for {}", url)
+    } else {
+        last_err
+    })
 }
 
 fn file_matches_sha256(path: &Path, expected_bytes: u64, expected_sha256: &str) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok((len, hasher)) = hash_file_contents(path) else {
         return false;
     };
-    if meta.len() != expected_bytes {
-        return false;
-    }
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(_) => return false,
-        }
-    }
-    format_hex_lower(&hasher.finalize()).eq_ignore_ascii_case(expected_sha256)
+    len == expected_bytes
+        && format_hex_lower(&hasher.finalize()).eq_ignore_ascii_case(expected_sha256)
 }
 
 fn format_hex_lower(bytes: &[u8]) -> String {
@@ -860,5 +1293,148 @@ mod tests {
         assert_eq!(scale_download_pct(1000, 1000), 90);
         assert_eq!(scale_download_pct(1500, 1000), 90);
         assert_eq!(scale_download_pct(0, 0), 90);
+    }
+
+    #[test]
+    fn test_free_disk_space_check_and_validation() {
+        let tmp = std::env::temp_dir();
+        let avail = available_disk_bytes_for_path(&tmp);
+        #[cfg(target_os = "windows")]
+        assert!(avail.unwrap_or(0) > 0, "Windows GetDiskFreeSpaceExW should report free space");
+
+        assert!(validate_disk_space(&tmp, Some(2_000_000_000), 1_000_000_000).is_ok());
+        let err = validate_disk_space(&tmp, Some(500_000_000), 3_000_000_000).unwrap_err();
+        assert!(err.contains("Insufficient free disk space"));
+        assert!(validate_disk_space(&tmp, None, 3_000_000_000).is_ok());
+    }
+
+    #[test]
+    fn test_download_resume_range_and_sha256() {
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..131_072u32).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let mut expected_hasher = Sha256::new();
+        expected_hasher.update(&payload);
+        let expected_sha = format_hex_lower(&expected_hasher.finalize());
+        let total = payload.len();
+        let split = 48_000usize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let payload_srv = payload.clone();
+        let seen_range = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_range_srv = Arc::clone(&seen_range);
+
+        let server = std::thread::spawn(move || {
+            for req_idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]).to_string();
+
+                if req_idx == 0 {
+                    // Send partial body under Content-Length so client sees truncated stream.
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&payload_srv[..split]);
+                    let _ = stream.flush();
+                } else {
+                    for line in req_str.lines() {
+                        if line.to_ascii_lowercase().starts_with("range:") {
+                            *seen_range_srv.lock().unwrap() = Some(line.trim().to_string());
+                        }
+                    }
+                    let rem = total - split;
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        split,
+                        total - 1,
+                        total,
+                        rem
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&payload_srv[split..]);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let test_dir = std::env::temp_dir().join(format!("sotto_dl_resume_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+        let dest = test_dir.join("weights.bin");
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        let rt = crate::router::shared_runtime().expect("shared runtime");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress: SetupProgressCallback = Arc::new(|_| {});
+        let url = format!("http://{}/weights.bin", addr);
+
+        let res = rt.block_on(download_file_verified(
+            &client,
+            &url,
+            &dest,
+            total as u64,
+            Some(&expected_sha),
+            0,
+            total as u64,
+            "Testing resume",
+            &cancel,
+            &progress,
+        ));
+        server.join().expect("server thread");
+
+        assert!(res.is_ok(), "resumed download should succeed: {:?}", res);
+        let range_hdr = seen_range.lock().unwrap().clone().unwrap_or_default();
+        assert!(
+            range_hdr.to_ascii_lowercase().contains(&format!("bytes={}-", split)),
+            "expected Range header from offset {}, got {:?}",
+            split,
+            range_hdr
+        );
+        assert!(dest.is_file());
+        assert!(!part_path_for(&dest).exists(), "promoted .part should be moved");
+        assert!(file_matches_sha256(&dest, total as u64, &expected_sha));
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_download_cancel_preserves_part_file() {
+        let test_dir = std::env::temp_dir().join(format!("sotto_dl_cancel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+        let dest = test_dir.join("model.onnx");
+        let part = part_path_for(&dest);
+        fs::write(&part, b"partial-bytes-to-keep").unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rt = crate::router::shared_runtime().unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let progress: SetupProgressCallback = Arc::new(|_| {});
+
+        let err = rt
+            .block_on(download_file_verified(
+                &client,
+                "http://127.0.0.1:9/unused",
+                &dest,
+                100,
+                None,
+                0,
+                100,
+                "Cancelled test",
+                &cancel,
+                &progress,
+            ))
+            .unwrap_err();
+        assert!(err.contains("cancelled"));
+        assert!(part.is_file(), "cancel must preserve .part for HTTP Range resume");
+        let _ = fs::remove_dir_all(&test_dir);
     }
 }

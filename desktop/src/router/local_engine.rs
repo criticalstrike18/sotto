@@ -119,12 +119,33 @@ struct LoadedModel {
     last_used: Instant,
 }
 
+const GPU_FALLBACK_COOLDOWN: Duration = Duration::from_secs(300);
+
 #[derive(Default)]
 struct EngineInner {
     loaded: Option<LoadedModel>,
     last_error: Option<String>,
     last_warmup_steps: Vec<crate::telemetry::TelemetryStepRecord>,
     last_inference_steps: Vec<crate::telemetry::TelemetryStepRecord>,
+    gpu_fallback_until: Option<(String, PrecisionTier, Instant)>,
+}
+
+fn should_reload_for_request(
+    loaded: Option<(&str, PrecisionTier, ExecutionBackend)>,
+    requested_model_id: &str,
+    requested_precision: PrecisionTier,
+    requested_backend: ExecutionBackend,
+    cpu_fallback_cooldown_active: bool,
+) -> bool {
+    match loaded {
+        Some((m_id, prec, backend)) => {
+            m_id != requested_model_id
+                || prec != requested_precision
+                || (backend != requested_backend
+                    && !(backend == ExecutionBackend::Cpu && cpu_fallback_cooldown_active))
+        }
+        None => true,
+    }
 }
 
 /// Shared, thread-safe local inference handle held by `Transcriber` and `main.rs`.
@@ -575,6 +596,15 @@ impl LocalSttEngine {
                     if let Ok(mut guard) = self.inner.lock() {
                         guard.loaded = Some(loaded);
                         guard.last_error = None;
+                        if candidate_backend == ExecutionBackend::Cpu && idx > 0 {
+                            guard.gpu_fallback_until = Some((
+                                model_spec.id.to_string(),
+                                precision,
+                                Instant::now() + GPU_FALLBACK_COOLDOWN,
+                            ));
+                        } else if candidate_backend != ExecutionBackend::Cpu {
+                            guard.gpu_fallback_until = None;
+                        }
                     }
                     // Trim temporary ONNX parser / TRT engine builder working-set pages immediately.
                     crate::trim_working_set();
@@ -684,14 +714,29 @@ impl LocalSttEngine {
         });
 
         let needs_load = {
-            let guard = self
+            let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| "Local engine mutex poisoned".to_string())?;
-            match guard.loaded.as_ref() {
-                Some(m) => m.model_id != model_id || m.precision != precision,
-                None => true,
+            let cooldown_active = guard
+                .gpu_fallback_until
+                .as_ref()
+                .map(|(m, p, until)| m == model_id && *p == precision && Instant::now() < *until)
+                .unwrap_or(false);
+            if !cooldown_active {
+                guard.gpu_fallback_until = None;
             }
+            let loaded_key = guard
+                .loaded
+                .as_ref()
+                .map(|m| (m.model_id.as_str(), m.precision, m.backend));
+            should_reload_for_request(
+                loaded_key,
+                model_id,
+                precision,
+                requested_backend,
+                cooldown_active,
+            )
         };
 
         if needs_load {
@@ -720,6 +765,13 @@ impl LocalSttEngine {
                 trace.mark("local_gpu_fallback_triggered", Some(serde_json::json!({ "error": err })));
                 self.unload_now();
                 self.warmup_and_load(model_id, precision, ExecutionBackend::Cpu, None)?;
+                if let Ok(mut g) = self.inner.lock() {
+                    g.gpu_fallback_until = Some((
+                        model_id.to_string(),
+                        precision,
+                        Instant::now() + GPU_FALLBACK_COOLDOWN,
+                    ));
+                }
                 for step in self.take_last_warmup_steps() {
                     trace.push_rebased(step);
                 }
@@ -1113,13 +1165,15 @@ struct EpCtxCacheMeta {
     ort_version: String,
     encoder_size: u64,
     encoder_mtime_ms: u128,
+    #[serde(default)]
+    external_data: Option<(u64, u128)>,
     min_shapes: String,
     opt_shapes: String,
     max_shapes: String,
     max_workspace: usize,
 }
 
-fn encoder_file_fingerprint(path: &Path) -> Option<(u64, u128)> {
+fn single_file_fingerprint(path: &Path) -> Option<(u64, u128)> {
     let meta = fs::metadata(path).ok()?;
     let mtime_ms = meta
         .modified()
@@ -1128,6 +1182,21 @@ fn encoder_file_fingerprint(path: &Path) -> Option<(u64, u128)> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     Some((meta.len(), mtime_ms))
+}
+
+fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn encoder_external_data_fingerprint(encoder_path: &Path) -> Option<(u64, u128)> {
+    single_file_fingerprint(&path_with_suffix(encoder_path, ".data"))
+        .or_else(|| single_file_fingerprint(&path_with_suffix(encoder_path, "_data")))
+}
+
+fn encoder_file_fingerprint(path: &Path) -> Option<(u64, u128)> {
+    single_file_fingerprint(path)
 }
 
 fn has_nonempty_engine_file(dir: &Path) -> bool {
@@ -1153,11 +1222,13 @@ fn expected_ep_ctx_meta(
     max_workspace: usize,
 ) -> Option<EpCtxCacheMeta> {
     let (encoder_size, encoder_mtime_ms) = encoder_file_fingerprint(encoder_path)?;
+    let external_data = encoder_external_data_fingerprint(encoder_path);
     Some(EpCtxCacheMeta {
         schema: EP_CTX_CACHE_SCHEMA,
         ort_version: RUNTIME_MANIFEST_VERSION.to_string(),
         encoder_size,
         encoder_mtime_ms,
+        external_data,
         min_shapes: min_shapes.to_string(),
         opt_shapes: opt_shapes.to_string(),
         max_shapes: max_shapes.to_string(),
@@ -1940,6 +2011,40 @@ fn run_tdt_decoder_step(
     Ok((tok_id, dur, s1, s2))
 }
 
+fn build_canary_prompt_ids(
+    token_to_id: &HashMap<String, usize>,
+    language: &str,
+) -> Result<Vec<i64>, String> {
+    let norm_lang = normalize_language_code(language);
+    let lang_tok = format!("<|{}|>", norm_lang);
+    if !token_to_id.contains_key(&lang_tok) {
+        return Err(format!(
+            "Canary 1B v2 does not support language '{}' (missing prompt token {})",
+            norm_lang, lang_tok
+        ));
+    }
+
+    let prompt_strs = [
+        " ",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|emo:undefined|>",
+        lang_tok.as_str(),
+        lang_tok.as_str(),
+        "<|pnc|>",
+        "<|noitn|>",
+        "<|notimestamp|>",
+        "<|nodiarize|>",
+    ];
+    let mut prompt_ids: Vec<i64> = Vec::with_capacity(prompt_strs.len());
+    for p in prompt_strs {
+        if let Some(&id) = token_to_id.get(p) {
+            prompt_ids.push(id as i64);
+        }
+    }
+    Ok(prompt_ids)
+}
+
 fn decode_canary_aed(
     loaded: &mut LoadedModel,
     features: &Array3<f32>,
@@ -1948,7 +2053,7 @@ fn decode_canary_aed(
     mut trace: Option<&mut crate::telemetry::StepTrace>,
     step_prefix: &str,
 ) -> Result<String, String> {
-    let norm_lang = normalize_language_code(language);
+    let prompt_ids = build_canary_prompt_ids(&loaded.token_to_id, language)?;
     let (enc_embeddings, enc_mask_i64) = {
         let sig_val = make_float_input(&loaded.encoder, "audio_signal", features.view())?;
         let len_val = make_int_1d_input(&loaded.encoder, "length", &[feat_len as i64])?;
@@ -1989,28 +2094,6 @@ fn decode_canary_aed(
         .get("<|endoftext|>")
         .copied()
         .unwrap_or(3);
-    let lang_tok = format!("<|{}|>", norm_lang);
-    let prompt_strs = [
-        " ",
-        "<|startofcontext|>",
-        "<|startoftranscript|>",
-        "<|emo:undefined|>",
-        lang_tok.as_str(),
-        lang_tok.as_str(),
-        "<|pnc|>",
-        "<|noitn|>",
-        "<|notimestamp|>",
-        "<|nodiarize|>",
-    ];
-    let mut prompt_ids: Vec<i64> = Vec::with_capacity(prompt_strs.len());
-    for p in prompt_strs {
-        if let Some(&id) = loaded.token_to_id.get(p) {
-            prompt_ids.push(id as i64);
-        }
-    }
-    if prompt_ids.is_empty() {
-        prompt_ids.push(4);
-    }
 
     let decoder = loaded
         .decoder
@@ -2493,5 +2576,78 @@ mod tests {
 
         // Immediately release GPU VRAM and host arenas so concurrent desktop sessions stay unaffected.
         assert!(eng.unload_if_idle(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_should_reload_for_request_handles_backend_and_cooldown() {
+        assert!(!should_reload_for_request(
+            Some(("parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, ExecutionBackend::TensorRtRtx)),
+            "parakeet-tdt-0.6b-v2",
+            PrecisionTier::Fp16,
+            ExecutionBackend::TensorRtRtx,
+            false,
+        ));
+        // Sticky CPU fallback recovery once cooldown expires: must reload onto GPU.
+        assert!(should_reload_for_request(
+            Some(("parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, ExecutionBackend::Cpu)),
+            "parakeet-tdt-0.6b-v2",
+            PrecisionTier::Fp16,
+            ExecutionBackend::TensorRtRtx,
+            false,
+        ));
+        // Active GPU fallback cooldown avoids retry-looping a failing GPU until cooldown expires.
+        assert!(!should_reload_for_request(
+            Some(("parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, ExecutionBackend::Cpu)),
+            "parakeet-tdt-0.6b-v2",
+            PrecisionTier::Fp16,
+            ExecutionBackend::TensorRtRtx,
+            true,
+        ));
+        assert!(should_reload_for_request(None, "parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, ExecutionBackend::Cpu, false));
+    }
+
+    #[test]
+    fn test_ep_ctx_meta_tracks_external_weights_files() {
+        let dir = std::env::temp_dir().join(format!("sotto_epctx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let enc = dir.join("encoder-model.onnx");
+        let ext = dir.join("encoder-model.onnx.data");
+        fs::write(&enc, b"onnx-header").unwrap();
+        fs::write(&ext, b"weights-v1").unwrap();
+
+        let meta1 = expected_ep_ctx_meta(&enc, "min", "opt", "max", 1024).unwrap();
+        assert_eq!(meta1.external_data.map(|(sz, _)| sz), Some(10));
+
+        fs::write(&ext, b"weights-v2-changed").unwrap();
+        let meta2 = expected_ep_ctx_meta(&enc, "min", "opt", "max", 1024).unwrap();
+        assert_ne!(meta1, meta2, "changing .onnx.data must invalidate EPContext meta");
+
+        let _ = fs::remove_file(&ext);
+        let ext_underscore = dir.join("encoder-model.onnx_data");
+        fs::write(&ext_underscore, b"underscore-weights").unwrap();
+        let meta3 = expected_ep_ctx_meta(&enc, "min", "opt", "max", 1024).unwrap();
+        assert_eq!(meta3.external_data.map(|(sz, _)| sz), Some(18));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_canary_prompt_ids_rejects_unknown_language() {
+        let mut vocab = HashMap::new();
+        vocab.insert("<|startofcontext|>".to_string(), 1usize);
+        vocab.insert("<|startoftranscript|>".to_string(), 2);
+        vocab.insert("<|en|>".to_string(), 10);
+        vocab.insert("<|fr|>".to_string(), 11);
+
+        let en_ids = build_canary_prompt_ids(&vocab, "en").expect("en supported");
+        assert!(en_ids.contains(&10));
+
+        let err = build_canary_prompt_ids(&vocab, "hi").unwrap_err();
+        assert!(err.contains("missing prompt token <|hi|>"));
+
+        let auto_err = build_canary_prompt_ids(&vocab, "auto").unwrap_err();
+        assert!(auto_err.contains("<|auto|>"));
     }
 }

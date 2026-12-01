@@ -64,11 +64,19 @@ fn spawn_local_prewarm_if_needed(
         return;
     }
     let snapshot = transcriber.lock().ok().and_then(|t| {
-        if !t.is_local() || t.local_engine().is_loaded() || !t.has_usable_key() {
+        if !t.is_local() || !t.has_usable_key() {
             return None;
         }
         let (model_id, prec, backend) = t.local_selection();
         if model_id.is_empty() {
+            return None;
+        }
+        let already_loaded = t
+            .local_engine()
+            .loaded_summary()
+            .map(|(m, p, b)| m == model_id && p == prec && b == backend)
+            .unwrap_or(false);
+        if already_loaded {
             return None;
         }
         Some((
@@ -1815,14 +1823,24 @@ fn sync_local_ui_state(
         s.set_local_downloading(false);
     }
 
+    let tr_handle = transcriber.cloned().or_else(|| {
+        SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone())
+    });
+
     if !sel_model_id.is_empty() {
-        // Compute selected backend directly cleanly from catalog if not matched
+        // Compute selected backend and storage footprint cleanly from catalog + disk state.
+        let mut storage_est = None;
         if let Some(ms) = find_model(&sel_model_id) {
             if let Some(ps) = find_precision(ms, sel_prec) {
                 if let Some(res) = resolve_precision_for_hardware(ps, hw) {
                     sel_backend = res.backend;
                     sel_download_mb = res.download_mb;
                     sel_ready = is_model_and_runtime_ready(ms, sel_prec, sel_backend);
+                    storage_est = Some(router::local_downloader::estimate_local_storage(
+                        ms,
+                        ps,
+                        sel_backend,
+                    ));
                 }
             }
         }
@@ -1835,20 +1853,30 @@ fn sync_local_ui_state(
             );
         } else {
             s.set_local_selected_ready(false);
-            let total_label = router::local_catalog::format_compact_mb(sel_download_mb);
-            s.set_local_action_label(
-                format!("Download & Warm Up · {}", total_label).into(),
-            );
+            let action_label = if let Some(est) = storage_est {
+                let dl_bytes = if est.remaining_download_bytes > 0 {
+                    est.remaining_download_bytes
+                } else {
+                    sel_download_mb.saturating_mul(1_048_576)
+                };
+                format!(
+                    "Download & Warm Up · {} ({} disk)",
+                    router::local_downloader::format_bytes_human(dl_bytes),
+                    router::local_downloader::format_bytes_human(est.total_disk_footprint_bytes)
+                )
+            } else {
+                let total_label = router::local_catalog::format_compact_mb(sel_download_mb);
+                format!("Download & Warm Up · {}", total_label)
+            };
+            s.set_local_action_label(action_label.into());
             s.set_local_engine_badge("".into());
         }
 
-        let tr_handle = transcriber.cloned().or_else(|| {
-            SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone())
-        });
         if let Some(tr) = tr_handle {
             if let Ok(mut t) = tr.lock() {
                 t.set_local_selection(sel_model_id, sel_prec, sel_backend);
                 if t.active_provider() == router::PROVIDER_LOCAL {
+                    t.set_language(&lang);
                     s.set_provider_chip_text(t.chip_text().into());
                 }
             }
@@ -1857,6 +1885,15 @@ fn sync_local_ui_state(
         s.set_local_selected_ready(false);
         s.set_local_action_label("Language not supported locally".into());
         s.set_local_engine_badge("".into());
+        if let Some(tr) = tr_handle {
+            if let Ok(mut t) = tr.lock() {
+                t.set_local_selection(String::new(), PrecisionTier::Int8, hw.preferred_backend);
+                if t.active_provider() == router::PROVIDER_LOCAL {
+                    t.set_language(&lang);
+                    s.set_provider_chip_text(t.chip_text().into());
+                }
+            }
+        }
     }
 }
 
@@ -3288,6 +3325,7 @@ fn wire_studio_window(
     });
 
     let s_weak_lang_sel = s_weak.clone();
+    let engine_state_lang = Arc::clone(engine_state);
     studio.on_select_language(move |code| {
         let lang = code.as_str().to_string();
         if let Some(s) = s_weak_lang_sel.upgrade() {
@@ -3320,6 +3358,11 @@ fn wire_studio_window(
             cfg.transcription_language = final_lang.clone();
             let _ = cfg.save();
             sync_local_ui_state(&s, &mut cfg, None, true);
+            if active == router::PROVIDER_LOCAL {
+                if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
+                    spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lang), "language_selected");
+                }
+            }
             telemetry::record_event(
                 "language_selected",
                 serde_json::json!({
@@ -3429,13 +3472,20 @@ fn wire_studio_window(
     });
 
     let s_weak_lv = s_weak.clone();
+    let engine_state_lv = Arc::clone(engine_state);
     studio.on_select_local_variant(move |model_id, precision_id| {
+        if LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(s) = s_weak_lv.upgrade() {
             let mut cfg = config::AppConfig::load();
             cfg.local_model_id = model_id.as_str().to_string();
             cfg.local_precision = precision_id.as_str().to_string();
             let _ = cfg.save();
             sync_local_ui_state(&s, &mut cfg, None, true);
+            if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
+                spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lv), "variant_selected");
+            }
             telemetry::record_event(
                 "local_variant_selected",
                 serde_json::json!({
@@ -4327,7 +4377,6 @@ fn spawn_audio_ctrl_worker(
                                 if let Some(rec) = rec_guard.as_mut() {
                                     let _ = rec.stop();
                                 }
-                                active_capture = false;
                             }
                             if drop_recorder {
                                 *rec_guard = None;
@@ -4682,6 +4731,57 @@ fn dispatch_single_upload(
     }
 }
 
+/// Pre-flight check blocking local dictation immediately when weights are missing,
+/// a download is active, or the selected language has no compatible local model.
+fn check_local_start_preflight() -> Option<String> {
+    let tr = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone())?;
+    let guard = tr.lock().ok()?;
+    if !guard.is_local() {
+        return None;
+    }
+    if LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+        return Some("Local model download is still in progress.".to_string());
+    }
+    guard.local_preflight_error()
+}
+
+fn flash_pill_preflight_error(
+    pill_weak: &slint::Weak<FloatingPillWindow>,
+    engine_state: &Arc<AtomicU8>,
+    reason: &str,
+) {
+    if engine_state
+        .compare_exchange(0, 4, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    sync_hotkey_recording(false);
+    eprintln!("[Pipeline] State -> 4: Preflight Blocked ({})", reason);
+    telemetry::record_event(
+        "error_reported",
+        serde_json::json!({ "stage": "local_preflight", "message": reason }),
+    );
+    if let Some(pill) = pill_weak.upgrade() {
+        pill.set_active_state(4);
+    }
+    wake_pill_anim_timer();
+
+    let est_reset = Arc::clone(engine_state);
+    let p_reset = pill_weak.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2500));
+        if est_reset
+            .compare_exchange(4, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let _ = slint::invoke_from_event_loop(move || {
+                reset_pill_to_idle(p_reset);
+            });
+        }
+    });
+}
+
 /// Initiates voice dictation (State 0 -> State 1: Listening) without blocking the UI thread.
 fn start_dictation(
     pill_weak: &slint::Weak<FloatingPillWindow>,
@@ -4692,6 +4792,12 @@ fn start_dictation(
     dictation_gen: &Arc<std::sync::atomic::AtomicU64>,
 ) {
     inactivity.record_activity();
+    if engine_state.load(Ordering::SeqCst) == 0 {
+        if let Some(reason) = check_local_start_preflight() {
+            flash_pill_preflight_error(pill_weak, engine_state, &reason);
+            return;
+        }
+    }
     if let Err(prev) = engine_state.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst) {
         if prev != 1 {
             sync_hotkey_recording(false);
@@ -4842,7 +4948,23 @@ fn stop_dictation(
     }
     wake_pill_anim_timer();
 
-    println!("[Pipeline] State -> 2: Transcribing (Audio Stopping Off-UI, Groq HTTP/2 Upload)");
+    let provider_label = transcriber
+        .lock()
+        .ok()
+        .map(|t| {
+            if t.is_local() {
+                "Local Inference"
+            } else if t.active_provider() == router::PROVIDER_GEMINI {
+                "Gemini HTTP/2 Upload"
+            } else {
+                "Groq HTTP/2 Upload"
+            }
+        })
+        .unwrap_or("Transcription Dispatch");
+    println!(
+        "[Pipeline] State -> 2: Transcribing (Audio Stopping Off-UI, {})",
+        provider_label
+    );
     let _ = std::io::stdout().flush();
 
     if !send_audio_ctrl(AudioCtrlCmd::Stop {

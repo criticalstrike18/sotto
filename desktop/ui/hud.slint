@@ -1667,6 +1667,7 @@ export component StudioWindow inherits Window {
                                             background: lm.int8-selected ? Theme.chrome-bg : Theme.sunken-bg;
                                             border-width: 1px;
                                             border-color: lm.int8-selected ? Theme.accent : (lm.int8-downloaded ? Theme.success-deep : Theme.line);
+                                            opacity: root.local-downloading && !lm.int8-selected ? 0.5 : 1.0;
 
                                             HorizontalLayout {
                                                 padding-left: Theme.space-12;
@@ -1693,6 +1694,7 @@ export component StudioWindow inherits Window {
                                             }
 
                                             int8-touch := TouchArea {
+                                                enabled: !root.local-downloading;
                                                 clicked => {
                                                     root.select-local-variant(lm.id, "int8");
                                                 }
@@ -1705,6 +1707,7 @@ export component StudioWindow inherits Window {
                                             background: lm.fp16-selected ? Theme.chrome-bg : Theme.sunken-bg;
                                             border-width: 1px;
                                             border-color: lm.fp16-selected ? Theme.accent : (lm.fp16-downloaded ? Theme.success-deep : Theme.line);
+                                            opacity: root.local-downloading && !lm.fp16-selected ? 0.5 : 1.0;
 
                                             HorizontalLayout {
                                                 padding-left: Theme.space-12;
@@ -1731,6 +1734,7 @@ export component StudioWindow inherits Window {
                                             }
 
                                             fp16-touch := TouchArea {
+                                                enabled: !root.local-downloading;
                                                 clicked => {
                                                     root.select-local-variant(lm.id, "fp16");
                                                 }
@@ -1743,6 +1747,7 @@ export component StudioWindow inherits Window {
                                             background: lm.fp32-selected ? Theme.chrome-bg : Theme.sunken-bg;
                                             border-width: 1px;
                                             border-color: lm.fp32-selected ? Theme.accent : (lm.fp32-downloaded ? Theme.success-deep : Theme.line);
+                                            opacity: root.local-downloading && !lm.fp32-selected ? 0.5 : 1.0;
 
                                             HorizontalLayout {
                                                 padding-left: Theme.space-12;
@@ -1769,6 +1774,7 @@ export component StudioWindow inherits Window {
                                             }
 
                                             fp32-touch := TouchArea {
+                                                enabled: !root.local-downloading;
                                                 clicked => {
                                                     root.select-local-variant(lm.id, "fp32");
                                                 }
