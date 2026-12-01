@@ -44,21 +44,37 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
+fn start_wav() -> &'static [u8] {
+    START_WAV.get_or_init(|| {
+        crate::audio::wav::encode_pcm16_to_wav(&synthesize(G4_HZ, C5_HZ), SAMPLE_RATE)
+    })
+}
+
+fn stop_wav() -> &'static [u8] {
+    STOP_WAV.get_or_init(|| {
+        crate::audio::wav::encode_pcm16_to_wav(&synthesize(C5_HZ, G4_HZ), SAMPLE_RATE)
+    })
+}
+
+/// Pre-synthesizes start and stop cue buffers so the first take has zero synthesis overhead.
+pub fn warm_up() {
+    if enabled() {
+        let _ = start_wav();
+        let _ = stop_wav();
+    }
+}
+
 /// Soft rising fourth: "I am listening."
 pub fn play_start() {
     if enabled() {
-        play_wav(START_WAV.get_or_init(|| {
-            crate::audio::wav::encode_pcm16_to_wav(&synthesize(G4_HZ, C5_HZ), SAMPLE_RATE)
-        }));
+        play_wav(start_wav());
     }
 }
 
 /// Soft falling fourth: "take captured."
 pub fn play_stop() {
     if enabled() {
-        play_wav(STOP_WAV.get_or_init(|| {
-            crate::audio::wav::encode_pcm16_to_wav(&synthesize(C5_HZ, G4_HZ), SAMPLE_RATE)
-        }));
+        play_wav(stop_wav());
     }
 }
 

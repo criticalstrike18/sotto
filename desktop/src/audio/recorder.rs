@@ -961,14 +961,25 @@ impl AudioRecorder {
 
     /// Starts capturing live microphone audio directly into RAM.
     pub fn start(&mut self) -> Result<(), String> {
+        self.start_with_cue(|| {})
+    }
+
+    /// Starts capture and invokes `on_capture_live` as soon as recording is active.
+    /// In `DualMicSplice` mode with an active onboard bridge, the cue fires immediately
+    /// after seeding pre-roll so it plays in parallel with opening the headset stream.
+    pub fn start_with_cue<F: FnOnce()>(&mut self, on_capture_live: F) -> Result<(), String> {
         match self.mode {
-            CaptureMode::AlwaysOn => self.start_single(false),
-            CaptureMode::OnboardOnly => self.start_single(true),
-            CaptureMode::DualMicSplice => self.start_dual(),
+            CaptureMode::AlwaysOn => self.start_single_with_cue(false, on_capture_live),
+            CaptureMode::OnboardOnly => self.start_single_with_cue(true, on_capture_live),
+            CaptureMode::DualMicSplice => self.start_dual_with_cue(on_capture_live),
         }
     }
 
-    fn start_single(&mut self, onboard_only: bool) -> Result<(), String> {
+    fn start_single_with_cue<F: FnOnce()>(
+        &mut self,
+        onboard_only: bool,
+        on_capture_live: F,
+    ) -> Result<(), String> {
         if onboard_only && self.active_stream.is_none() {
             self.install_primary_paused(Some(true))?;
         } else if !onboard_only {
@@ -1000,6 +1011,7 @@ impl AudioRecorder {
             }
         }
         self.pending_play_ms = Some(play_started.elapsed().as_millis() as u64);
+        on_capture_live();
 
         println!(
             "[Audio Recorder] Recording started on '{}' ({} mode)...",
@@ -1009,7 +1021,7 @@ impl AudioRecorder {
         Ok(())
     }
 
-    fn start_dual(&mut self) -> Result<(), String> {
+    fn start_dual_with_cue<F: FnOnce()>(&mut self, on_capture_live: F) -> Result<(), String> {
         // Rebuild the bridge if the onboard endpoint disappeared or errored.
         if self
             .onboard
@@ -1039,6 +1051,15 @@ impl AudioRecorder {
 
         self.is_recording.store(true, Ordering::SeqCst);
 
+        let mut live_cue = Some(on_capture_live);
+        // Onboard capture is already live on the rolling pre-roll; fire the start cue now
+        // so it plays in parallel with opening the Bluetooth/default endpoint below.
+        if self.onboard.is_some() {
+            if let Some(cb) = live_cue.take() {
+                cb();
+            }
+        }
+
         let play_started = Instant::now();
         let opened_primary = self.open_primary_for_dual();
         self.pending_play_ms = Some(play_started.elapsed().as_millis() as u64);
@@ -1046,6 +1067,9 @@ impl AudioRecorder {
         if self.onboard.is_none() && self.active_stream.is_none() {
             self.is_recording.store(false, Ordering::SeqCst);
             return Err("No audio input device available for dual-mic capture".to_string());
+        }
+        if let Some(cb) = live_cue.take() {
+            cb();
         }
         match opened_primary {
             Ok(state) => self.primary_state = state,
@@ -1339,6 +1363,15 @@ impl AudioRecorder {
     /// Stops audio capture, merges sources when needed, downmixes/resamples,
     /// runs the ghost-tap and silence filter, applies gain, and packages WAV.
     pub fn stop(&mut self) -> Result<Option<AudioPayload>, String> {
+        self.stop_with_cue(|| {})
+    }
+
+    /// Stops audio capture and invokes `on_capture_stopped` right after the active
+    /// stream is paused/dropped, so the stop cue runs in parallel with DSP & encoding.
+    pub fn stop_with_cue<F: FnOnce()>(
+        &mut self,
+        on_capture_stopped: F,
+    ) -> Result<Option<AudioPayload>, String> {
         let finalize_start = Instant::now();
         self.is_recording.store(false, Ordering::SeqCst);
         self.live_energy_raw.store(0, Ordering::Relaxed);
@@ -1355,8 +1388,10 @@ impl AudioRecorder {
         };
 
         let result = match self.mode {
-            CaptureMode::DualMicSplice => self.stop_dual(&mut timing, finalize_start),
-            _ => self.stop_single(&mut timing, finalize_start),
+            CaptureMode::DualMicSplice => {
+                self.stop_dual_with_cue(&mut timing, finalize_start, on_capture_stopped)
+            }
+            _ => self.stop_single_with_cue(&mut timing, finalize_start, on_capture_stopped),
         };
         self.release_idle_buffers();
         result
@@ -1390,14 +1425,16 @@ impl AudioRecorder {
         self.long.sealed_ms
     }
 
-    fn stop_single(
+    fn stop_single_with_cue<F: FnOnce()>(
         &mut self,
         timing: &mut CaptureTiming,
         finalize_start: Instant,
+        on_capture_stopped: F,
     ) -> Result<Option<AudioPayload>, String> {
         if let Some(stream) = &self.active_stream {
             let _ = stream.pause();
         }
+        on_capture_stopped();
 
         // Pull the audio captured since the last pump into the normalized
         // stream. The pump runs on its own thread, so this is usually a small
@@ -1450,10 +1487,11 @@ impl AudioRecorder {
         self.finalize_mono(resampled, timing, finalize_start)
     }
 
-    fn stop_dual(
+    fn stop_dual_with_cue<F: FnOnce()>(
         &mut self,
         timing: &mut CaptureTiming,
         finalize_start: Instant,
+        on_capture_stopped: F,
     ) -> Result<Option<AudioPayload>, String> {
         // Release the headset endpoint immediately so Windows can return the
         // device to A2DP. Pausing alone keeps IAudioClient alive.
@@ -1461,6 +1499,9 @@ impl AudioRecorder {
             let _ = stream.pause();
             drop(stream);
         }
+        // Microphone capture has stopped; trigger the stop chime right away
+        // so it plays in parallel with tail resampling, splice alignment, and WAV encoding.
+        on_capture_stopped();
 
         // The pump usually consumed everything a few hundred milliseconds ago;
         // this drains only the final tail into the normalized streams.
@@ -1476,17 +1517,11 @@ impl AudioRecorder {
             self.onboard.as_ref().and_then(|b| b.clock.first_speech_ms());
 
         if self.long.active {
-            timing.onboard_duration_ms = self.long.onboard_total_ms;
-            timing.headset_duration_ms = self.long.headset_total_ms;
-            timing.splice_processing_ms = self.long.splice_processing_ms;
-            timing.measured_lag_ms = self.long.measured_lag_ms;
-            timing.lag_confidence = self.long.lag_confidence;
-            timing.fallback = self.long.splice_fallback.clone();
-
             // After the handshake (or a chunk commit) `samples16k` is the single
             // continuous stream. If the handshake never happened, try it now
-            // with the complete takes before choosing a fallback source.
+            // before choosing a fallback source or reading splice telemetry fields.
             let spliced = self.long.dual_spliced || self.try_finalize_dual_splice();
+            sync_long_dual_timing(&self.long, timing);
             if spliced {
                 let samples16k = std::mem::take(&mut self.long.samples16k);
                 if samples16k.is_empty() {
@@ -1841,6 +1876,17 @@ impl AudioRecorder {
     }
 }
 
+/// Copies accumulated dual-mic splice telemetry fields into `timing` after
+/// any late `try_finalize_dual_splice` run during stop finalization.
+fn sync_long_dual_timing(long: &LongCaptureState, timing: &mut CaptureTiming) {
+    timing.onboard_duration_ms = long.onboard_total_ms;
+    timing.headset_duration_ms = long.headset_total_ms;
+    timing.splice_processing_ms = long.splice_processing_ms;
+    timing.measured_lag_ms = long.measured_lag_ms;
+    timing.lag_confidence = long.lag_confidence;
+    timing.fallback = long.splice_fallback.clone();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1861,5 +1907,26 @@ mod tests {
         assert!(usb > 0);
         assert!(onboard_device_score("Headset (WH-1000XM4 Hands-Free AG Audio)") < 0);
         assert!(onboard_device_score("Stereo Mix (Realtek(R) Audio)") < 0);
+    }
+
+    #[test]
+    fn sync_long_dual_timing_preserves_late_splice_metrics() {
+        let long = LongCaptureState {
+            onboard_total_ms: 1420,
+            headset_total_ms: 910,
+            splice_processing_ms: 2,
+            measured_lag_ms: Some(512.5),
+            lag_confidence: Some(0.64),
+            splice_fallback: Some("LowConfidence".to_string()),
+            ..Default::default()
+        };
+        let mut timing = CaptureTiming::default();
+        sync_long_dual_timing(&long, &mut timing);
+        assert_eq!(timing.onboard_duration_ms, 1420);
+        assert_eq!(timing.headset_duration_ms, 910);
+        assert_eq!(timing.splice_processing_ms, 2);
+        assert_eq!(timing.measured_lag_ms, Some(512.5));
+        assert_eq!(timing.lag_confidence, Some(0.64));
+        assert_eq!(timing.fallback.as_deref(), Some("LowConfidence"));
     }
 }

@@ -3,6 +3,11 @@
 // Default / release builds compile `noop` so zero telemetry logs or WAV recordings
 // can be produced and `recorder.rs` can be omitted on release branches.
 
+mod resources;
+pub use resources::{
+    capture_resource_snapshot, capture_resource_snapshot_fast, ResourceSnapshot,
+};
+
 #[cfg(feature = "local-telemetry")]
 mod recorder;
 #[cfg(feature = "local-telemetry")]

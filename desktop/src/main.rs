@@ -4067,9 +4067,22 @@ fn spawn_audio_ctrl_worker(
 
                         media::pause_for_dictation();
 
+                        let start_cue_played = Arc::new(AtomicBool::new(false));
                         let start_res = match recorder.lock() {
                             Ok(mut rec_guard) => match rec_guard.as_mut() {
-                                Some(rec) => rec.start(),
+                                Some(rec) => {
+                                    let cue_played = Arc::clone(&start_cue_played);
+                                    let cue_gen = Arc::clone(&dictation_gen);
+                                    let cue_state = Arc::clone(&engine_state);
+                                    rec.start_with_cue(move || {
+                                        if cue_gen.load(Ordering::SeqCst) == my_gen
+                                            && cue_state.load(Ordering::SeqCst) == 1
+                                            && !cue_played.swap(true, Ordering::SeqCst)
+                                        {
+                                            audio::chime::play_start();
+                                        }
+                                    })
+                                }
                                 None => Err("No audio input device initialized".to_string()),
                             },
                             Err(_) => Err("Recorder mutex poisoned".to_string()),
@@ -4123,24 +4136,36 @@ fn spawn_audio_ctrl_worker(
                             eprintln!("[LongForm] No transcriber snapshot; long takes will not be chunked");
                         }
 
-                        if let Ok(mut g) = LAST_RECORDING_START_SNAPSHOT.lock() {
-                            *g = Some(telemetry::capture_resource_snapshot());
+                        if telemetry::is_enabled() {
+                            if let Ok(mut g) = LAST_RECORDING_START_SNAPSHOT.lock() {
+                                *g = Some(telemetry::capture_resource_snapshot());
+                            }
                         }
-                        audio::chime::play_start();
+                        if !start_cue_played.swap(true, Ordering::SeqCst) {
+                            audio::chime::play_start();
+                        }
                     }
                     AudioCtrlCmd::Cancel { play_stop_chime } => {
                         if let Some(session) = active_session.take() {
                             session.cancel();
                         }
+                        let mut cancel_cue_played = false;
                         if active_capture {
+                            let played = Arc::new(AtomicBool::new(false));
                             if let Ok(mut rec_guard) = recorder.lock() {
                                 if let Some(rec) = rec_guard.as_mut() {
-                                    let _ = rec.stop();
+                                    let played_ref = Arc::clone(&played);
+                                    let _ = rec.stop_with_cue(move || {
+                                        if play_stop_chime && !played_ref.swap(true, Ordering::SeqCst) {
+                                            audio::chime::play_stop();
+                                        }
+                                    });
                                 }
                             }
+                            cancel_cue_played = played.load(Ordering::SeqCst);
                             active_capture = false;
                         }
-                        if play_stop_chime {
+                        if play_stop_chime && !cancel_cue_played {
                             audio::chime::play_stop();
                         }
                         media::resume_immediately();
@@ -4190,7 +4215,20 @@ fn spawn_audio_ctrl_worker(
                             continue;
                         }
 
-                        let session_finish = session_opt.map(|session| session.finish());
+                        let stop_cue_played = Arc::new(AtomicBool::new(false));
+                        let make_stop_cue = || {
+                            let cue_played = Arc::clone(&stop_cue_played);
+                            let cue_gen = Arc::clone(&dictation_gen);
+                            move || {
+                                if !cue_played.swap(true, Ordering::SeqCst)
+                                    && cue_gen.load(Ordering::SeqCst) == my_gen
+                                {
+                                    audio::chime::play_stop();
+                                }
+                            }
+                        };
+                        let session_finish =
+                            session_opt.map(|session| session.finish_with_cue(make_stop_cue()));
                         let payload_opt = match session_finish {
                             Some(sotto_desktop::long_form::LongFormFinish::Chunked(resolution)) => {
                                 if dictation_gen.load(Ordering::SeqCst) != my_gen {
@@ -4203,7 +4241,9 @@ fn spawn_audio_ctrl_worker(
                                     Ok(guard) => guard.clone(),
                                     Err(poisoned) => poisoned.into_inner().clone(),
                                 };
-                                audio::chime::play_stop();
+                                if !stop_cue_played.swap(true, Ordering::SeqCst) {
+                                    audio::chime::play_stop();
+                                }
                                 spawn_long_form_resolution(
                                     resolution,
                                     transcriber_snapshot,
@@ -4222,7 +4262,7 @@ fn spawn_audio_ctrl_worker(
                             None => {
                                 if let Ok(mut rec_guard) = recorder.lock() {
                                     if let Some(rec) = rec_guard.as_mut() {
-                                        match rec.stop() {
+                                        match rec.stop_with_cue(make_stop_cue()) {
                                             Ok(p) => p,
                                             Err(e) => {
                                                 eprintln!(
@@ -4248,7 +4288,9 @@ fn spawn_audio_ctrl_worker(
                             continue;
                         }
 
-                        audio::chime::play_stop();
+                        if !stop_cue_played.swap(true, Ordering::SeqCst) {
+                            audio::chime::play_stop();
+                        }
                         dispatch_single_upload(
                             payload_opt,
                             pill_weak,
@@ -6649,6 +6691,7 @@ fn load_or_create_ipc_token() -> String {
     telemetry::init(app_cfg.telemetry_enabled);
     media::init(app_cfg.media_pause_enabled);
     audio::chime::set_enabled(app_cfg.chimes_enabled);
+    audio::chime::warm_up();
     let recorder_opt = match audio::recorder::AudioRecorder::new_with_mode(app_cfg.capture_mode) {
         Ok(r) => Some(r),
         Err(e) => {

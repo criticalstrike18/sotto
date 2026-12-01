@@ -163,7 +163,13 @@ impl LongFormSession {
 
     /// Stops audio capture and returns either the single payload (no chunk was
     /// sealed) or a resolution handle for the background stitcher.
-    pub fn finish(mut self) -> LongFormFinish {
+    pub fn finish(self) -> LongFormFinish {
+        self.finish_with_cue(|| {})
+    }
+
+    /// Stops audio capture and fires `on_capture_stopped` as soon as the mic
+    /// endpoints are paused/dropped, before tail DSP and worker shutdown.
+    pub fn finish_with_cue<F: FnOnce()>(mut self, on_capture_stopped: F) -> LongFormFinish {
         self.stop_pump();
 
         // Seal anything the pump had not reached yet. This runs before
@@ -175,7 +181,15 @@ impl LongFormSession {
             .with_recorder(|rec| rec.sealed_duration_ms())
             .unwrap_or(0);
 
-        let stopped = self.with_recorder_mut(|rec| rec.stop());
+        let mut cue = Some(on_capture_stopped);
+        let stopped = self.with_recorder_mut(|rec| {
+            let f = cue.take();
+            rec.stop_with_cue(move || {
+                if let Some(cb) = f {
+                    cb();
+                }
+            })
+        });
         let tail = match stopped {
             Some(Ok(tail)) => tail,
             Some(Err(e)) => {

@@ -3,6 +3,7 @@
 // disabled (default / release builds). Zero telemetry files or audio recordings
 // are ever written on release builds, and `recorder.rs` does not need to exist.
 
+use super::resources::ResourceSnapshot;
 use crate::audio::wav::parse_wav_header;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -10,25 +11,6 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BUILD_UTC: &str = env!("SOTTO_BUILD_UTC");
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct ResourceSnapshot {
-    pub ram_ws_mb: f64,
-    pub ram_private_mb: f64,
-    pub ram_peak_ws_mb: f64,
-    pub system_ram_avail_mb: u64,
-    pub cpu_time_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpu_pct: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu_vram_used_mb: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu_vram_total_mb: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu_proc_vram_mb: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu_util_pct: Option<u32>,
-}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct TelemetryStepRecord {
@@ -194,14 +176,6 @@ pub fn wav_duration_ms(wav_bytes: &[u8]) -> u32 {
         .unwrap_or(0)
 }
 
-pub fn capture_resource_snapshot() -> ResourceSnapshot {
-    ResourceSnapshot::default()
-}
-
-pub fn capture_resource_snapshot_fast() -> ResourceSnapshot {
-    ResourceSnapshot::default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +226,7 @@ mod tests {
 
         assert!(stitch_wav_segments(&[vec![0u8; 64]]).is_none());
         assert!(!is_enabled());
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert!(crate::telemetry::capture_resource_snapshot().ram_ws_mb > 0.0);
     }
 }
