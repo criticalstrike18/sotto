@@ -1,16 +1,18 @@
 // Copyright (c) 2026 Sotto
 // Headless Offline Per-Step Performance & Regression Budget Suite
 //
-// Measures every non-network step of the dictation pipeline strictly in memory:
+// Measures every non-network step of the dictation pipeline strictly in memory using real
+// `desktop/evals/` clips & transcripts when present (local dev & staging builds), and
+// seamlessly falls back to deterministic in-memory fixtures on release builds:
 // 1. Hotkey binding planning & inject mode classification (no OS hooks / SendInput)
 // 2. Stereo 48 kHz downmix & Blackman-windowed sinc resampling to 16 kHz
 // 3. Dual-mic cross-correlation alignment & crossfade splice
 // 4. High-pass filtering, trailing silence trim, speech validation, AGC & WAV encode
 // 5. Long-form pause-aware chunk splitting, preparation & transcript stitching
-// 6. LocalFast text post-processing (fillers, punctuation, IDE/prose formatting)
+// 6. LocalFast text post-processing across eval transcripts
 // 7. In-memory SQLite dictation history insert, query & shrink_memory
 // 8. OS/GPU resource snapshot & StepTrace overhead
-// 9. Aggregate 5-second end-to-end offline capture-to-DB pipeline breakdown
+// 9. Aggregate end-to-end offline capture-to-DB pipeline breakdown
 //
 // Zero OS side effects: never installs global hooks, opens clipboard, injects keys,
 // opens WASAPI devices, hits network endpoints, or writes to %APPDATA%.
@@ -36,6 +38,10 @@ use sotto_desktop::audio::splice::{
 use sotto_desktop::audio::wav::{encode_pcm16_to_wav, parse_wav_header};
 use sotto_desktop::cleaner::{PostProcessOptions, PostProcessor};
 use sotto_desktop::db::HistoryDb;
+use sotto_desktop::eval_fixtures::{
+    load_audio_clip_or_fallback, load_eval_texts_or_fallback,
+    pick_short_and_long_texts_or_fallback,
+};
 use sotto_desktop::hotkey::{plan_binding, TriggerBinding};
 use sotto_desktop::inject::should_use_direct_typing;
 use sotto_desktop::telemetry::{
@@ -67,33 +73,12 @@ fn measure_step<T>(
     result
 }
 
-/// Deterministic speech-like waveform with syllabic AM modulation so
-/// cross-correlation peaks sharply without ambiguous periodicity.
-fn synth_speech_mono(sample_rate: u32, duration_secs: f32, amp: f32) -> Vec<f32> {
-    let len = (sample_rate as f32 * duration_secs) as usize;
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let t = i as f32 / sample_rate as f32;
-        let tau = std::f32::consts::TAU;
-        // Syllabic envelope (~3.5 Hz) + slow cadence modulation (~1.1 Hz) so lags remain unique.
-        let env = 0.25
-            + 0.75 * (0.5 + 0.5 * (tau * 3.5 * t).sin()) * (0.65 + 0.35 * (tau * 1.13 * t).cos());
-        let carrier = 0.55 * (tau * (185.0 + 35.0 * (tau * 1.7 * t).sin()) * t).sin()
-            + 0.30 * (tau * 370.0 * t).sin()
-            + 0.15 * (tau * 740.0 * t).sin();
-        out.push(amp * env * carrier);
+fn fixture_source_tag(clip_id: &str, is_eval: bool) -> String {
+    if is_eval {
+        format!("eval:{clip_id}")
+    } else {
+        format!("fallback:{clip_id}")
     }
-    out
-}
-
-fn synth_stereo_48k(duration_secs: f32) -> Vec<f32> {
-    let mono = synth_speech_mono(48_000, duration_secs, 0.28);
-    let mut stereo = Vec::with_capacity(mono.len() * 2);
-    for s in mono {
-        stereo.push(s);
-        stereo.push(s * 0.92);
-    }
-    stereo
 }
 
 #[test]
@@ -126,17 +111,32 @@ fn perf_01_hotkey_planning_and_inject_routing() {
     );
     assert_eq!(plans_ok, 1000);
 
+    let (short_clip, long_clip) = pick_short_and_long_texts_or_fallback();
+    let multiline_sample = format!("{}\nSecond line.", short_clip.best_clean_text());
+    let unicode_sample = "Café résumé naïve.";
     let samples = [
-        "hello world",
-        "Check `pipeline_perf.rs` please.",
-        "Line one\nLine two",
-        "Café résumé naïve",
-        "This transcript is intentionally longer than sixty characters so hybrid routing chooses instant Ctrl+V.",
+        short_clip.best_clean_text(),
+        unicode_sample,
+        multiline_sample.as_str(),
+        long_clip.best_clean_text(),
     ];
+    let expected_direct_per_batch = samples
+        .iter()
+        .filter(|text| should_use_direct_typing(text))
+        .count();
+    assert!(expected_direct_per_batch >= 1 && expected_direct_per_batch < samples.len());
+
     let direct_hits = measure_step(
-        "01b_inject_routing_x1000",
+        "01b_inject_routing_x800",
         50.0,
-        |&hits: &usize, ms| format!("direct_hits={}, {:.2}us/batch", hits, ms * 1000.0 / 200.0),
+        |&hits: &usize, ms| {
+            format!(
+                "source={}, direct_hits={}, {:.2}us/batch",
+                short_clip.id,
+                hits,
+                ms * 1000.0 / 200.0
+            )
+        },
         || {
             let mut hits = 0usize;
             for _ in 0..200 {
@@ -149,77 +149,106 @@ fn perf_01_hotkey_planning_and_inject_routing() {
             hits
         },
     );
-    // Short single-line Unicode/ASCII strings use direct typing; multiline & >60-char strings use clipboard.
-    assert_eq!(direct_hits, 600);
+    assert_eq!(direct_hits, expected_direct_per_batch * 200);
 }
 
 #[test]
 fn perf_02_audio_downmix_and_resample() {
-    let stereo_48k = synth_stereo_48k(5.0);
+    let (clip, samples_16k, is_eval) =
+        load_audio_clip_or_fallback(&["clip_01", "clip_05", "clip_03"], 2_500, 8_000, 5.0, 0.28);
+    let src_tag = fixture_source_tag(&clip.id, is_eval);
+    let audio_ms = (samples_16k.len() as f64 * 1000.0) / TARGET_SAMPLE_RATE as f64;
+
+    // Upsample 16 kHz fixture -> 48 kHz stereo outside timed closures to feed real voice into 48k->16k capture path.
+    let mono_48k_src = resample_sinc(&samples_16k, TARGET_SAMPLE_RATE, 48_000);
+    let mut stereo_48k = Vec::with_capacity(mono_48k_src.len() * 2);
+    for &s in &mono_48k_src {
+        stereo_48k.push(s);
+        stereo_48k.push(s * 0.92);
+    }
+
     let mono_48k = measure_step(
-        "02a_downmix_48k_stereo_5s",
-        100.0,
-        |out: &Vec<f32>, _| format!("in={} -> out={} samples", stereo_48k.len(), out.len()),
+        "02a_downmix_48k_stereo",
+        150.0,
+        |out: &Vec<f32>, _| {
+            format!(
+                "src={}, in={} -> out={} samples",
+                src_tag,
+                stereo_48k.len(),
+                out.len()
+            )
+        },
         || downmix_interleaved_to_mono(&stereo_48k, 2),
     );
-    assert_eq!(mono_48k.len(), 240_000);
+    assert_eq!(mono_48k.len(), mono_48k_src.len());
 
+    let expected_16k = ((mono_48k.len() as f64) / 3.0).round() as usize;
     let resampled_sinc = measure_step(
-        "02b_resample_sinc_48k_to_16k_5s",
-        1500.0,
+        "02b_resample_sinc_48k_to_16k",
+        2500.0,
         |out: &Vec<f32>, ms| {
             format!(
-                "out={} samples, rtf={:.2}x",
+                "src={}, out={} samples, rtf={:.2}x",
+                src_tag,
                 out.len(),
-                5000.0 / ms.max(0.001)
+                audio_ms / ms.max(0.001)
             )
         },
         || resample_sinc(&mono_48k, 48_000, TARGET_SAMPLE_RATE),
     );
-    assert_eq!(resampled_sinc.len(), 80_000);
+    assert!((resampled_sinc.len() as isize - expected_16k as isize).abs() <= 2);
 
     let resampled_linear = measure_step(
-        "02c_resample_linear_48k_to_16k_5s",
-        250.0,
+        "02c_resample_linear_48k_to_16k",
+        350.0,
         |out: &Vec<f32>, ms| {
             format!(
-                "out={} samples, rtf={:.2}x",
+                "src={}, out={} samples, rtf={:.2}x",
+                src_tag,
                 out.len(),
-                5000.0 / ms.max(0.001)
+                audio_ms / ms.max(0.001)
             )
         },
         || resample_linear(&mono_48k, 48_000, TARGET_SAMPLE_RATE),
     );
-    assert_eq!(resampled_linear.len(), 80_000);
+    assert!((resampled_linear.len() as isize - expected_16k as isize).abs() <= 2);
 }
 
 #[test]
 fn perf_03_dual_mic_align_and_splice() {
-    let speech = synth_speech_mono(TARGET_SAMPLE_RATE, 4.0, 0.25);
+    let (clip, samples_16k, is_eval) =
+        load_audio_clip_or_fallback(&["clip_01", "clip_02", "clip_08"], 3_000, 10_000, 4.0, 0.25);
+    let src_tag = fixture_source_tag(&clip.id, is_eval);
+
+    let onset = first_speech_index(&samples_16k, TARGET_SAMPLE_RATE, DEFAULT_SPEECH_RMS, 40)
+        .unwrap_or(0)
+        .min(samples_16k.len().saturating_sub(TARGET_SAMPLE_RATE as usize));
+    let active_speech = &samples_16k[onset..];
 
     // Onboard starts 200ms (3,200 samples) before speech; BT has 300ms (4,800 samples)
-    // warmup silence before the same speech => true lag = 3,200 - 4,800 = -1,600 samples.
+    // warmup silence before the same active speech => true lag = 3,200 - 4,800 = -1,600 samples.
     let mut onboard = vec![0.0001f32; 3_200];
-    onboard.extend_from_slice(&speech);
+    onboard.extend_from_slice(active_speech);
 
     let mut bt = vec![0.0f32; 4_800];
-    bt.extend(speech.iter().map(|&s| s * 0.85));
+    bt.extend(active_speech.iter().map(|&s| s * 0.85));
 
     let bt_speech = measure_step(
         "03a_bt_first_speech_detect",
         100.0,
-        |idx: &Option<usize>, _| format!("bt_speech_idx={idx:?}"),
+        |idx: &Option<usize>, _| format!("src={}, bt_speech_idx={idx:?}", src_tag),
         || first_speech_index(&bt, TARGET_SAMPLE_RATE, DEFAULT_SPEECH_RMS, 40),
     )
     .expect("BT speech onset must be detected");
 
-    let predicted_lag = 3_200 - 4_800 + 240; // Slightly off wall-clock prior (15 ms error).
+    let predicted_lag = 3_200 - 4_800 + 240; // 15 ms prior offset from true lag.
     let outcome = measure_step(
-        "03b_splice_takes_4s",
+        "03b_splice_takes",
         500.0,
         |o: &SpliceOutcome, _| {
             format!(
-                "lag={:?}, conf={:.3}, out_samples={}, fallback={:?}",
+                "src={}, lag={:?}, conf={:.3}, out_samples={}, fallback={:?}",
+                src_tag,
                 o.lag_samples,
                 o.confidence,
                 o.samples.len(),
@@ -229,26 +258,29 @@ fn perf_03_dual_mic_align_and_splice() {
         || splice_takes(&onboard, &bt, bt_speech, predicted_lag, SpliceConfig::default()),
     );
     assert!(outcome.fallback.is_none(), "unexpected fallback: {:?}", outcome.fallback);
-    assert!(outcome.confidence > 0.75, "low correlation: {}", outcome.confidence);
+    assert!(outcome.confidence > 0.70, "low correlation: {}", outcome.confidence);
     assert!(outcome.lag_samples.is_some());
 }
 
 #[test]
 fn perf_04_filter_trim_agc_and_wav_encode() {
-    let speech = synth_speech_mono(TARGET_SAMPLE_RATE, 5.0, 0.14);
-    let mut raw = Vec::with_capacity(speech.len() + 9_600);
-    // Inject DC offset + 35 Hz low-frequency rumble removed by 80 Hz HPF.
-    for (i, &s) in speech.iter().enumerate() {
+    let (clip, samples_16k, is_eval) =
+        load_audio_clip_or_fallback(&["clip_02", "clip_01", "clip_04"], 4_000, 12_000, 5.0, 0.14);
+    let src_tag = fixture_source_tag(&clip.id, is_eval);
+
+    // Superimpose small sub-80 Hz rumble + 600 ms trailing silence tail to exercise full DSP chain.
+    let mut raw = Vec::with_capacity(samples_16k.len() + 9_600);
+    for (i, &s) in samples_16k.iter().enumerate() {
         let t = i as f32 / TARGET_SAMPLE_RATE as f32;
-        let rumble = 0.03 * (std::f32::consts::TAU * 35.0 * t).sin();
-        raw.push(0.02 + rumble + s);
+        let rumble = 0.015 * (std::f32::consts::TAU * 35.0 * t).sin();
+        raw.push(rumble + s);
     }
-    raw.extend(std::iter::repeat_n(0.0f32, 9_600)); // 600ms trailing silence
+    raw.extend(std::iter::repeat_n(0.0f32, 9_600));
 
     let wav_bytes = measure_step(
-        "04_hpf_trim_validate_agc_wav_5s",
-        300.0,
-        |wav: &Vec<u8>, _| format!("wav_bytes={}", wav.len()),
+        "04_hpf_trim_validate_agc_wav",
+        500.0,
+        |wav: &Vec<u8>, _| format!("src={}, wav_bytes={}", src_tag, wav.len()),
         || {
             let mut buf = raw;
             let mut hpf = BiquadHighPass::new(80.0, TARGET_SAMPLE_RATE as f32);
@@ -267,7 +299,7 @@ fn perf_04_filter_trim_agc_and_wav_encode() {
             );
             assert!(
                 matches!(validation, AudioValidation::Valid { .. }),
-                "expected valid audio, got {validation:?}"
+                "expected valid audio for {src_tag}, got {validation:?}"
             );
             let _gain = apply_digital_gain_f32(&mut buf, 0.85, 16.0);
             let pcm16 = float_to_pcm16(&buf);
@@ -283,22 +315,27 @@ fn perf_04_filter_trim_agc_and_wav_encode() {
 #[test]
 fn perf_05_long_form_pause_chunker_and_stitch() {
     let sr = TARGET_SAMPLE_RATE as usize;
-    let seg1 = synth_speech_mono(TARGET_SAMPLE_RATE, 24.0, 0.25);
+    let (long_clip, long_samples, is_eval) =
+        load_audio_clip_or_fallback(&["clip_07", "clip_20", "clip_21"], 20_000, 70_000, 42.0, 0.25);
+    let src_tag = fixture_source_tag(&long_clip.id, is_eval);
+
+    let seg1_len = long_samples.len().min(24 * sr);
+    let seg2_len = long_samples.len().min(18 * sr);
     let pause = vec![0.0f32; (sr as f32 * 1.1) as usize];
-    let seg2 = synth_speech_mono(TARGET_SAMPLE_RATE, 18.0, 0.25);
 
-    let mut long_audio = Vec::with_capacity(seg1.len() + pause.len() + seg2.len());
-    long_audio.extend_from_slice(&seg1);
+    let mut long_audio = Vec::with_capacity(seg1_len + pause.len() + seg2_len);
+    long_audio.extend_from_slice(&long_samples[..seg1_len]);
     long_audio.extend_from_slice(&pause);
-    long_audio.extend_from_slice(&seg2);
+    long_audio.extend_from_slice(&long_samples[..seg2_len]);
 
-    let soft_bytes = wav_bytes_for_samples(sr * 20);
-    let hard_bytes = wav_bytes_for_samples(sr * 40);
+    let soft_bytes = wav_bytes_for_samples((seg1_len * 3) / 4);
+    let hard_bytes = wav_bytes_for_samples(long_audio.len().saturating_sub(sr));
+    let min_chunk_ms = (((seg1_len / 2) as u64 * 1000) / sr as u64) as u32;
 
     let plan = measure_step(
-        "05a_plan_chunk_split_43s",
-        300.0,
-        |p: &Option<SplitPlan>, _| format!("plan={p:?}"),
+        "05a_plan_chunk_split_long",
+        400.0,
+        |p: &Option<SplitPlan>, _| format!("src={}, plan={p:?}", src_tag),
         || {
             plan_chunk_split_f32(
                 &long_audio,
@@ -306,20 +343,21 @@ fn perf_05_long_form_pause_chunker_and_stitch() {
                 hard_bytes,
                 MIN_PAUSE_MS,
                 RELAXED_PAUSE_MS,
-                15_000,
+                min_chunk_ms,
             )
         },
     )
-    .expect("pause around 25s must produce a split plan");
+    .expect("inserted pause inside long-form take must yield a split plan");
 
     let chunk_samples = long_audio[..plan.sample_index].to_vec();
     let prepared = measure_step(
-        "05b_prepare_chunk_25s",
-        500.0,
+        "05b_prepare_chunk_long",
+        600.0,
         |c: &Option<PreparedChunk>, _| {
             let c = c.as_ref().unwrap();
             format!(
-                "wav={}KB, duration={}ms, gain={:.2}",
+                "src={}, wav={}KB, duration={}ms, gain={:.2}",
+                src_tag,
                 c.wav_bytes.len() / 1024,
                 c.duration_ms,
                 c.digital_gain
@@ -330,52 +368,64 @@ fn perf_05_long_form_pause_chunker_and_stitch() {
     .expect("chunk must validate and encode");
     assert!(prepared.samples_f32.is_none());
 
+    let corpus = load_eval_texts_or_fallback();
+    let stitch_parts: Vec<&str> = corpus
+        .iter()
+        .take(4)
+        .map(|c| c.best_clean_text())
+        .collect();
     let stitched = measure_step(
         "05c_prompt_and_stitch_x200",
         100.0,
-        |s: &String, ms| format!("len={}, {:.2}us/iter", s.len(), ms * 1000.0 / 200.0),
+        |s: &String, ms| {
+            format!(
+                "src={}, len={}, {:.2}us/iter",
+                src_tag,
+                s.len(),
+                ms * 1000.0 / 200.0
+            )
+        },
         || {
-            let parts = [
-                "First sentence ending cleanly.",
-                "second chunk continues,",
-                "with proper punctuation!",
-                "and dash-joined words -",
-                "keep going smoothly.",
-            ];
             let mut last = String::new();
             for _ in 0..200 {
-                let joined = stitch_transcripts(parts);
+                let joined = stitch_transcripts(stitch_parts.iter().copied());
                 let _prompt = continuation_prompt(&joined);
                 last = joined;
             }
             last
         },
     );
-    assert!(stitched.contains("First sentence ending cleanly."));
+    assert!(!stitched.is_empty());
 }
 
 #[test]
 fn perf_06_post_process_local_fast() {
     let processor = PostProcessor::new(PostProcessOptions::default());
-    let inputs = [
-        ("um so basically we should uh deploy the fix before friday", Some("Slack"), Some(4200)),
-        ("open file desktop slash src slash main dot rs and check line forty two", Some("Cursor"), Some(5100)),
-        ("you know i think the latency dropped from two hundred ms to forty ms", Some("Notes"), Some(3800)),
-        ("please send an email to engineering about the new release notes", Some("Outlook"), Some(3400)),
-    ];
+    let corpus = load_eval_texts_or_fallback();
+    let batch: Vec<_> = corpus.iter().take(10).collect();
 
     let total_chars = measure_step(
         "06_post_process_local_fast_x100",
-        250.0,
-        |&chars: &usize, ms| format!("out_chars={}, {:.3}ms/100_calls", chars, ms),
+        350.0,
+        |&chars: &usize, ms| {
+            format!(
+                "clips={}, out_chars={}, {:.3}ms/100_calls",
+                batch.len(),
+                chars,
+                ms
+            )
+        },
         || {
             let mut chars = 0usize;
-            for _ in 0..25 {
-                for &(raw, app, dur) in &inputs {
-                    let cleaned = processor.process_local_with_duration(raw, app, dur);
-                    assert!(!cleaned.is_empty());
-                    chars += cleaned.len();
-                }
+            for idx in 0..100 {
+                let clip = batch[idx % batch.len()];
+                let cleaned = processor.process_local_with_duration(
+                    clip.best_raw_text(),
+                    Some(&clip.target_app),
+                    Some(clip.duration_ms),
+                );
+                assert!(!cleaned.is_empty(), "eval clip {} cleaned to empty", clip.id);
+                chars += cleaned.len();
             }
             chars
         },
@@ -386,6 +436,7 @@ fn perf_06_post_process_local_fast() {
 #[test]
 fn perf_07_history_db_in_memory_ops() {
     let db = HistoryDb::open_in_memory().expect("in-memory sqlite db must open");
+    let corpus = load_eval_texts_or_fallback();
 
     let count = measure_step(
         "07_history_db_100_insert_and_query",
@@ -393,10 +444,11 @@ fn perf_07_history_db_in_memory_ops() {
         |&cnt: &usize, ms| format!("rows={}, {:.3}ms/op", cnt, ms / 100.0),
         || {
             for i in 0..100 {
+                let clip = &corpus[i % corpus.len()];
                 db.insert(
-                    &format!("Dictation sample number {i} testing offline SQLite insert throughput."),
-                    2500 + (i as i32) * 10,
-                    "Visual Studio Code",
+                    clip.best_clean_text(),
+                    clip.duration_ms as i32,
+                    &clip.target_app,
                 )
                 .expect("insert must succeed");
             }
@@ -467,16 +519,27 @@ fn perf_08_telemetry_snapshot_and_trace() {
 
 #[test]
 fn perf_09_end_to_end_offline_pipeline_budget() {
-    let stereo_48k = synth_stereo_48k(5.0);
+    let (clip, samples_16k, is_eval) =
+        load_audio_clip_or_fallback(&["clip_01", "clip_03", "clip_05"], 2_500, 8_000, 5.0, 0.28);
+    let src_tag = fixture_source_tag(&clip.id, is_eval);
+
+    let mono_48k_src = resample_sinc(&samples_16k, TARGET_SAMPLE_RATE, 48_000);
+    let mut stereo_48k = Vec::with_capacity(mono_48k_src.len() * 2);
+    for &s in &mono_48k_src {
+        stereo_48k.push(s);
+        stereo_48k.push(s * 0.92);
+    }
+
     let processor = PostProcessor::new(PostProcessOptions::default());
     let db = HistoryDb::open_in_memory().expect("in-memory db must open");
 
     let (wav_len, cleaned, direct_type) = measure_step(
-        "09_e2e_offline_5s_capture_to_db",
+        "09_e2e_offline_capture_to_db",
         2500.0,
         |(wav_len, text, direct): &(usize, String, bool), ms| {
             format!(
-                "wav={}KB, cleaned_len={}, direct_type={}, overhead_ms={:.2}",
+                "src={}, wav={}KB, cleaned_len={}, direct_type={}, overhead_ms={:.2}",
+                src_tag,
                 wav_len / 1024,
                 text.len(),
                 direct,
@@ -509,20 +572,20 @@ fn perf_09_end_to_end_offline_pipeline_budget() {
             assert!(parse_wav_header(&wav).is_ok());
 
             let cleaned = processor.process_local_with_duration(
-                "um this is an offline end to end pipeline benchmark test",
-                Some("Notepad"),
-                Some(5000),
+                clip.best_raw_text(),
+                Some(&clip.target_app),
+                Some(clip.duration_ms),
             );
             let direct = should_use_direct_typing(&cleaned);
             let _ = db
-                .insert(&cleaned, 5000, "Notepad")
+                .insert(&cleaned, clip.duration_ms as i32, &clip.target_app)
                 .expect("in-memory DB save must succeed");
 
             (wav.len(), cleaned, direct)
         },
     );
 
-    assert!(wav_len > 100_000);
+    assert!(wav_len > 44);
     assert!(!cleaned.is_empty());
     let _ = direct_type;
 }

@@ -2410,25 +2410,88 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Uses locally downloaded model & runtime in %APPDATA%\\Sotto"]
     fn test_live_installed_local_model_warmup_and_transcribe() {
-        let eng = LocalSttEngine::new();
-        let hw = crate::router::hardware::detect_hardware_profile();
-        let backend = eng
-            .warmup_and_load("parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, hw.preferred_backend, None)
-            .expect("warmup_and_load must succeed cleanly on installed Parakeet v2 FP16");
-        println!("[LIVE TEST] Warmed up successfully on backend: {:?}", backend);
-
-        if let Ok(wav_path) = std::env::var("SOTTO_LIVE_TEST_WAV") {
-            let wav = std::fs::read(&wav_path).expect("test wav readable");
-            let out = eng
-                .transcribe_wav(&wav, "parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, backend, "en")
-                .expect("transcribe_wav must succeed");
-            println!(
-                "[LIVE TEST] Transcribed ({:?}, {}ms): {:?}",
-                out.backend, out.latency_ms, out.text
-            );
-            assert!(!out.text.trim().is_empty(), "live speech WAV should produce non-empty transcript");
+        if std::env::var_os("SOTTO_SKIP_LOCAL_STT_SMOKE").is_some() {
+            println!("[LIVE TEST] Skipped via SOTTO_SKIP_LOCAL_STT_SMOKE");
+            return;
         }
+
+        let (clip, samples_16k, is_eval) = crate::eval_fixtures::load_audio_clip_or_fallback(
+            &["clip_03", "clip_01", "clip_08"],
+            1500,
+            8000,
+            2.0,
+            0.25,
+        );
+        if !is_eval && std::env::var_os("SOTTO_LIVE_TEST_WAV").is_none() {
+            println!(
+                "[LIVE TEST] Skipping live local STT smoke test (no desktop/evals WAV fixtures on disk)"
+            );
+            return;
+        }
+
+        let Some(model_spec) = crate::router::local_catalog::find_model("parakeet-tdt-0.6b-v2") else {
+            println!("[LIVE TEST] Skipping: parakeet-tdt-0.6b-v2 catalog spec missing");
+            return;
+        };
+        let hw = crate::router::hardware::detect_hardware_profile();
+        let ready_precision = [PrecisionTier::Fp16, PrecisionTier::Int8, PrecisionTier::Fp32]
+            .into_iter()
+            .find(|&tier| {
+                crate::router::local_downloader::is_model_and_runtime_ready(
+                    model_spec,
+                    tier,
+                    hw.preferred_backend,
+                )
+            });
+        let Some(precision) = ready_precision else {
+            println!(
+                "[LIVE TEST] Skipping local STT smoke test: model/runtime not installed in %APPDATA%\\Sotto"
+            );
+            return;
+        };
+
+        let eng = LocalSttEngine::new();
+        let backend = eng
+            .warmup_and_load("parakeet-tdt-0.6b-v2", precision, hw.preferred_backend, None)
+            .expect("warmup_and_load must succeed cleanly on installed Parakeet v2");
+        println!(
+            "[LIVE TEST] Warmed up {:?} ({:?}) successfully",
+            precision, backend
+        );
+
+        let wav = if let Ok(wav_path) = std::env::var("SOTTO_LIVE_TEST_WAV") {
+            std::fs::read(&wav_path).expect("test wav readable")
+        } else {
+            let pcm16 = crate::audio::resample::float_to_pcm16(&samples_16k);
+            crate::audio::wav::encode_pcm16_to_wav(&pcm16, 16_000)
+        };
+
+        let out = eng
+            .transcribe_wav(&wav, "parakeet-tdt-0.6b-v2", precision, backend, "en")
+            .expect("transcribe_wav must succeed");
+        println!(
+            "[LIVE TEST] Eval clip={} ({:?}, {}ms): {:?} | expected: {:?}",
+            clip.id,
+            out.backend,
+            out.latency_ms,
+            out.text,
+            clip.best_clean_text()
+        );
+        assert!(
+            !out.text.trim().is_empty(),
+            "live speech WAV should produce non-empty transcript"
+        );
+        if clip.id == "clip_03" && std::env::var_os("SOTTO_LIVE_TEST_WAV").is_none() {
+            let lower = out.text.to_ascii_lowercase();
+            assert!(
+                lower.contains("work"),
+                "expected clip_03 transcript to recognize speech about working, got {:?}",
+                out.text
+            );
+        }
+
+        // Immediately release GPU VRAM and host arenas so concurrent desktop sessions stay unaffected.
+        assert!(eng.unload_if_idle(Duration::ZERO));
     }
 }

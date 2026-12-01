@@ -669,10 +669,13 @@ mod tests {
 
     #[test]
     fn test_hybrid_routing_decision() {
-        // Short text without newlines -> direct typing
-        assert!(should_use_direct_typing("hello world"));
-        assert!(should_use_direct_typing("git status"));
-        assert!(should_use_direct_typing("Yes, that looks great!"));
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let short_text = short_clip.best_clean_text();
+        let long_text = long_clip.best_clean_text();
+
+        // Short real/eval single-line dictation (< 80 chars) -> direct typing
+        assert!(should_use_direct_typing(short_text));
+        assert!(!should_use_direct_typing(long_text));
 
         // Exact boundary check: 79 chars is direct, 80 chars is clipboard
         let s79: String = "a".repeat(79);
@@ -687,24 +690,28 @@ mod tests {
 
     #[test]
     fn mock_hybrid_routing_dispatches_typing_vs_clipboard_without_os_input() {
-        let host = MockInjectHost::new(Some("keep me"));
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let short_text = short_clip.best_clean_text();
+        let long_text = long_clip.best_clean_text();
+        let original_clip = "Original user clipboard content before dictation";
+        let host = MockInjectHost::new(Some(original_clip));
 
-        inject_text_with_host("hello world", &host, false).unwrap();
-        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type("hello world".into())]);
-        assert_eq!(host.clipboard.borrow().as_deref(), Some("keep me"));
+        inject_text_with_host(short_text, &host, false).unwrap();
+        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type(short_text.into())]);
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(original_clip));
 
         host.ops.borrow_mut().clear();
-        let long_payload = "x".repeat(80);
-        inject_text_with_host(&long_payload, &host, false).unwrap();
+        inject_text_with_host(long_text, &host, false).unwrap();
         assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::CtrlV]);
-        assert_eq!(host.clipboard.borrow().as_deref(), Some(long_payload.as_str()));
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(long_text));
     }
 
     #[test]
     fn mock_clipboard_read_write_and_restore_preserves_original_text() {
-        let original_text = "test_clipboard_preservation_original_seed";
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let original_text = short_clip.best_clean_text();
+        let payload = long_clip.best_clean_text();
         let host = MockInjectHost::new(Some(original_text));
-        let payload = "Sotto Voice Injected Sample 12345 (Longer payload >= 80 chars to test clipboard path) -- abcdefghijklm";
 
         inject_clipboard_with_host(payload, &host, false).unwrap();
         assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::CtrlV]);
@@ -717,14 +724,15 @@ mod tests {
 
     #[test]
     fn mock_clipboard_restore_aborts_on_external_sequence_change() {
-        let initial_text = "initial_text_before_external_copy";
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let initial_text = short_clip.best_clean_text();
         let host = MockInjectHost::new(Some(initial_text));
-        let payload = "injected_payload_to_be_preempted_by_user_copy";
+        let payload = long_clip.best_clean_text();
 
         inject_clipboard_with_host(payload, &host, false).unwrap();
         let seq_at_inject = host.clipboard_sequence();
 
-        let user_copy = "user_just_copied_this_important_link";
+        let user_copy = "User copied a different snippet while dictation pasted";
         host.simulate_external_copy(user_copy);
 
         host.restore_clipboard_text_if_unchanged(seq_at_inject, payload, initial_text);
@@ -733,12 +741,13 @@ mod tests {
 
     #[test]
     fn mock_non_text_clipboard_preserves_data_and_falls_back_to_typing() {
+        let (short_clip, _) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
         let host = MockInjectHost::with_non_text_clipboard();
-        let multiline = "line 1\nline 2";
+        let multiline = format!("{}\nFollow-up note.", short_clip.best_clean_text());
 
-        inject_text_with_host(multiline, &host, false).unwrap();
+        inject_text_with_host(&multiline, &host, false).unwrap();
         assert!(*host.non_text.borrow(), "non-text clipboard data must stay untouched");
-        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type(multiline.into())]);
+        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type(multiline)]);
     }
 
     #[test]
@@ -747,8 +756,8 @@ mod tests {
         let _guard = CLIPBOARD_TEST_MUTEX.lock().unwrap();
         attach_input_desktop();
 
-        // Seed clipboard with known initial content
-        let original_text = "test_clipboard_preservation_original_seed";
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let original_text = short_clip.best_clean_text();
         if open_win32_clipboard_with_retry(10, 10) {
             unsafe {
                 EmptyClipboard();
@@ -757,7 +766,7 @@ mod tests {
             }
         }
 
-        let inject_text_content = "Sotto Voice Injected Sample 12345 (Longer payload >= 80 chars to test clipboard path) -- abcdefghijklm";
+        let inject_text_content = long_clip.best_clean_text();
         let res = inject_clipboard(inject_text_content);
         assert!(res.is_ok(), "inject_clipboard should succeed: {:?}", res.err());
 
@@ -784,7 +793,8 @@ mod tests {
         let _guard = CLIPBOARD_TEST_MUTEX.lock().unwrap();
         attach_input_desktop();
 
-        let initial_text = "initial_text_before_external_copy";
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let initial_text = short_clip.best_clean_text();
         if open_win32_clipboard_with_retry(10, 10) {
             unsafe {
                 EmptyClipboard();
@@ -793,13 +803,13 @@ mod tests {
             }
         }
 
-        let payload = "injected_payload_to_be_preempted_by_user_copy";
+        let payload = long_clip.best_clean_text();
         let res = inject_clipboard(payload);
         assert!(res.is_ok());
 
         // Simulate user copying something new 100ms later
         thread::sleep(Duration::from_millis(100));
-        let user_copy = "user_just_copied_this_important_link";
+        let user_copy = "User copied a different snippet while dictation pasted";
         if open_win32_clipboard_with_retry(10, 10) {
             unsafe {
                 EmptyClipboard();
@@ -823,7 +833,8 @@ mod tests {
     #[ignore = "Sends live OS SendInput keystrokes to focused window; run explicitly with -- --ignored"]
     fn test_typing_fallback_sendinput() {
         attach_input_desktop();
-        let res = inject_type("Test text typing fallback 123");
+        let (short_clip, _) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let res = inject_type(short_clip.best_clean_text());
         assert!(res.is_ok(), "inject_type should succeed: {:?}", res.err());
     }
 }

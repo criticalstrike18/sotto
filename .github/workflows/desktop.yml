@@ -187,6 +187,41 @@ jobs:
         with:
           workspaces: desktop
 
+      - name: Fetch Private Eval Fixtures (staging-test when configured)
+        if: github.ref_name == 'staging-test' || github.base_ref == 'staging-test'
+        shell: bash
+        env:
+          EVALS_GIT_URL: ${{ secrets.EVALS_GIT_URL }}
+          EVALS_GITLAB_TOKEN: ${{ secrets.EVALS_GITLAB_TOKEN }}
+          B2_ACCOUNT_ID: ${{ secrets.B2_ACCOUNT_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          B2_BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          if [ -n "${EVALS_GITLAB_TOKEN:-}" ]; then
+            git clone --depth 1 "https://oauth2:${EVALS_GITLAB_TOKEN}@gitlab.com/saksham.6484/sotto-evals.git" desktop/evals || true
+          elif [ -n "${EVALS_GIT_URL:-}" ]; then
+            git clone --depth 1 "${EVALS_GIT_URL}" desktop/evals || true
+          fi
+          if [ -n "${B2_ACCOUNT_ID:-}" ] && [ -n "${B2_APPLICATION_KEY:-}" ] && [ -n "${B2_BUCKET:-}" ]; then
+            if command -v rclone >/dev/null 2>&1; then
+              mkdir -p desktop/evals/clips
+              export RCLONE_CONFIG_B2_TYPE=b2
+              export RCLONE_CONFIG_B2_ACCOUNT="${B2_ACCOUNT_ID}"
+              export RCLONE_CONFIG_B2_KEY="${B2_APPLICATION_KEY}"
+              rclone copy "b2:${B2_BUCKET}/evals/clips" desktop/evals/clips --include "*.wav" --fast-list || true
+              if [ ! -f desktop/evals/golden_clips.jsonl ]; then
+                rclone copyto "b2:${B2_BUCKET}/evals/golden_clips.jsonl" desktop/evals/golden_clips.jsonl 2>/dev/null || true
+              fi
+            else
+              echo "[evals] rclone unavailable on runner; skipping B2 WAV fetch"
+            fi
+          fi
+          if [ -f desktop/evals/golden_clips.jsonl ]; then
+            echo "[evals] Staging eval fixtures ready for tests"
+          else
+            echo "[evals] Private eval secrets not set; tests will use self-contained synthetic fallback"
+          fi
+
       - name: Run Desktop Test Suite (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
