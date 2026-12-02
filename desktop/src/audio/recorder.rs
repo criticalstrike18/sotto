@@ -63,6 +63,20 @@ pub struct SealedAudioChunk {
     pub duration_ms: u32,
 }
 
+/// Which capture stream owns `LongCaptureState::samples16k` during a
+/// `DualMicSplice` take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DualTimeline {
+    /// Buffering `headset16k` and `onboard16k` separately until the handshake
+    /// splices, or until a single stream commits.
+    #[default]
+    Pending,
+    /// Headset stream owns `samples16k`.
+    Headset,
+    /// Onboard stream owns `samples16k`.
+    Onboard,
+}
+
 /// Incremental 16 kHz mono `f32` view of one take.
 ///
 /// Kept in `f32` through high-pass filtering and AGC so quiet microphone signal
@@ -70,13 +84,13 @@ pub struct SealedAudioChunk {
 #[derive(Default)]
 struct LongCaptureState {
     active: bool,
-    /// Finalized mono stream after the dual-mic handshake (or the only stream
-    /// for single-mic capture).
+    /// Finalized mono stream once timeline ownership is resolved (or the only
+    /// stream for single-mic capture).
     samples16k: Vec<f32>,
     /// Dual-mic inputs are kept separate until the handshake is proven.
     headset16k: Vec<f32>,
     onboard16k: Vec<f32>,
-    dual_spliced: bool,
+    timeline: DualTimeline,
     primary_total_ms: u64,
     headset_total_ms: u64,
     onboard_total_ms: u64,
@@ -85,6 +99,33 @@ struct LongCaptureState {
     lag_confidence: Option<f32>,
     splice_fallback: Option<String>,
     splice_processing_ms: u64,
+}
+
+impl LongCaptureState {
+    fn commit(&mut self, timeline: DualTimeline, fallback: &str) {
+        self.timeline = timeline;
+        if self.splice_fallback.is_none() {
+            self.splice_fallback = Some(fallback.to_string());
+        }
+    }
+
+    fn push_headset_16k(&mut self, samples: &[f32]) {
+        self.headset_total_ms += samples.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64;
+        match self.timeline {
+            DualTimeline::Headset => self.samples16k.extend_from_slice(samples),
+            DualTimeline::Pending => self.headset16k.extend_from_slice(samples),
+            DualTimeline::Onboard => {}
+        }
+    }
+
+    fn push_onboard_16k(&mut self, samples: &[f32]) {
+        self.onboard_total_ms += samples.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64;
+        match self.timeline {
+            DualTimeline::Onboard => self.samples16k.extend_from_slice(samples),
+            DualTimeline::Pending => self.onboard16k.extend_from_slice(samples),
+            DualTimeline::Headset => {}
+        }
+    }
 }
 
 
@@ -1079,10 +1120,23 @@ impl AudioRecorder {
                 println!("[Audio Bridge] Headset stream unavailable ({}); this take will finish on the onboard mic", e);
             }
         }
-        if self.primary_state == PrimaryState::SameAsOnboard {
-            println!(
-                "[Audio Bridge] Default capture endpoint is the onboard mic; using it for the whole take"
-            );
+        if self.active_stream.is_none() {
+            // No distinct headset stream opened: commit immediately to the onboard
+            // timeline so short and long takes follow the same single-stream path.
+            let fallback = classify_onboard_fallback(self.primary_state, false, false);
+            self.long.commit(DualTimeline::Onboard, fallback);
+            if self.primary_state == PrimaryState::SameAsOnboard {
+                println!(
+                    "[Audio Bridge] Default capture endpoint is the onboard mic; using it for the whole take"
+                );
+            } else if let Some(note) = fallback_note(fallback) {
+                if self.primary_state == PrimaryState::NoDevice {
+                    println!("[Audio Bridge] {}", note);
+                }
+            }
+        } else if self.onboard.is_none() {
+            println!("[Audio Bridge] No onboard microphone; using the headset take");
+            self.long.commit(DualTimeline::Headset, "NoOnboardAudio");
         }
 
         println!(
@@ -1150,37 +1204,48 @@ impl AudioRecorder {
                     }
                 }
                 if !self.drain_scratch.is_empty() && self.source_sample_rate > 0 {
-                    let mono = downmix_interleaved_to_mono(&self.drain_scratch, self.source_channels);
-                    let resampled =
-                        resample_sinc(&mono, self.source_sample_rate, TARGET_SAMPLE_RATE);
-                    self.long.headset_total_ms +=
-                        (resampled.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64) as u64;
-                    if self.long.dual_spliced {
-                        self.long.samples16k.extend_from_slice(&resampled);
+                    if self.long.timeline == DualTimeline::Onboard {
+                        // Onboard owns the timeline; still count headset frames
+                        // without spending CPU resampling discarded audio.
+                        self.long.headset_total_ms += duration_ms(
+                            self.drain_scratch.len(),
+                            self.source_channels,
+                            self.source_sample_rate,
+                        );
                     } else {
-                        self.long.headset16k.extend_from_slice(&resampled);
+                        let mono =
+                            downmix_interleaved_to_mono(&self.drain_scratch, self.source_channels);
+                        let resampled =
+                            resample_sinc(&mono, self.source_sample_rate, TARGET_SAMPLE_RATE);
+                        self.long.push_headset_16k(&resampled);
                     }
                 }
 
                 if let Some(bridge) = &self.onboard {
                     bridge.take_audio_into(&mut self.onboard_drain_scratch);
                     if !self.onboard_drain_scratch.is_empty() && bridge.sample_rate > 0 {
-                        let resampled = resample_sinc(
-                            &self.onboard_drain_scratch,
-                            bridge.sample_rate,
-                            TARGET_SAMPLE_RATE,
-                        );
-                        self.long.onboard_total_ms +=
-                            (resampled.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64) as u64;
-                        // After the handshake the headset owns the timeline; the
-                        // onboard copy is redundant and is intentionally dropped.
-                        if !self.long.dual_spliced {
-                            self.long.onboard16k.extend_from_slice(&resampled);
+                        if self.long.timeline == DualTimeline::Headset {
+                            // Headset owns the timeline; still count onboard
+                            // frames without spending CPU resampling discarded audio.
+                            self.long.onboard_total_ms += duration_ms(
+                                self.onboard_drain_scratch.len(),
+                                1,
+                                bridge.sample_rate,
+                            );
+                        } else {
+                            let resampled = resample_sinc(
+                                &self.onboard_drain_scratch,
+                                bridge.sample_rate,
+                                TARGET_SAMPLE_RATE,
+                            );
+                            self.long.push_onboard_16k(&resampled);
                         }
                     }
                 }
 
-                let _ = self.try_finalize_dual_splice();
+                if self.long.timeline == DualTimeline::Pending {
+                    let _ = self.try_finalize_dual_splice();
+                }
             }
             _ => {
                 self.drain_scratch.clear();
@@ -1212,22 +1277,15 @@ impl AudioRecorder {
     /// pre-roll and commit one continuous stream. From this point on new
     /// headset audio is appended directly to `long.samples16k`.
     fn try_finalize_dual_splice(&mut self) -> bool {
-        if self.mode != CaptureMode::DualMicSplice
-            || self.long.dual_spliced
-            || self.long.headset16k.is_empty()
-            || self.long.onboard16k.is_empty()
-        {
-            return self.long.dual_spliced;
-        }
-
-        let Some(bt_speech) = splice::first_speech_index(
-            &self.long.headset16k,
-            TARGET_SAMPLE_RATE,
-            DEFAULT_SPEECH_RMS,
-            25,
-        ) else {
+        if self.mode != CaptureMode::DualMicSplice {
             return false;
-        };
+        }
+        if self.long.timeline != DualTimeline::Pending {
+            return self.long.timeline == DualTimeline::Headset;
+        }
+        if self.long.headset16k.is_empty() || self.long.onboard16k.is_empty() {
+            return false;
+        }
 
         let lead_samples =
             (self.current_lead_ms as u64 * TARGET_SAMPLE_RATE as u64 / 1000) as i32;
@@ -1240,32 +1298,7 @@ impl AudioRecorder {
         let predicted_lag =
             lead_samples + (bt_start_ms * TARGET_SAMPLE_RATE as u64 / 1000) as i32;
 
-        let splice_started = Instant::now();
-        let outcome = splice::splice_takes(
-            &self.long.onboard16k,
-            &self.long.headset16k,
-            bt_speech,
-            predicted_lag,
-            SpliceConfig::default(),
-        );
-        self.long.splice_processing_ms = splice_started.elapsed().as_millis() as u64;
-        self.long.measured_lag_ms = outcome
-            .lag_samples
-            .map(|lag| lag as f32 * 1000.0 / TARGET_SAMPLE_RATE as f32);
-        self.long.lag_confidence = Some(outcome.confidence);
-        self.long.splice_fallback = outcome.fallback.map(|f| format!("{:?}", f));
-
-        self.long.samples16k = outcome.samples;
-        self.long.headset16k.clear();
-        self.long.onboard16k.clear();
-        self.long.dual_spliced = true;
-
-        println!(
-            "[Chunker] Dual-mic handshake spliced (lag {:.1} ms, confidence {:.2}); long-form stream is now continuous",
-            self.long.measured_lag_ms.unwrap_or(0.0),
-            outcome.confidence
-        );
-        true
+        try_finalize_dual_splice_state(&mut self.long, predicted_lag)
     }
 
     /// Seals one upload-sized chunk when the live stream has crossed the soft
@@ -1277,86 +1310,13 @@ impl AudioRecorder {
         }
 
         self.drain_long_capture()?;
-
-        let (source_is_onboard, source_is_headset, plan, split, buffered_after) = {
-            let mut onboard = false;
-            let mut headset = false;
-            let source: &[f32] = if self.mode == CaptureMode::DualMicSplice
-                && !self.long.dual_spliced
-            {
-                if !self.long.onboard16k.is_empty() {
-                    onboard = true;
-                    &self.long.onboard16k
-                } else {
-                    headset = true;
-                    &self.long.headset16k
-                }
-            } else {
-                &self.long.samples16k
-            };
-
-            let soft_duration_ms = ((self.chunk_soft_bytes as u64)
-                .saturating_sub(chunker::WAV_HEADER_BYTES as u64)
-                / 2
-                * 1000
-                / TARGET_SAMPLE_RATE as u64) as u32;
-            let effective_min_chunk_ms = (soft_duration_ms / 2).clamp(2_000, chunker::MIN_CHUNK_MS);
-
-            let Some(plan) = chunker::plan_chunk_split_f32(
-                source,
-                self.chunk_soft_bytes,
-                self.chunk_hard_bytes,
-                chunker::MIN_PAUSE_MS,
-                chunker::RELAXED_PAUSE_MS,
-                effective_min_chunk_ms,
-            ) else {
-                return Ok(None);
-            };
-
-            let split = plan.sample_index.min(source.len());
-            if split == 0 {
-                return Ok(None);
-            }
-            (onboard, headset, plan, split, source.len() - split)
-        };
-
-        let chunk_samples = if source_is_onboard {
-            // No usable headset speech before the budget. Commit this take to
-            // the onboard mic so later chunks no longer keep two copies.
-            let chunk: Vec<f32> = self.long.onboard16k.drain(..split).collect();
-            self.long.samples16k = std::mem::take(&mut self.long.onboard16k);
-            self.long.headset16k.clear();
-            self.long.dual_spliced = true;
-            chunk
-        } else if source_is_headset {
-            let chunk: Vec<f32> = self.long.headset16k.drain(..split).collect();
-            self.long.samples16k = std::mem::take(&mut self.long.headset16k);
-            self.long.onboard16k.clear();
-            self.long.dual_spliced = true;
-            chunk
-        } else {
-            self.long.samples16k.drain(..split).collect()
-        };
-
-        let duration_ms = (chunk_samples.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64) as u32;
-        self.long.sealed_ms += duration_ms as u64;
-        match plan.reason {
-            SplitReason::Pause => println!(
-                "[Chunker] Sealed {} ms chunk at a {} ms pause ({} ms still buffered)",
-                duration_ms,
-                plan.pause_ms,
-                (buffered_after as u64 * 1000 / TARGET_SAMPLE_RATE as u64)
-            ),
-            SplitReason::HardLimit => println!(
-                "[Chunker] Sealed {} ms chunk at the hard upload ceiling (no pause found)",
-                duration_ms
-            ),
-        }
-
-        Ok(Some(SealedAudioChunk {
-            samples16k: chunk_samples,
-            duration_ms,
-        }))
+        Ok(seal_long_chunk(
+            &mut self.long,
+            self.mode,
+            self.primary_state,
+            self.chunk_soft_bytes,
+            self.chunk_hard_bytes,
+        ))
     }
 
 
@@ -1517,16 +1477,19 @@ impl AudioRecorder {
             self.onboard.as_ref().and_then(|b| b.clock.first_speech_ms());
 
         if self.long.active {
-            // After the handshake (or a chunk commit) `samples16k` is the single
-            // continuous stream. If the handshake never happened, try it now
-            // before choosing a fallback source or reading splice telemetry fields.
-            let spliced = self.long.dual_spliced || self.try_finalize_dual_splice();
+            // After the handshake (or a single-stream commit) `samples16k` is the
+            // continuous stream. If still pending, try one last splice now before
+            // choosing a fallback source or reading splice telemetry fields.
+            let resolved = self.long.timeline != DualTimeline::Pending
+                || self.try_finalize_dual_splice();
             sync_long_dual_timing(&self.long, timing);
-            if spliced {
+            if resolved {
                 let samples16k = std::mem::take(&mut self.long.samples16k);
                 if samples16k.is_empty() {
                     if self.long.sealed_ms == 0 {
                         println!("[Audio Recorder] Discarded: Buffer is empty");
+                    } else {
+                        timing.output_duration_ms = self.long.sealed_ms;
                     }
                     self.finish_timing(timing, finalize_start);
                     return Ok(None);
@@ -1535,7 +1498,7 @@ impl AudioRecorder {
             }
 
             // No measurable handshake. The remaining tail still belongs to one
-            // source, so pick it with the same precedence as the old stop path.
+            // source, so pick it with the same fallback precedence.
             let headset16k = std::mem::take(&mut self.long.headset16k);
             let onboard16k = std::mem::take(&mut self.long.onboard16k);
             let headset_speech = if headset16k.is_empty() {
@@ -1568,23 +1531,13 @@ impl AudioRecorder {
                 return self.finalize_mono(headset16k, timing, finalize_start);
             }
 
-            let (fallback, note) = match self.primary_state {
-                PrimaryState::SameAsOnboard => ("SameDeviceAsOnboard", ""),
-                PrimaryState::NoDevice => (
-                    "NoHeadsetDevice",
-                    "No default headset endpoint; using the onboard mic",
-                ),
-                _ if headset16k.is_empty() => (
-                    "NoHeadsetAudio",
-                    "Headset delivered no audio; finishing take on the onboard mic",
-                ),
-                _ => (
-                    "NoHeadsetSpeech",
-                    "Headset delivered no usable speech; finishing take on the onboard mic",
-                ),
-            };
+            let fallback = classify_onboard_fallback(
+                self.primary_state,
+                !headset16k.is_empty(),
+                false,
+            );
             timing.fallback = Some(fallback.to_string());
-            if !note.is_empty() {
+            if let Some(note) = fallback_note(fallback) {
                 println!("[Audio Bridge] {}", note);
             }
             if !onboard16k.is_empty() {
@@ -1876,6 +1829,187 @@ impl AudioRecorder {
     }
 }
 
+fn classify_onboard_fallback(
+    primary_state: PrimaryState,
+    headset_had_audio: bool,
+    headset_had_speech: bool,
+) -> &'static str {
+    if headset_had_speech {
+        return "NoOverlap";
+    }
+    match primary_state {
+        PrimaryState::SameAsOnboard => "SameDeviceAsOnboard",
+        PrimaryState::NoDevice => "NoHeadsetDevice",
+        _ if !headset_had_audio => "NoHeadsetAudio",
+        _ => "NoHeadsetSpeech",
+    }
+}
+
+fn fallback_note(fallback: &str) -> Option<&'static str> {
+    match fallback {
+        "NoHeadsetDevice" => Some("No default headset endpoint; using the onboard mic"),
+        "NoHeadsetAudio" => Some("Headset delivered no audio; finishing take on the onboard mic"),
+        "NoHeadsetSpeech" => {
+            Some("Headset delivered no usable speech; finishing take on the onboard mic")
+        }
+        _ => None,
+    }
+}
+
+fn try_finalize_dual_splice_state(long: &mut LongCaptureState, predicted_lag: i32) -> bool {
+    if long.timeline != DualTimeline::Pending {
+        return long.timeline == DualTimeline::Headset;
+    }
+    if long.headset16k.is_empty() || long.onboard16k.is_empty() {
+        return false;
+    }
+
+    let Some(bt_speech) = splice::first_speech_index(
+        &long.headset16k,
+        TARGET_SAMPLE_RATE,
+        DEFAULT_SPEECH_RMS,
+        25,
+    ) else {
+        return false;
+    };
+
+    let splice_started = Instant::now();
+    let outcome = splice::splice_takes(
+        &long.onboard16k,
+        &long.headset16k,
+        bt_speech,
+        predicted_lag,
+        SpliceConfig::default(),
+    );
+
+    if matches!(
+        outcome.fallback,
+        Some(splice::SpliceFallback::NoOverlap | splice::SpliceFallback::NoHeadsetSpeech)
+    ) {
+        // Keep waiting while both streams remain buffered; if overlap never
+        // materializes before Chunk 1 seals or stop, fallback keeps onboard16k.
+        return false;
+    }
+
+    long.splice_processing_ms = splice_started.elapsed().as_millis() as u64;
+    long.measured_lag_ms = outcome
+        .lag_samples
+        .map(|lag| lag as f32 * 1000.0 / TARGET_SAMPLE_RATE as f32);
+    long.lag_confidence = Some(outcome.confidence);
+    long.splice_fallback = outcome.fallback.map(|f| format!("{:?}", f));
+
+    long.samples16k = outcome.samples;
+    long.headset16k.clear();
+    long.onboard16k.clear();
+    long.timeline = DualTimeline::Headset;
+
+    println!(
+        "[Chunker] Dual-mic handshake spliced (lag {:.1} ms, confidence {:.2}); long-form stream is now continuous",
+        long.measured_lag_ms.unwrap_or(0.0),
+        outcome.confidence
+    );
+    true
+}
+
+fn seal_long_chunk(
+    long: &mut LongCaptureState,
+    mode: CaptureMode,
+    primary_state: PrimaryState,
+    chunk_soft_bytes: usize,
+    chunk_hard_bytes: usize,
+) -> Option<SealedAudioChunk> {
+    let (source_is_onboard, source_is_headset, plan, split, buffered_after) = {
+        let mut onboard = false;
+        let mut headset = false;
+        let source: &[f32] =
+            if mode == CaptureMode::DualMicSplice && long.timeline == DualTimeline::Pending {
+                if !long.onboard16k.is_empty() {
+                    onboard = true;
+                    &long.onboard16k
+                } else {
+                    headset = true;
+                    &long.headset16k
+                }
+            } else {
+                &long.samples16k
+            };
+
+        let soft_duration_ms = ((chunk_soft_bytes as u64)
+            .saturating_sub(chunker::WAV_HEADER_BYTES as u64)
+            / 2
+            * 1000
+            / TARGET_SAMPLE_RATE as u64) as u32;
+        let effective_min_chunk_ms = (soft_duration_ms / 2).clamp(2_000, chunker::MIN_CHUNK_MS);
+
+        let plan = chunker::plan_chunk_split_f32(
+            source,
+            chunk_soft_bytes,
+            chunk_hard_bytes,
+            chunker::MIN_PAUSE_MS,
+            chunker::RELAXED_PAUSE_MS,
+            effective_min_chunk_ms,
+        )?;
+
+        let split = plan.sample_index.min(source.len());
+        if split == 0 {
+            return None;
+        }
+        (onboard, headset, plan, split, source.len() - split)
+    };
+
+    let chunk_samples = if source_is_onboard {
+        // No usable headset splice before the budget. Commit this take to
+        // the onboard mic so later chunks keep appending to `samples16k`.
+        let chunk: Vec<f32> = long.onboard16k.drain(..split).collect();
+        let headset_had_audio = long.headset_total_ms > 0 || !long.headset16k.is_empty();
+        let headset_had_speech = headset_had_audio
+            && splice::first_speech_index(
+                &long.headset16k,
+                TARGET_SAMPLE_RATE,
+                DEFAULT_SPEECH_RMS,
+                25,
+            )
+            .is_some();
+        let fallback = classify_onboard_fallback(
+            primary_state,
+            headset_had_audio,
+            headset_had_speech,
+        );
+        long.samples16k = std::mem::take(&mut long.onboard16k);
+        long.headset16k.clear();
+        long.commit(DualTimeline::Onboard, fallback);
+        chunk
+    } else if source_is_headset {
+        let chunk: Vec<f32> = long.headset16k.drain(..split).collect();
+        long.samples16k = std::mem::take(&mut long.headset16k);
+        long.onboard16k.clear();
+        long.commit(DualTimeline::Headset, "NoOnboardAudio");
+        chunk
+    } else {
+        long.samples16k.drain(..split).collect()
+    };
+
+    let duration_ms = (chunk_samples.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64) as u32;
+    long.sealed_ms += duration_ms as u64;
+    match plan.reason {
+        SplitReason::Pause => println!(
+            "[Chunker] Sealed {} ms chunk at a {} ms pause ({} ms still buffered)",
+            duration_ms,
+            plan.pause_ms,
+            (buffered_after as u64 * 1000 / TARGET_SAMPLE_RATE as u64)
+        ),
+        SplitReason::HardLimit => println!(
+            "[Chunker] Sealed {} ms chunk at the hard upload ceiling (no pause found)",
+            duration_ms
+        ),
+    }
+
+    Some(SealedAudioChunk {
+        samples16k: chunk_samples,
+        duration_ms,
+    })
+}
+
 /// Copies accumulated dual-mic splice telemetry fields into `timing` after
 /// any late `try_finalize_dual_splice` run during stop finalization.
 fn sync_long_dual_timing(long: &LongCaptureState, timing: &mut CaptureTiming) {
@@ -1928,5 +2062,169 @@ mod tests {
         assert_eq!(timing.measured_lag_ms, Some(512.5));
         assert_eq!(timing.lag_confidence, Some(0.64));
         assert_eq!(timing.fallback.as_deref(), Some("LowConfidence"));
+    }
+
+    fn synth_tone(samples: usize, amplitude: f32) -> Vec<f32> {
+        (0..samples)
+            .map(|i| amplitude * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn pending_onboard_commit_keeps_recording_across_multiple_chunks() {
+        // Match Local STT chunk budgets (20s soft, 26s hard at 16 kHz PCM16).
+        let soft_bytes = 16_000 * 2 * 20;
+        let hard_bytes = 16_000 * 2 * 26;
+        let tick_samples = 16_000 * 400 / 1000; // 400 ms pump ticks
+        let mut long = LongCaptureState {
+            active: true,
+            ..Default::default()
+        };
+
+        let mut sealed_samples = 0usize;
+        let mut chunk_count = 0usize;
+        let mut pushed_onboard = 0usize;
+
+        // Simulate 65 seconds of audio (~163 ticks) with a silent opened headset.
+        for tick in 0..163 {
+            let onboard_chunk = synth_tone(tick_samples, if tick % 12 == 0 { 0.0 } else { 0.05 });
+            let silent_headset = vec![0.0f32; tick_samples];
+            long.push_headset_16k(&silent_headset);
+            long.push_onboard_16k(&onboard_chunk);
+            pushed_onboard += onboard_chunk.len();
+
+            if long.timeline == DualTimeline::Pending {
+                assert!(
+                    !try_finalize_dual_splice_state(&mut long, 0),
+                    "silent headset must not finalize dual splice"
+                );
+            }
+
+            if let Some(chunk) = seal_long_chunk(
+                &mut long,
+                CaptureMode::DualMicSplice,
+                PrimaryState::Opened,
+                soft_bytes,
+                hard_bytes,
+            ) {
+                sealed_samples += chunk.samples16k.len();
+                chunk_count += 1;
+            }
+        }
+
+        assert_eq!(long.timeline, DualTimeline::Onboard);
+        assert_eq!(long.splice_fallback.as_deref(), Some("NoHeadsetSpeech"));
+        assert!(chunk_count >= 2, "expected >=2 sealed chunks over 65s, got {}", chunk_count);
+        assert_eq!(
+            sealed_samples + long.samples16k.len(),
+            pushed_onboard,
+            "every onboard sample after chunk 1 must remain captured"
+        );
+    }
+
+    #[test]
+    fn start_time_single_mic_onboard_streams_across_multiple_chunks() {
+        let soft_bytes = 16_000 * 2 * 20;
+        let hard_bytes = 16_000 * 2 * 26;
+        let tick_samples = 16_000 * 400 / 1000;
+        let mut long = LongCaptureState {
+            active: true,
+            ..Default::default()
+        };
+        let fallback = classify_onboard_fallback(PrimaryState::SameAsOnboard, false, false);
+        long.commit(DualTimeline::Onboard, fallback);
+
+        let mut sealed_samples = 0usize;
+        let mut chunk_count = 0usize;
+        let total_ticks = 150; // 60s
+        for _ in 0..total_ticks {
+            long.push_onboard_16k(&synth_tone(tick_samples, 0.04));
+            if let Some(chunk) = seal_long_chunk(
+                &mut long,
+                CaptureMode::DualMicSplice,
+                PrimaryState::SameAsOnboard,
+                soft_bytes,
+                hard_bytes,
+            ) {
+                sealed_samples += chunk.samples16k.len();
+                chunk_count += 1;
+            }
+        }
+
+        assert!(chunk_count >= 2);
+        assert_eq!(long.splice_fallback.as_deref(), Some("SameDeviceAsOnboard"));
+        assert_eq!(
+            sealed_samples + long.samples16k.len(),
+            total_ticks * tick_samples
+        );
+    }
+
+    #[test]
+    fn splice_no_overlap_stays_pending_then_splices_once_fade_room_exists() {
+        let mut long = LongCaptureState {
+            active: true,
+            ..Default::default()
+        };
+        // 100 ms pre-roll silence + 400 ms speech so aligned cuts stay inside bounds.
+        let mut full_onboard = vec![0.0f32; 1_600];
+        full_onboard.extend_from_slice(&synth_tone(6_400, 0.08));
+        long.push_onboard_16k(&full_onboard);
+        // First 45 ms of headset speech leaves `bt.len() - fade < bt_speech + guard`,
+        // forcing `splice_takes` into `SpliceFallback::NoOverlap`.
+        long.push_headset_16k(&full_onboard[..2_320]);
+
+        assert!(
+            !try_finalize_dual_splice_state(&mut long, 0),
+            "transient NoOverlap must stay Pending instead of mixing streams"
+        );
+        assert_eq!(long.timeline, DualTimeline::Pending);
+        assert!(long.samples16k.is_empty());
+
+        // Headset delivers the rest of the overlapping speech; splice should now commit to Headset.
+        long.push_headset_16k(&full_onboard[2_320..]);
+        assert!(try_finalize_dual_splice_state(&mut long, 0));
+        assert_eq!(long.timeline, DualTimeline::Headset);
+        assert!(long.headset16k.is_empty());
+        assert!(long.onboard16k.is_empty());
+
+        // Post-splice: headset extends samples16k while onboard is ignored.
+        let before = long.samples16k.len();
+        long.push_onboard_16k(&[0.5; 1600]);
+        assert_eq!(long.samples16k.len(), before);
+        long.push_headset_16k(&[0.25; 1600]);
+        assert_eq!(long.samples16k.len(), before + 1600);
+    }
+
+    #[test]
+    fn headset_only_chunk_commit_preserves_fallback_and_continues() {
+        let soft_bytes = 16_000 * 2 * 20;
+        let hard_bytes = 16_000 * 2 * 26;
+        let tick_samples = 16_000 * 400 / 1000;
+        let mut long = LongCaptureState {
+            active: true,
+            ..Default::default()
+        };
+
+        let mut sealed_samples = 0usize;
+        let total_ticks = 140; // 56s
+        for _ in 0..total_ticks {
+            long.push_headset_16k(&synth_tone(tick_samples, 0.05));
+            if let Some(chunk) = seal_long_chunk(
+                &mut long,
+                CaptureMode::DualMicSplice,
+                PrimaryState::Opened,
+                soft_bytes,
+                hard_bytes,
+            ) {
+                sealed_samples += chunk.samples16k.len();
+            }
+        }
+
+        assert_eq!(long.timeline, DualTimeline::Headset);
+        assert_eq!(long.splice_fallback.as_deref(), Some("NoOnboardAudio"));
+        assert_eq!(
+            sealed_samples + long.samples16k.len(),
+            total_ticks * tick_samples
+        );
     }
 }
