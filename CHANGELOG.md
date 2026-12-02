@@ -22,4 +22,4 @@ All notable changes to Sotto are documented in this file.
 ### Docs & Verified Metrics (v0.1.2, 3x Release Verification)
 - `sotto-eval` (30 golden WAV clips / `816.52 s`, `parakeet-tdt-0.6b-v2`, `FP16`, `TensorRT-RTX`, RTX 3050 Laptop 4 GB): `34.08x–35.14x RTFx`, `3.65% raw_strict` / `3.00% raw_norm` WER, `2.52% CER`, `1288.0 MB` VRAM, `3.2–3.5 MB` end trimmed Working Set.
 - `pipeline_perf` (`--release`): `9/9 passed` across 3 consecutive runs (`65.95–83.27 ms` end-to-end offline capture-to-DB excluding STT).
-- Release binary (`sotto-windows.exe`, without `local-telemetry`): `17,292,800` bytes (`16.49 MiB`).
+- Shipped release binaries (without `local-telemetry`): `sotto-windows.exe` `24,649,728` bytes (`23.51 MiB`), `sotto-linux` `21,611,056` bytes (`20.61 MiB`); local MSVC `--release` build `17,292,800` bytes (`16.49 MiB`).

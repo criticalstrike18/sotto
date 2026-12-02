@@ -47,4 +47,4 @@ Sotto is a native Rust + Slint desktop voice-to-text application featuring local
 - `.github/workflows/desktop.yml`:
   - `release-main` pushes and `v*` / `desktop-v*` tags require `desktop/src/telemetry/recorder.rs` to be absent from the tree.
   - Release workflow builds `sotto-windows.exe` and `sotto-linux` (macOS targets staging/dev via `build-macos-staging`).
-  - Release profile produces a `17,292,800` byte (`16.49 MiB`) Windows static binary (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
+  - CI release artifacts (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`): `sotto-windows.exe` `24,649,728` bytes (`23.51 MiB`), `sotto-linux` `21,611,056` bytes (`20.61 MiB`); local MSVC `--release` build `17,292,800` bytes (`16.49 MiB`).
