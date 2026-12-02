@@ -29,6 +29,8 @@ desktop-screen.png
 take_screenshot.ps1
 /studio_*.bmp
 desktop/evals/
+ci/
+sotto-social-preview-1280x640.png
 
 # Staging-only telemetry & WAV dataset recorder (untracked/omitted copies ignored on release-main)
 desktop/src/telemetry/recorder.rs
