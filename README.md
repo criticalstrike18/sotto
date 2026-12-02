@@ -6,7 +6,7 @@
   <img alt="Sotto" src="desktop/assets/icons/sotto-dark.svg" width="420" />
 </picture>
 
-Native Rust + Slint voice dictation for Windows and Linux — offline NVIDIA Parakeet/Canary inference (TensorRT-RTX, CUDA, CPU) plus BYOK Groq & Gemini, packed into a single 16.49 MiB binary.
+Native Rust + Slint voice dictation for Windows and Linux — offline NVIDIA Parakeet/Canary inference (TensorRT-RTX, CUDA, CPU) plus BYOK Groq & Gemini, shipped in standalone single-file binaries (23.51 MiB Windows / 20.61 MiB Linux).
 
 [![Release](https://img.shields.io/github/v/release/criticalstrike18/sotto?display_name=tag)](https://github.com/criticalstrike18/sotto/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
@@ -89,7 +89,7 @@ All numbers below come directly from v0.1.2 `--release` runs executed on Decembe
 | `LocalFast` text sanitizer (`x100`) | `7.414 – 9.689 ms` | `~74 – 97 µs/op` |
 | SQLite history insert + query (`x100`) | `2.835 – 3.378 ms` | `~28 – 34 µs/op` |
 | End-to-end offline capture-to-DB | `65.954 – 83.269 ms` | Full pipeline excluding STT inference |
-| **Static Release Executable** | **`16.49 MiB`** (`17,292,800 B`) | Windows MSVC `--release`, `lto = "fat"`, `opt-level = "s"`, `strip = true` |
+| **Shipped Release Binaries** | **`23.51 MiB`** Win / **`20.61 MiB`** Linux | CI `--release` assets (`24,649,728 B` `sotto-windows.exe` / `21,611,056 B` `sotto-linux`; `16.49 MiB` / `17,292,800 B` local MSVC build), `lto = "fat"`, `opt-level = "s"`, `strip = true` |
 
 ---
 
@@ -101,7 +101,7 @@ Competitor figures below reflect verified GitHub API metadata and live GitHub Re
 
 | App | Repo / Stars | Latest Release | UI & Runtime Stack | Speech Backends | Shipped Artifact Sizes | OS Support | License |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :---: |
-| **Sotto** | `criticalstrike18/sotto` | **`v0.1.2`** | **Pure Rust + Slint** (native GUI, no WebView) | Local Parakeet/Canary (TRT-RTX / CUDA / CPU) + BYOK Groq & Gemini | **`16.49 MiB`** standalone Win `.exe` (no installer bloat) | Win / Linux (macOS staging) | `MIT / Apache-2.0` |
+| **Sotto** | `criticalstrike18/sotto` | **`v0.1.2`** | **Pure Rust + Slint** (native GUI, no WebView) | Local Parakeet/Canary (TRT-RTX / CUDA / CPU) + BYOK Groq & Gemini | **`23.51 MiB`** Win `.exe` / **`20.61 MiB`** Linux (`16.49 MiB` local MSVC build) | Win / Linux (macOS staging) | `MIT / Apache-2.0` |
 | **Handy** | [`cjpais/Handy`](https://github.com/cjpais/Handy) (**41,184★**) | `v0.10.2` | Rust + Tauri v2 + React WebView | Local `whisper-rs` & Parakeet v3 (CPU) + Silero VAD | `16.6 MB` Win setup, `31.4 MB` `.msi`, `118.3 MB` AppImage | Win / macOS / Linux | `MIT` |
 | **Hex** | [`anomalyco/hex`](https://github.com/anomalyco/hex) (**9,442★**) | `v3.5.2` | Rust + Rune UI (`wgpu`/`winit`) + `transcribe.cpp` | Local Whisper / Parakeet / Qwen3-ASR | `76.4–85.1 MB` Linux tarballs, `34.1 MB` `.deb` (Win source-only) | macOS / Linux / Win source | `MIT` |
 | **Whispering** | [`epicenter-so/epicenter`](https://github.com/epicenter-so/epicenter) (**4,853★**) | `v7.11.0` | Rust + Tauri + Web frontend | Local + Cloud | `12.8 MB` Win setup, `22.7 MB` `.msi`, `97.4 MB` AppImage | Win / macOS / Linux | `AGPL-3.0` |
@@ -123,7 +123,7 @@ Competitor figures below reflect verified GitHub API metadata and live GitHub Re
 | **Typeless** | Typeless | Commercial | Desktop / Web | Cloud AI rewrite & structuring | Hosted installer | Win / macOS / iOS / Android / Web | Subscription |
 
 **Trade-offs at a glance:**
-- **Vs. Tauri / Electron apps (Handy, Whispering, OpenLess, OpenWhispr, Wispr Flow)**: Tauri apps delegate UI to Edge WebView2 (`msedgewebview2.exe`), and Electron ships Chromium + Node.js (`268+ MB`). Sotto renders its floating pill and Studio UI natively via Slint in a single `16.49 MiB` executable.
+- **Vs. Tauri / Electron apps (Handy, Whispering, OpenLess, OpenWhispr, Wispr Flow)**: Tauri apps delegate UI to Edge WebView2 (`msedgewebview2.exe`), and Electron ships Chromium + Node.js (`268+ MB`). Sotto renders its floating pill and Studio UI natively via Slint in a single standalone executable (`23.51 MiB` Windows / `20.61 MiB` Linux).
 - **Vs. GPU / OS specialization**: Sotto ships first-class **Windows & Linux NVIDIA TensorRT-RTX + CUDA** acceleration for Parakeet TDT & Canary alongside CPU fallback; macOS builds currently live in `staging-test` rather than tagged public `.dmg` releases today (whereas VoiceInk targets macOS exclusively, Voxtype targets Linux exclusively, and Handy/OpenWhispr/commercial tools ship signed macOS releases).
 
 ---
