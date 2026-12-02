@@ -1,64 +1,50 @@
-# Sotto
+# Sotto — LLM & Coding Agent Reference (v0.1.2)
 
-> Ultra-fast, zero-friction voice dictation & HUD for Windows and Linux built with 100% Rust, Slint, Groq Whisper, and Google Gemini. Ambient desktop daemon operating at ~0.8–1.9 MB of idle RAM with zero window focus theft.
+Sotto is a native Rust + Slint desktop voice-to-text application featuring local ONNX Runtime inference (TensorRT-RTX, CUDA, CPU) alongside BYOK cloud routing (Groq, Google Gemini), pause-aware long-form capture, deterministic post-processing (`LocalFast`), and automatic working-set/VRAM reclamation.
 
-Sotto is an open-source, resource-efficient alternative to closed-source voice dictation tools like Wispr Flow and Superwhisper. It runs as an unobtrusive background service, captures audio via hardware hooks on key-press, streams PCM audio in-memory to cloud speech models (Groq `whisper-large-v3-turbo` or Gemini), strips acoustic hallucinations, and injects clean text directly into the foreground application while preserving the user's existing clipboard contents.
+- Repository: https://github.com/criticalstrike18/sotto
+- Crate manifest: `desktop/Cargo.toml` (`version = "0.1.2"`, `license = "MIT OR Apache-2.0"`)
+- Binaries in `desktop/Cargo.toml`: `sotto-windows` (`desktop/src/main.rs`), `sotto-eval` (`desktop/src/bin/sotto_eval.rs`)
+- Cargo features: `default = []`, `local-telemetry = []` (only enabled on staging CI builds; CI blocks `desktop/src/telemetry/recorder.rs` from `release-main` and `v*` tags)
 
-## Core Capabilities
-- **Sub-Megabyte Memory Footprint**: Idles at ~0.8–1.9 MB of RAM with 0.0% CPU usage. Releases dormant working set memory automatically after 45 seconds of idle.
-- **Zero Focus Theft**: The floating pill HUD renders via native OS composition (`WS_EX_NOACTIVATE` / `WS_EX_TOOLWINDOW` on Windows; Wayland layer-shell / X11 dock on Linux). Typing in code editors, terminals, or browsers is never interrupted.
-- **Instant Speech Ingest (0 ms Clipping)**: Dual-stream rolling pre-roll audio buffer covers Bluetooth headset SCO latency. Audio is spliced seamlessly so the first syllable is never truncated.
-- **Call-Aware Media Ducking**: Automatically pauses currently playing non-call media sessions (Windows SMTC / Linux MPRIS) during dictation and resumes them smoothly afterward.
-- **Acoustic Pre & Post-Processing**:
-  - Trailing silence detection (< 0.005 RMS) to eliminate speech trailing artifacts.
-  - Trailing hallucination filtering via deterministic regex (removes unwanted "Thank you.", "Bye.", subtitles).
-  - Pre-warmed HTTP/2 keep-alive connections for sub-350ms round trips.
-- **Non-Destructive Clipboard & Direct Typing**: Uses native input synthesis (`SendInput` / `wtype`) and restores user clipboard state seamlessly.
+## Core Architecture (`desktop/src/`)
 
-## Performance Benchmarks
-| Metric | Sotto | Wispr Flow | Superwhisper | Buzz |
-|---|---|---|---|---|
-| **Tech Stack** | Rust + Slint | Electron / Web | Swift / Native | Python + PyQt |
-| **Idle Memory (RAM)** | **0.8 – 1.9 MB** | 150 – 300 MB | 80 – 160 MB | 180 – 350 MB |
-| **Idle CPU** | **0.0%** | 0.5 – 2.0% | 0.2 – 0.8% | 0.8 – 2.0% |
-| **Pipeline Latency** | **~350 ms** | ~500 – 900 ms | ~600 – 1200 ms | ~1500 – 3000 ms |
-| **License** | **Open Source (MIT/Apache-2.0)**| Proprietary ($12/mo) | Proprietary ($8/mo) | GPL-3.0 |
+- `lib.rs`: Library exports, Slint `components::*` test handles, `IPC_ADDR` (`127.0.0.1:49281`), Win32 `trim_working_set()` (`SetProcessWorkingSetSize`), and `InactivityTracker` (45s idle threshold + maintenance).
+- `main.rs`: Single-instance guard + authenticated loopback TCP IPC (`127.0.0.1:49281`, `.ipc_token`, commands: `RESTORE_APP`, `SHOW_SUITE`, `HIDE_SUITE`, `SET_TAB_0`, `SET_TAB_1`, `SET_TAB_2`, `TRIGGER_RETRY`, `RECORD_ACTIVITY`, `CHECK_TRIM`), Studio window & floating Pill controller, tray events, global hotkey dispatch, and idle GPU/CPU compaction timer. Note: there are NO `--toggle`, `--studio`, or `--status` CLI flags.
+- `config.rs`: `AppConfig`, `CaptureMode::DualMicSplice` default, global triggers (`F8` primary, `Ctrl+Shift+Space` secondary, `Esc` cancel).
+- `audio/`:
+  - `recorder.rs`: `AudioRecorder`, headset mic + onboard `DualMicSplice` continuous capture across chunk boundaries.
+  - `chunker.rs`: Pause-aware chunk split planner and `stitch_transcripts`.
+  - `resample.rs`: 48 kHz -> 16 kHz sinc resampler.
+  - `filter.rs`, `wav.rs`, `splice.rs`, `chime.rs`, `retry.rs`, `timing.rs`: HPF/trim/AGC, WAV encoding, non-blocking chimes, failed-segment retry storage.
+- `long_form.rs`: Background pump (`POLL_INTERVAL = 400ms`) + ordered worker thread (`LongFormFinish::Single` / `LongFormFinish::Chunked`) for streaming chunked dictation while recording continues.
+- `router/`:
+  - `local_catalog.rs`: Catalog specs & SHA-256 verified manifests for `parakeet-tdt-0.6b-v2` (EN), `parakeet-tdt-0.6b-v3` (25 EU langs + auto), `canary-1b-v2` (25 EU langs), `parakeet-tdt_ctc-110m` (EN); `PrecisionTier` (`INT8`, `FP16`, `FP32`); `ExecutionBackend` (`TensorRtRtx`, `Cuda`, `Cpu`).
+  - `local_downloader.rs`: Resumable/verified download & extraction into shared model/runtime directories.
+  - `local_engine.rs`: ONNX Runtime / TensorRT-RTX / CUDA / CPU execution, discrete encoder frame bucketing (`TRT_ENCODER_FRAME_BUCKETS = &[400, 900, 1500, 2150, 2700]`), GPU->CPU fallback, and `LOCAL_IDLE_UNLOAD_TIMEOUT = 300s`.
+  - `hardware.rs`: GPU/VRAM & CUDA/TRT capability probing.
+  - `groq.rs`: Default STT `whisper-large-v3-turbo`, default LLM `qwen/qwen3.8-27b`, multi-key `KeyPool`.
+  - `gemini.rs`: Default STT `gemini-3.5-transcribe`, default LLM `gemini-2.5-flash`, multi-key `KeyPool`.
+  - `transcriber.rs`, `language.rs`, `key_pool.rs`: Unified routing interface.
+- `cleaner/`: `sanitizer.rs`, `dictionary.rs`, `formatter.rs`, `pipeline.rs` (`LocalFast` deterministic cleanup, custom dictionary, optional LLM formatting).
+- `inject/`: Cross-window text insertion (`inject/windows.rs` + platform module).
+- `db/`: SQLite history (`history.rs`) and provider config/key storage (`providers.rs`).
+- `telemetry/`: `mod.rs` gates `recorder.rs` (`#[cfg(feature = "local-telemetry")]`) vs `noop.rs`, plus shared `resources.rs` process WS/Private Commit & VRAM snapshots.
 
-## Supported Providers & Models
-- **Groq Cloud (Default)**:
-  - `whisper-large-v3-turbo` (Ultra-fast default, ~250–350ms)
-  - `whisper-large-v3` (High multilingual accuracy)
-  - Supports API key pool auto-rotation to bypass rate limits.
-- **Google Gemini**:
-  - `gemini-1.5-flash` / `gemini-2.0-flash` (Direct audio ingestion with prompt customization)
+## Verification & Eval Commands
 
-## Global Shortcuts & IPC Control
-- Default Trigger: `Ctrl+Shift+Space` (or configurable single-key triggers like `F8`, mouse chords).
-- IPC Socket: `127.0.0.1:49281`
-- CLI Commands:
-  - `sotto` - Launch daemon or restore Studio window
-  - `sotto --toggle` - Trigger recording toggle via local IPC (ideal for Linux window managers / Hyprland / Sway / i3)
-  - `sotto --status` - Check daemon operational health
+- Standard build (release configuration, zero `local-telemetry`):
+  `cargo build --manifest-path desktop/Cargo.toml --release --bin sotto-windows`
+- Full test suite:
+  `cargo test --manifest-path desktop/Cargo.toml --no-fail-fast`
+- Headless pipeline microbenchmarks (`desktop/tests/pipeline_perf.rs`, 9 tests):
+  `cargo test --manifest-path desktop/Cargo.toml --release --test pipeline_perf -- --nocapture`
+- Local 30-clip benchmark (`desktop/src/bin/sotto_eval.rs` against `desktop/evals/golden_clips.jsonl`, 816.52s audio):
+  `cargo run --manifest-path desktop/Cargo.toml --release --bin sotto-eval -- --dataset=desktop/evals/golden_clips.jsonl --trim-between`
 
-## Key Source Files & Architecture
-- [desktop/src/main.rs](file:///D:/whiper-mobile/desktop/src/main.rs): Application entry point, Slint UI event loop, single-instance TCP IPC listener.
-- [desktop/src/audio/recorder.rs](file:///D:/whiper-mobile/desktop/src/audio/recorder.rs): Audio stream capture via `cpal`, rolling pre-roll buffer, headset handshake splicing.
-- [desktop/src/audio/filter.rs](file:///D:/whiper-mobile/desktop/src/audio/filter.rs): Silence gating and RMS energy audio truncation.
-- [desktop/src/router/groq.rs](file:///D:/whiper-mobile/desktop/src/router/groq.rs): Pre-warmed HTTP/2 client for Groq Whisper with system anti-hallucination prompting.
-- [desktop/src/cleaner/sanitizer.rs](file:///D:/whiper-mobile/desktop/src/cleaner/sanitizer.rs): Deterministic post-processing regex filters for Whisper closing hallucinations.
-- [desktop/src/inject/mod.rs](file:///D:/whiper-mobile/desktop/src/inject/mod.rs): Non-destructive text injection and clipboard preservation.
-- [desktop/src/hotkey/mod.rs](file:///D:/whiper-mobile/desktop/src/hotkey/mod.rs): Low-level keyboard and mouse chord triggers.
-- [desktop/ui/hud.slint](file:///D:/whiper-mobile/desktop/ui/hud.slint): Slint HUD overlay and Studio configuration window.
+## Platform & CI Rules
 
-## How to Build & Run
-```bash
-# Clone the repository
-git clone https://github.com/criticalstrike18/sotto.git
-cd sotto/desktop
-
-# Run with Cargo
-cargo run --release
-
-# Run unit and integration tests
-cargo test
-```
+- `.github/workflows/desktop.yml`:
+  - `release-main` pushes and `v*` / `desktop-v*` tags require `desktop/src/telemetry/recorder.rs` to be absent from the tree.
+  - Release workflow builds `sotto-windows.exe` and `sotto-linux` (macOS targets staging/dev via `build-macos-staging`).
+  - Release profile produces a `17,292,800` byte (`16.49 MiB`) Windows static binary (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).

@@ -53,6 +53,30 @@ pub fn normalize_language_for_model(requested_lang: &str, model_name: &str) -> (
     (effective, display, !is_en_only)
 }
 
+/// Normalizes a transcription language against the active provider & model.
+/// When `"local"` is active, multilingual language picking remains open so
+/// choosing any language dynamically re-filters & re-ranks local models.
+pub fn normalize_language_for_provider(
+    provider_id: &str,
+    requested_lang: &str,
+    model_name: &str,
+) -> (String, String, bool) {
+    if provider_id.eq_ignore_ascii_case("local") {
+        let lang = if requested_lang.trim().is_empty() {
+            "en".to_string()
+        } else {
+            requested_lang.to_string()
+        };
+        let display = if lang == "en" || lang == "auto" {
+            "More Languages".to_string()
+        } else {
+            language_display_name(&lang)
+        };
+        return (lang, display, true);
+    }
+    normalize_language_for_model(requested_lang, model_name)
+}
+
 /// Updates Smart Polish LLM enable state in config and pushes options to `PostProcessor`.
 pub fn apply_post_process_toggle(cfg: &mut AppConfig, processor: &PostProcessor, enabled: bool) -> PostProcessOptions {
     cfg.post_process_llm_enabled = enabled;

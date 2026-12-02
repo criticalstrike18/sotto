@@ -21,7 +21,7 @@
 //
 // Backend: winit-software (offscreen pixels, CI-safe).
 
-use sotto_desktop::{app_icon, HistoryItem, StudioWindow};
+use sotto_desktop::{app_icon, HistoryItem, LocalModelItem, StudioWindow};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 
@@ -254,6 +254,82 @@ fn test_golden_masters() {
     studio.set_active_tab(1);
     let (w, h, rgba) = snapshot_pixels(&studio);
     check_budget("providers", check_golden("providers", w, h, &rgba));
+
+    if let Ok(preview_dir) = std::env::var("SOTTO_EXPORT_PREVIEW_DIR") {
+        if !preview_dir.trim().is_empty() {
+            studio.set_provider_id("local".into());
+            studio.set_local_company("nvidia".into());
+            studio.set_local_hardware_summary("RTX 3050 Laptop · 4.0 GB VRAM · TensorRT-RTX".into());
+            studio.set_local_section_title("NVIDIA MODELS · ENGLISH".into());
+            studio.set_local_models(ModelRc::from(Rc::new(VecModel::from(vec![
+                LocalModelItem {
+                    id: "parakeet-tdt-0.6b-v2".into(),
+                    display_name: "Parakeet TDT 0.6B v2".into(),
+                    rank_label: "#1".into(),
+                    wer_label: "6.05% WER · 94.0% acc".into(),
+                    language_scope: "EN".into(),
+                    param_summary: "".into(),
+                    selected: true,
+                    has_int8: true,
+                    int8_badge: "635 MB".into(),
+                    int8_downloaded: false,
+                    int8_selected: false,
+                    has_fp16: true,
+                    fp16_badge: "1.17 GB".into(),
+                    fp16_downloaded: true,
+                    fp16_selected: true,
+                    has_fp32: true,
+                    fp32_badge: "2.43 GB · CPU".into(),
+                    fp32_downloaded: false,
+                    fp32_selected: false,
+                },
+                LocalModelItem {
+                    id: "canary-1b-v2".into(),
+                    display_name: "Canary 1B v2".into(),
+                    rank_label: "#2".into(),
+                    wer_label: "6.18% WER · 93.8% acc".into(),
+                    language_scope: "25 EU".into(),
+                    param_summary: "".into(),
+                    selected: false,
+                    has_int8: true,
+                    int8_badge: "950 MB".into(),
+                    int8_downloaded: false,
+                    int8_selected: false,
+                    has_fp16: false,
+                    fp16_badge: "".into(),
+                    fp16_downloaded: false,
+                    fp16_selected: false,
+                    has_fp32: false,
+                    fp32_badge: "".into(),
+                    fp32_downloaded: false,
+                    fp32_selected: false,
+                },
+            ]))));
+            studio.set_local_downloading(false);
+            studio.set_local_selected_ready(false);
+            studio.set_local_action_label("Download & Warm Up · 1.17 GB".into());
+            studio.set_providers_viewport_y(-190.0);
+            let preview_root = std::path::PathBuf::from(&preview_dir);
+            let (lw, lh, lrgba) = snapshot_pixels(&studio);
+            write_bmp(&preview_root.join("providers_local_download.bmp"), lw, lh, &lrgba);
+
+            studio.set_local_selected_ready(true);
+            studio.set_local_action_label("Warm Up".into());
+            studio.set_local_engine_badge("✓ Ready · TensorRT-RTX".into());
+            let (rw, rh, rrgba) = snapshot_pixels(&studio);
+            write_bmp(&preview_root.join("providers_local_ready.bmp"), rw, rh, &rrgba);
+
+            studio.set_local_downloading(true);
+            studio.set_local_progress_pct(0.68);
+            studio.set_local_progress_pct_label("68%".into());
+            studio.set_local_progress_text("Downloading weights...".into());
+            let (dw, dh, drgba) = snapshot_pixels(&studio);
+            write_bmp(&preview_root.join("providers_local_progress.bmp"), dw, dh, &drgba);
+
+            studio.set_local_downloading(false);
+            studio.set_providers_viewport_y(0.0);
+        }
+    }
 
     // Phase 4: customization tab.
     studio.set_active_tab(2);

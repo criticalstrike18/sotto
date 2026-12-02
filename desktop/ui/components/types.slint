@@ -25,3 +25,25 @@ export struct ApiKeyItem {
     status: string,
     is-rate-limited: bool,
 }
+
+export struct LocalModelItem {
+    id: string,
+    display-name: string,
+    rank-label: string,
+    wer-label: string,
+    language-scope: string,
+    param-summary: string,
+    selected: bool,
+    has-int8: bool,
+    int8-badge: string,
+    int8-downloaded: bool,
+    int8-selected: bool,
+    has-fp16: bool,
+    fp16-badge: string,
+    fp16-downloaded: bool,
+    fp16-selected: bool,
+    has-fp32: bool,
+    fp32-badge: string,
+    fp32-downloaded: bool,
+    fp32-selected: bool,
+}

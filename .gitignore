@@ -22,12 +22,18 @@ idea.md
 codebase_architecture_guide.html
 integration_test_out.txt
 
-# Logs & Screen captures
+# Logs, Evals & Screen captures
 *.log
 **/*.log
 desktop-screen.png
 take_screenshot.ps1
 /studio_*.bmp
+desktop/evals/
+ci/
+sotto-social-preview-1280x640.png
+
+# Staging-only telemetry & WAV dataset recorder (untracked/omitted copies ignored on release-main)
+desktop/src/telemetry/recorder.rs
 
 # OS files
 .DS_Store

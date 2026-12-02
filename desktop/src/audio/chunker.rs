@@ -12,8 +12,8 @@
 // small text helpers that keep the stitched transcript seamless.
 
 use crate::audio::filter::{
-    apply_digital_gain, validate_audio, AudioValidation, BiquadHighPass, MIN_RECORDING_MS,
-    SILENCE_RMS_THRESHOLD,
+    apply_digital_gain_f32, compute_rms, compute_rms_f32, validate_audio_f32, AudioValidation,
+    BiquadHighPass, MIN_RECORDING_MS, SILENCE_RMS_THRESHOLD,
 };
 use crate::audio::resample::{float_to_pcm16, TARGET_SAMPLE_RATE};
 use crate::audio::wav::encode_pcm16_to_wav;
@@ -66,11 +66,13 @@ pub struct SplitPlan {
     pub pause_ms: u32,
 }
 
-/// One normalized chunk ready for upload. Only the encoded WAV is retained:
-/// the PCM copy would double the queue's RAM footprint for no benefit.
+/// One normalized chunk ready for upload or local inference.
+/// `samples_f32` is populated only when the active provider is Local so cloud
+/// queues never hold an extra f32 copy alongside `wav_bytes`.
 #[derive(Debug, Clone)]
 pub struct PreparedChunk {
     pub wav_bytes: Vec<u8>,
+    pub samples_f32: Option<Vec<f32>>,
     pub duration_ms: u32,
     pub rms: f32,
     pub peak: f32,
@@ -86,10 +88,6 @@ pub fn samples_for_wav_bytes(bytes: usize) -> usize {
 }
 
 /// Chooses whether `samples` should be sealed into a chunk right now.
-///
-/// `soft_bytes` is when we start looking, `hard_bytes` is the upload ceiling.
-/// The returned index always points at the end of a silence run (or at the
-/// hard ceiling when the speaker truly never paused).
 pub fn plan_chunk_split(
     samples: &[i16],
     soft_bytes: usize,
@@ -97,6 +95,46 @@ pub fn plan_chunk_split(
     min_pause_ms: u32,
     relaxed_pause_ms: u32,
     min_chunk_ms: u32,
+) -> Option<SplitPlan> {
+    plan_chunk_split_impl(
+        samples,
+        soft_bytes,
+        hard_bytes,
+        min_pause_ms,
+        relaxed_pause_ms,
+        min_chunk_ms,
+        compute_rms,
+    )
+}
+
+/// Float32 variant of [`plan_chunk_split`] used by the full-precision capture path.
+pub fn plan_chunk_split_f32(
+    samples: &[f32],
+    soft_bytes: usize,
+    hard_bytes: usize,
+    min_pause_ms: u32,
+    relaxed_pause_ms: u32,
+    min_chunk_ms: u32,
+) -> Option<SplitPlan> {
+    plan_chunk_split_impl(
+        samples,
+        soft_bytes,
+        hard_bytes,
+        min_pause_ms,
+        relaxed_pause_ms,
+        min_chunk_ms,
+        compute_rms_f32,
+    )
+}
+
+fn plan_chunk_split_impl<T>(
+    samples: &[T],
+    soft_bytes: usize,
+    hard_bytes: usize,
+    min_pause_ms: u32,
+    relaxed_pause_ms: u32,
+    min_chunk_ms: u32,
+    frame_rms_fn: impl Fn(&[T]) -> f32 + Copy,
 ) -> Option<SplitPlan> {
     if samples.is_empty() {
         return None;
@@ -119,6 +157,7 @@ pub fn plan_chunk_split(
         hard_samples.min(samples.len()),
         min_chunk_samples,
         min_pause_ms,
+        frame_rms_fn,
     ) {
         // A pause from before the soft budget is not useful: sealing there
         // would create a small chunk and leave the budget almost untouched.
@@ -138,6 +177,7 @@ pub fn plan_chunk_split(
         hard_samples,
         min_chunk_samples,
         relaxed_pause_ms,
+        frame_rms_fn,
     ) {
         if pause.sample_index >= soft_samples {
             return Some(pause);
@@ -153,11 +193,12 @@ pub fn plan_chunk_split(
 
 /// Finds the latest silence run that ends at or before `search_end` and lasts
 /// at least `min_pause_ms`.
-fn find_last_pause(
-    samples: &[i16],
+fn find_last_pause<T>(
+    samples: &[T],
     search_end: usize,
     min_chunk_samples: usize,
     min_pause_ms: u32,
+    frame_rms_fn: impl Fn(&[T]) -> f32,
 ) -> Option<SplitPlan> {
     let frame_len = ((TARGET_SAMPLE_RATE as u64 * FRAME_MS as u64) / 1000) as usize;
     if frame_len == 0 || samples.len() < frame_len {
@@ -176,13 +217,17 @@ fn find_last_pause(
     let mut energies = Vec::with_capacity(frame_count);
     for idx in 0..frame_count {
         let start = idx * frame_len;
-        energies.push(frame_rms(&samples[start..start + frame_len]));
+        energies.push(frame_rms_fn(&samples[start..start + frame_len]));
     }
     // Percentile selection reorders its input, so score a copy and keep the
     // time-ordered energies intact for the pause walk below.
     let mut sorted = energies.clone();
     let noise_floor = percentile(&mut sorted, 15).unwrap_or(0.0);
-    let threshold = (noise_floor * 1.8).clamp(0.0012, 0.0060);
+    let speech_p75 = percentile(&mut sorted, 75).unwrap_or(noise_floor);
+    // Scale pause gate cleanly for both quiet un-gained mics (~0.0012 floor) and
+    // louder/post-AGC audio (~0.018 floor) without ever creeping into active speech.
+    let upper_cap = (speech_p75 * 0.65).clamp(0.0060, 0.045);
+    let threshold = (noise_floor * 1.8).clamp(0.0012, upper_cap);
 
     let min_pause_samples = ((min_pause_ms as u64 * TARGET_SAMPLE_RATE as u64) / 1000) as usize;
     let mut best: Option<SplitPlan> = None;
@@ -251,20 +296,6 @@ fn consider_run(
     }
 }
 
-fn frame_rms(frame: &[i16]) -> f32 {
-    if frame.is_empty() {
-        return 0.0;
-    }
-    let sum: f64 = frame
-        .iter()
-        .map(|&s| {
-            let x = s as f64 / 32768.0;
-            x * x
-        })
-        .sum();
-    ((sum / frame.len() as f64).sqrt() as f32).min(1.0)
-}
-
 fn percentile(values: &mut [f32], pct: usize) -> Option<f32> {
     if values.is_empty() {
         return None;
@@ -277,22 +308,17 @@ fn percentile(values: &mut [f32], pct: usize) -> Option<f32> {
     Some(value)
 }
 
-/// Applies the same 80 Hz rumble filter and speech-aware AGC used by the normal
-/// finalizer, then validates the chunk. Returns `None` for silence/ghost taps.
-pub fn prepare_chunk(pcm16: Vec<i16>) -> Option<PreparedChunk> {
-    if pcm16.is_empty() {
+/// Runs 80 Hz HPF, validation, and AGC directly in `f32` before quantizing once to PCM16 WAV.
+/// Returns `None` for silence/ghost taps.
+pub fn prepare_chunk_f32(mut mono: Vec<f32>, retain_f32: bool) -> Option<PreparedChunk> {
+    if mono.is_empty() {
         return None;
     }
 
-    let mut mono: Vec<f32> = pcm16
-        .iter()
-        .map(|&s| s as f32 / 32768.0)
-        .collect();
     let mut hp = BiquadHighPass::new(80.0, TARGET_SAMPLE_RATE as f32);
     hp.process_slice(&mut mono);
-    let mut pcm16 = float_to_pcm16(&mono);
-    match validate_audio(
-        &pcm16,
+    match validate_audio_f32(
+        &mono,
         TARGET_SAMPLE_RATE,
         MIN_RECORDING_MS,
         SILENCE_RMS_THRESHOLD,
@@ -302,10 +328,12 @@ pub fn prepare_chunk(pcm16: Vec<i16>) -> Option<PreparedChunk> {
             rms,
             peak,
         } => {
-            let digital_gain = apply_digital_gain(&mut pcm16, 0.72, 16.0);
+            let digital_gain = apply_digital_gain_f32(&mut mono, 0.72, 24.0);
+            let pcm16 = float_to_pcm16(&mono);
             let wav_bytes = encode_pcm16_to_wav(&pcm16, TARGET_SAMPLE_RATE);
             Some(PreparedChunk {
                 wav_bytes,
+                samples_f32: retain_f32.then_some(mono),
                 duration_ms,
                 rms,
                 peak,
@@ -327,6 +355,16 @@ pub fn prepare_chunk(pcm16: Vec<i16>) -> Option<PreparedChunk> {
             None
         }
     }
+}
+
+/// Applies the same 80 Hz rumble filter and speech-aware AGC used by the normal
+/// finalizer, then validates the chunk. Returns `None` for silence/ghost taps.
+pub fn prepare_chunk(pcm16: Vec<i16>) -> Option<PreparedChunk> {
+    if pcm16.is_empty() {
+        return None;
+    }
+    let mono: Vec<f32> = pcm16.iter().map(|&s| s as f32 / 32768.0).collect();
+    prepare_chunk_f32(mono, false)
 }
 
 /// Returns the tail of `text` suitable for the next Whisper prompt. Keeps
@@ -510,5 +548,34 @@ mod tests {
         let header = crate::audio::wav::parse_wav_header(&chunk.wav_bytes).expect("wav header");
         assert_eq!(header.sample_rate, TARGET_SAMPLE_RATE);
         assert_eq!(header.num_channels, 1);
+    }
+
+    #[test]
+    fn finds_pause_in_louder_or_post_agc_audio_with_elevated_noise_floor() {
+        let (soft, hard) = limits(3.0, 5.0);
+        // Simulate a loud mic / post-AGC stream where room noise floor is ~0.018 and speech is ~0.10.
+        let mut samples = Vec::new();
+        let push_tone = |buf: &mut Vec<f32>, secs: f32, amp: f32| {
+            let n = (SR as f32 * secs) as usize;
+            for i in 0..n {
+                let t = i as f32 / SR as f32;
+                buf.push((t * 240.0 * 2.0 * std::f32::consts::PI).sin() * amp);
+            }
+        };
+        push_tone(&mut samples, 2.0, 0.14);
+        push_tone(&mut samples, 0.6, 0.025); // pause at ~0.0177 RMS (> old 0.0060 cap)
+        push_tone(&mut samples, 1.5, 0.14);
+        push_tone(&mut samples, 0.6, 0.025); // pause inside soft..hard window
+        push_tone(&mut samples, 1.0, 0.14);
+
+        let plan = plan_chunk_split_f32(&samples, soft, hard, 400, 200, 1000)
+            .expect("pause split should succeed on elevated noise floor");
+        assert_eq!(plan.reason, SplitReason::Pause);
+        let split_sec = plan.sample_index as f32 / SR as f32;
+        assert!(
+            (split_sec - 4.7).abs() < 0.25,
+            "expected split around 4.7s pause, got {}s",
+            split_sec
+        );
     }
 }

@@ -7,6 +7,9 @@ use sotto_desktop::audio::resample::*;
 use sotto_desktop::audio::wav::*;
 use sotto_desktop::cleaner::*;
 use sotto_desktop::db::history::*;
+use sotto_desktop::eval_fixtures::{
+    load_audio_clip_or_fallback, load_eval_texts_or_fallback, pick_short_and_long_texts_or_fallback,
+};
 use sotto_desktop::router::*;
 
 // =========================================================================
@@ -15,52 +18,57 @@ use sotto_desktop::router::*;
 
 #[test]
 fn test_audio_full_pipeline_roundtrip() {
-    let sample_rate = 48000;
-    let duration_secs = 1;
-    let total_samples = sample_rate * duration_secs;
+    let (clip, samples_16k, _is_eval) =
+        load_audio_clip_or_fallback(&["clip_01", "clip_03", "clip_05"], 1500, 12_000, 2.0, 0.35);
 
-    // Generate stereo 440Hz sine wave (simulating mic input)
-    let mut stereo_input = Vec::with_capacity(total_samples * 2);
-    for i in 0..total_samples {
-        let t = i as f32 / sample_rate as f32;
-        let sample = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.4;
-        stereo_input.push(sample); // L
-        stereo_input.push(sample); // R
+    // Upsample 16 kHz mono fixture to 48 kHz interleaved stereo to exercise the full capture pipeline.
+    let mono_48k = resample_sinc(&samples_16k, 16_000, 48_000);
+    let mut stereo_input = Vec::with_capacity(mono_48k.len() * 2);
+    for s in &mono_48k {
+        stereo_input.push(*s); // L
+        stereo_input.push(*s * 0.92); // R
     }
 
     // Step 1: Downmix to mono
     let mono = downmix_interleaved_to_mono(&stereo_input, 2);
-    assert_eq!(mono.len(), total_samples);
+    assert_eq!(mono.len(), mono_48k.len());
 
     // Step 2: Resample 48kHz -> 16kHz
-    let mut resampled = resample_linear(&mono, 48000, 16000);
-    assert_eq!(resampled.len(), 16000);
+    let mut resampled = resample_linear(&mono, 48_000, 16_000);
+    let expected_min = (samples_16k.len() as isize - 64).max(1) as usize;
+    assert!(
+        resampled.len() >= expected_min,
+        "clip {} resampled len {} too short",
+        clip.id,
+        resampled.len()
+    );
 
     // Step 3: Biquad High-Pass DC Filter (80Hz cut)
-    let mut filter = BiquadHighPass::new(80.0, 16000.0);
+    let mut filter = BiquadHighPass::new(80.0, 16_000.0);
     filter.process_slice(&mut resampled);
-    assert_eq!(resampled.len(), 16000);
 
-    // Step 4: Soft-Knee Limiter & Float-to-PCM16
+    // Step 4: Validation & Float-to-PCM16
+    assert!(matches!(
+        validate_audio_f32(&resampled, 16_000, MIN_RECORDING_MS, SILENCE_RMS_THRESHOLD),
+        AudioValidation::Valid { .. }
+    ));
     let mut pcm = float_to_pcm16(&resampled);
-    assert_eq!(pcm.len(), 16000);
 
     // Step 5: Digital Gain Calibration
-    let gain = apply_digital_gain(&mut pcm, 28000.0, 4.0);
+    let gain = apply_digital_gain(&mut pcm, 28_000.0, 16.0);
     assert!(gain >= 1.0);
-    assert_eq!(pcm.len(), 16000);
 
     // Step 6: WAV Header & Payload Serialization
-    let wav_bytes = encode_pcm16_to_wav(&pcm, 16000);
-    assert_eq!(wav_bytes.len(), 44 + 16000 * 2);
+    let wav_bytes = encode_pcm16_to_wav(&pcm, 16_000);
+    assert_eq!(wav_bytes.len(), 44 + pcm.len() * 2);
     assert_eq!(&wav_bytes[0..4], b"RIFF");
     assert_eq!(&wav_bytes[8..12], b"WAVE");
 
     // Step 7: Parse header back and verify integrity
     let info = parse_wav_header(&wav_bytes).expect("Valid WAV header");
-    assert_eq!(info.sample_rate, 16000);
+    assert_eq!(info.sample_rate, 16_000);
     assert_eq!(info.num_channels, 1);
-    assert_eq!(info.data_length, 16000 * 2);
+    assert_eq!(info.data_length as usize, pcm.len() * 2);
 }
 
 #[test]
@@ -159,16 +167,20 @@ fn test_groq_empty_audio_buffer_validation() {
 #[test]
 fn test_history_db_crud_and_wal_journal() {
     let db = HistoryDb::open_in_memory().expect("In-memory DB opens successfully");
+    let corpus = load_eval_texts_or_fallback();
+    let c1 = &corpus[0];
+    let c2 = &corpus[1 % corpus.len()];
+    let c3 = &corpus[2 % corpus.len()];
 
-    // Insert 3 records
+    // Insert 3 records sourced from eval corpus (or fallback on release builds)
     let rec1 = db
-        .insert("First test transcript", 1250, "Code.exe")
+        .insert(c1.best_clean_text(), c1.duration_ms as i32, &c1.target_app)
         .expect("Insert 1");
     let rec2 = db
-        .insert("Second voice entry", 3400, "slack.exe")
+        .insert(c2.best_clean_text(), c2.duration_ms as i32, &c2.target_app)
         .expect("Insert 2");
     let rec3 = db
-        .insert("Third final recording", 800, "chrome.exe")
+        .insert(c3.best_clean_text(), c3.duration_ms as i32, &c3.target_app)
         .expect("Insert 3");
 
     // Query recent (limit 10) -> Most recent first
@@ -179,9 +191,9 @@ fn test_history_db_crud_and_wal_journal() {
     assert_eq!(recent[2].id, rec1.id);
 
     // Verify fields
-    assert_eq!(recent[0].transcript, "Third final recording");
-    assert_eq!(recent[0].duration_ms, 800);
-    assert_eq!(recent[0].target_app, "chrome.exe");
+    assert_eq!(recent[0].transcript, c3.best_clean_text());
+    assert_eq!(recent[0].duration_ms, c3.duration_ms as i32);
+    assert_eq!(recent[0].target_app, c3.target_app);
 
     // Delete single record
     db.delete_by_id(rec2.id).expect("Delete record 2");
@@ -224,22 +236,40 @@ fn test_cleaner_pipeline_end_to_end() {
 
     let post_processor = PostProcessor::new(options);
 
-    // Complex raw whisper transcription:
-    // Has fillers ("um", "uh"), spoken punctuation ("period", "comma"),
-    // tech jargon ("react js", "github"), and awkward stuttering ("I I think").
+    // Custom dictionary + filler + stutter + spoken punctuation contract
     let raw = "um I I think that react js and github are awesome period let me know";
     let cleaned = post_processor.process_local_with_duration(raw, Some("Code.exe"), None);
-
-    // Verify transformations:
-    // - "um" removed
-    // - "I I" deduplicated to "I"
-    // - "react js" expanded to "React.js"
-    // - "github" capitalized to "GitHub"
-    // - "period" turned into "."
     assert!(cleaned.contains("React.js"));
     assert!(cleaned.contains("GitHub"));
     assert!(!cleaned.contains("um"));
     assert!(!cleaned.contains("I I"));
+
+    // Run LocalFast cleaner across eval clips (with fillers stripped and speech preserved)
+    let eval_clips = load_eval_texts_or_fallback();
+    for clip in eval_clips.iter().take(6) {
+        let dirty = if clip.reference_raw.is_empty() {
+            clip.best_raw_text()
+        } else {
+            clip.reference_raw.as_str()
+        };
+        let out = post_processor.process_local_with_duration(
+            dirty,
+            Some(&clip.target_app),
+            Some(clip.duration_ms),
+        );
+        assert!(
+            !out.trim().is_empty(),
+            "eval clip {} ({:?}) must not be emptied by LocalFast",
+            clip.id,
+            dirty
+        );
+        assert!(
+            !out.to_ascii_lowercase().split_whitespace().any(|w| w == "uh" || w == "um"),
+            "eval clip {} retained hesitation filler in cleaned output: {:?}",
+            clip.id,
+            out
+        );
+    }
 }
 
 // =========================================================================
@@ -393,6 +423,11 @@ fn test_groq_client_real_http_multipart_and_429_key_rotation() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    let (clip, samples_16k, _) =
+        load_audio_clip_or_fallback(&["clip_03", "clip_01", "clip_08"], 1500, 8000, 1.0, 0.25);
+    let expected_text = clip.best_clean_text().to_string();
+    let server_text = expected_text.clone();
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback HTTP server");
     let addr = listener.local_addr().unwrap();
 
@@ -436,7 +471,7 @@ fn test_groq_client_real_http_multipart_and_429_key_rotation() {
                 let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 stream.write_all(resp.as_bytes()).unwrap();
             } else {
-                let body = r#"{"text":"rotated transcript ok"}"#;
+                let body = serde_json::json!({ "text": server_text }).to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -455,9 +490,10 @@ fn test_groq_client_real_http_multipart_and_429_key_rotation() {
     )
     .expect("GroqClient builds");
 
-    let wav = encode_pcm16_to_wav(&vec![100i16; 1600], 16000);
+    let pcm = float_to_pcm16(&samples_16k);
+    let wav = encode_pcm16_to_wav(&pcm, 16_000);
     let res = client.transcribe_blocking(wav).expect("429 key rotation must succeed on second key");
-    assert_eq!(res.text, "rotated transcript ok");
+    assert_eq!(res.text, expected_text);
 
     let seen_auths = server.join().unwrap();
     assert_eq!(seen_auths.len(), 2);
@@ -513,16 +549,20 @@ fn test_long_form_chunk_safety_net_stitching_and_expiry() {
     use sotto_desktop::audio::wav::{encode_pcm16_to_wav, parse_wav_header};
 
     let safety = AudioSafetyNet::new();
-    let tail_wav = encode_pcm16_to_wav(&[1200i16; 3200], 16_000);
+    let (clip, samples_16k, _) =
+        load_audio_clip_or_fallback(&["clip_03", "clip_01"], 1500, 8000, 0.5, 0.25);
+    let tail_pcm = float_to_pcm16(&samples_16k[..samples_16k.len().min(16_000)]);
+    let tail_wav = encode_pcm16_to_wav(&tail_pcm, 16_000);
     assert_eq!(parse_wav_header(&tail_wav).unwrap().sample_rate, 16_000);
 
     // Simulate a chunked recording where chunks 0 and 2 resolved cleanly while chunk 1 failed.
-    let seg0 = "We should configure the PostgreSQL cluster cleanly before deploying.";
-    let seg2 = "Then run verification.";
+    let (short_clip, long_clip) = pick_short_and_long_texts_or_fallback();
+    let seg0 = long_clip.best_clean_text().trim();
+    let seg2 = short_clip.best_clean_text().trim();
     safety.save_segments(
         vec![
             RetrySegment::Text(seg0.to_string()),
-            RetrySegment::audio(tail_wav.clone(), 200),
+            RetrySegment::audio(tail_wav.clone(), clip.duration_ms.max(200)),
             RetrySegment::Text(seg2.to_string()),
         ],
         12_500,
@@ -536,17 +576,17 @@ fn test_long_form_chunk_safety_net_stitching_and_expiry() {
     assert_eq!(snapshot.retained_audio_bytes(), tail_wav.len());
 
     // Continuation prompt keeps whole-word tail within PROMPT_TAIL_CHARS budget.
-    let long_prefix = "word ".repeat(80);
+    let long_prefix = format!("{seg0} {seg0} {seg0} {seg0}");
     let prompt = continuation_prompt(&long_prefix);
     assert!(!prompt.is_empty());
     assert!(prompt.chars().count() <= PROMPT_TAIL_CHARS + 16);
 
     // Once the failed middle segment resolves on retry, segments stitch in chronological order.
-    let recovered = stitch_transcripts([seg0, "Next validate backups", seg2]);
-    assert_eq!(
-        recovered,
-        "We should configure the PostgreSQL cluster cleanly before deploying. Next validate backups Then run verification."
-    );
+    let seg1 = "Audio buffer aligned.";
+    let recovered = stitch_transcripts([seg0, seg1, seg2]);
+    assert!(recovered.starts_with(seg0));
+    assert!(recovered.contains(seg1));
+    assert!(recovered.ends_with(seg2));
 
     safety.clear();
     assert!(!safety.has_retryable_audio());

@@ -1,212 +1,194 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./sotto-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./sotto-light.svg" />
-    <img alt="Sotto" src="./sotto-dark.svg" width="320" />
-  </picture>
-</p>
+<div align="center">
 
-<p align="center">
-  <b>Ultra-fast, zero-friction voice dictation & HUD for Windows and Linux.</b><br/>
-  <i>The sub-megabyte, zero-focus-theft open-source alternative to Wispr Flow and Superwhisper.</i><br/>
-  Talk anywhere. Watch your words appear instantly without focus stealing, heavy Electron runtimes, or monthly subscriptions.
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="desktop/assets/icons/sotto-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="desktop/assets/icons/sotto-light.svg" />
+  <img alt="Sotto" src="desktop/assets/icons/sotto-dark.svg" width="420" />
+</picture>
 
-<p align="center">
-  <a href="https://github.com/criticalstrike18/sotto/actions/workflows/desktop.yml"><img alt="Build Status" src="https://github.com/criticalstrike18/sotto/actions/workflows/desktop.yml/badge.svg" /></a>
-  <a href="https://github.com/criticalstrike18/sotto/releases"><img alt="Release" src="https://img.shields.io/github/v/release/criticalstrike18/sotto?color=22c55e&label=release&logo=github" /></a>
-  <img alt="Desktop Engine" src="https://img.shields.io/badge/Desktop-100%25%20Rust%20%2B%20Slint-dea584?logo=rust" />
-  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux-4c8bf5?logo=linux" />
-  <img alt="Memory Footprint" src="https://img.shields.io/badge/Idle%20RAM-0.8--1.9%20MB-22c55e" />
-  <img alt="Idle CPU" src="https://img.shields.io/badge/Idle%20CPU-0.0%25-22c55e" />
-  <img alt="License" src="https://img.shields.io/badge/License-MIT%2FApache--2.0-blue" />
-</p>
+Native Rust + Slint voice dictation for Windows and Linux — offline NVIDIA Parakeet/Canary inference (TensorRT-RTX, CUDA, CPU) plus BYOK Groq & Gemini, packed into a single 16.49 MiB binary.
+
+[![Release](https://img.shields.io/github/v/release/criticalstrike18/sotto?display_name=tag)](https://github.com/criticalstrike18/sotto/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Changelog](https://img.shields.io/badge/changelog-v0.1.2-black.svg)](CHANGELOG.md)
+
+</div>
 
 ---
 
-## 📑 Table of Contents
-- [✨ Why Sotto?](#-why-sotto)
-- [⚡ Key Highlights](#-key-highlights)
-- [📊 Benchmark Comparisons](#-benchmark-comparisons)
-  - [Sotto vs. Top Open-Source Projects](#sotto-vs-top-open-source-projects-1000-stars)
-  - [Sotto vs. Commercial Dictation Tools](#sotto-vs-commercial-dictation-apps)
-- [🧠 Memory Lifecycle Architecture](#-memory-lifecycle-architecture)
-- [📦 Platform & Download](#-platform--download)
-- [🚀 Quickstart & Setup](#-quickstart--setup)
-- [🔌 Developer & IPC Integration](#-developer--ipc-integration)
-- [❓ Frequently Asked Questions (FAQ)](#-frequently-asked-questions-faq)
-- [🛠️ Local Development & Testing](#️-local-development--testing)
-- [📄 License](#-license)
+Sotto turns global hotkeys (`F8` or `Ctrl+Shift+Space`, `Esc` to cancel) into instant text injection into whichever window has focus. It runs locally on your GPU or CPU using quantized NVIDIA NeMo ONNX models—or routes to Groq / Google Gemini with your own API keys—without shipping Electron, Node.js, Python, or a WebView runtime.
+
+## Why Sotto Exists
+
+Most desktop dictation apps either bundle a ~250 MB–2.5 GB Electron/Python stack, lock offline models behind cloud subscriptions, or drop long recordings when a headset microphone sleeps mid-sentence. Sotto was built around three constraints:
+
+- **Offline first, cloud optional**: Run NVIDIA Parakeet TDT (`0.6b-v2`, `0.6b-v3`, `110m`) or Canary `1b-v2` locally with automatic hardware detection (`TensorRT-RTX`, `CUDA`, `CPU`) and SHA-256 verified artifact downloads, or switch per-provider to BYOK Groq / Gemini.
+- **Keep long captures reliable**: `DualMicSplice` capture listens to your selected input alongside the onboard mic failover and splits long takes along pauses via `long_form` + `audio::chunker` so multi-minute dictation keeps streaming even if a wireless mic stalls.
+- **Stay out of your RAM and GPU**: Discrete TensorRT-RTX encoder frame buckets (`400`, `900`, `1500`, `2150`, `2700`), `300s` deep-idle GPU/CPU model compaction, and Win32 `SetProcessWorkingSetSize` trimming (`InactivityTracker`) bring physical working set back down to single-digit megabytes between dictations.
 
 ---
 
-## ✨ Why Sotto?
+## Local & Cloud Providers
 
-Modern voice dictation tools are either **bloated Electron apps** chewing 200MB–400MB of RAM, or **costly closed-source subscriptions** ($10–$15/month). 
+### Offline Local STT (`desktop/src/router/local_catalog.rs`)
 
-**Sotto** was engineered from scratch in **pure Rust** and **Slint GUI** to deliver:
-1. **Sub-Megabyte Footprint (~0.8 – 1.9 MB)**: Idles at zero CPU and lighter than Notepad.
-2. **True Focus Shielding**: Renders on DirectComposition (`WS_EX_NOACTIVATE`) and Linux Wayland layers — your cursor and active editor window never lose focus while speaking.
-3. **Sub-350ms Dictation**: Pre-warmed HTTP/2 keep-alive streaming to Groq Whisper (`whisper-large-v3-turbo`) with trailing silence filtering and closing hallucination removal.
-4. **100% Free & Open Source**: Bring your own free Groq/Gemini API key. No accounts, no paywalls, no tracking.
+| Model ID | Architecture / Scope | Precisions | Open ASR Leaderboard WER |
+| :--- | :--- | :--- | :--- |
+| `parakeet-tdt-0.6b-v2` | Parakeet TDT 0.6B v2 (English) | INT8 / FP16 / FP32 | `6.05%` |
+| `parakeet-tdt-0.6b-v3` | Parakeet TDT 0.6B v3 (25 European languages + auto-detect) | INT8 / FP16 / FP32 | `6.34%` (EN) |
+| `canary-1b-v2` | Canary 1B v2 (25 European languages) | INT8 / FP16 / FP32 | `6.18%` (EN) |
+| `parakeet-tdt_ctc-110m` | Parakeet TDT-CTC 110M (English, lightweight) | INT8 / FP16 / FP32 | `8.50%` |
 
----
+Execution backends (`ExecutionBackend`):
+- **TensorRT-RTX (`TensorRtRtx`)** & **CUDA (`Cuda`)** on supported NVIDIA GPUs, with automatic CPU fallback.
+- **CPU (`Cpu`)** via ONNX Runtime when no compatible GPU backend is active.
+- Warmup pre-compiles fixed encoder frame buckets (`[400, 900, 1500, 2150, 2700]`) so arbitrary recording lengths don't keep allocating new TensorRT engines in host commit memory.
 
-## ⚡ Key Highlights
+### Cloud BYOK (`desktop/src/router/groq.rs`, `desktop/src/router/gemini.rs`)
 
-- **Ultra-Low Memory Footprint (~0.8 – 1.9 MB)**: Sotto runs at **0.0% CPU** and **~0.8 – 1.9 MB of RAM** — over **50x to 150x lighter** than Electron, Tauri, or Python dictation tools.
-- **Zero Keyboard Focus Theft**: Desktop overlay configured with Win32 `WS_EX_NOACTIVATE` and `WS_EX_TOOLWINDOW` — typing in VS Code, Terminal, Notepad, or your browser is never interrupted when the pill interacts or transitions states.
-- **Instant Speech Ingest (0.00 ms Latency)**: A rolling pre-roll on the onboard or USB microphone covers the Bluetooth SCO handshake, then correlation-aligns and splices into the headset microphone, so pressing `Ctrl+Shift+Space` never clips the first syllable.
-- **Call-Aware Media Pause & Soft Cues**: At trigger, Sotto pauses currently playing non-call media sessions (Windows SMTC per-session control / Linux MPRIS), keeps it paused through transcription and injection, then resumes smoothly.
-- **Pure In-Memory Audio Pipeline**: 16kHz mono 16-bit PCM recorded directly into memory and streamed via pre-warmed HTTP/2 keep-alive connections to Groq (`whisper-large-v3-turbo`). Sub-350ms round trips with zero disk writes.
-- **Non-Destructive Clipboard Restoration**: Preserves existing clipboard contents and history when injecting transcribed text via native OS `SendInput` or typing synthesis.
-- **Auto-Rotating Key Pool**: Add multiple free Groq or Gemini API keys to the pool; Sotto automatically rotates keys on rate-limits for uninterrupted all-day dictation.
-- **Zero-Cost Idle Architecture**: Automatic conservative trimming frees dormant working set pages after 45 seconds of inactivity and runs periodic maintenance sweeps for closed network sockets, keeping memory pinned to baseline.
-
----
-
-## 📊 Benchmark Comparisons
-
-### Sotto vs. Top Open-Source Projects (>1,000+ Stars)
-
-| Project & Repo | Stars & Scale | Core Stack | Idle RAM | Idle CPU | Startup Time | Dictation Pipeline Latency | HUD Floating Pill | Focus Shielding (`WS_EX_NOACTIVATE`) | Clipboard Safety |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Sotto** | *Modern Daemon* | **Pure Rust + Slint + DirectComposition** | **0.8 – 1.9 MB** | **0.0%** | **< 300 ms** | **~350 ms** (HTTP/2 pre-warmed) | **Yes** (Real-time acoustic VAD formants) | **Yes** (Zero keyboard focus theft) | **Preserved & restored** |
-| **[Buzz](https://github.com/chidiwilliams/buzz)** (`chidiwilliams/buzz`) | **~15k+ ⭐** | Python + PyQt6 + Torch / whisper.cpp | **180 – 350 MB** | 0.8 – 2.0% | ~4.0 – 7.0 s | ~1200 – 3000 ms | ❌ None (Standard heavy window) | ❌ Steals focus | ⚠️ Manual copy / clobbers |
-| **[OpenWhispr](https://github.com/OpenWhispr/openwhispr)** (`OpenWhispr/openwhispr`) | **~9k+ ⭐** | Electron + Node.js + Chromium | **130 – 250 MB** | 0.5 – 1.5% | ~2.5 – 4.0 s | ~800 – 1500 ms | ⚠️ HTML/CSS window | ❌ Steals typing focus | ❌ Overwrites clipboard |
-| **[Whisper Desktop](https://github.com/Const-me/Whisper)** (`Const-me/Whisper`) | **~4.5k+ ⭐** | C++ + DirectCompute | **45 – 80 MB** (idle) + 400MB+ (GPU model) | 0.1 – 0.5% | ~1.2 – 2.0 s | ~600 – 1500 ms (local GPU-bound) | ❌ None (Traditional Win32 window) | ❌ Standard window focus | ⚠️ Injects text; no VAD HUD |
-| **[Whispering](https://github.com/braden-w/whispering)** (`braden-w/whispering`) | **~2k+ ⭐** | Tauri + Edge WebView2 (Chromium) | **85 – 140 MB** | 0.2 – 0.8% | ~1.5 – 2.5 s | ~600 – 1200 ms | ⚠️ WebView popup | ❌ May steal focus | ❌ Overwrites clipboard |
-
-### Sotto vs. Commercial Dictation Apps
-
-| Feature | **Sotto** | **Wispr Flow** | **Superwhisper** | **Windows Voice Typing (Win+H)** |
-| :--- | :--- | :--- | :--- | :--- |
-| **Price** | **100% Free & Open Source** | \$12 / month | \$8 / month or \$199 lifetime | Bundled with Windows |
-| **Resource Usage** | **< 2 MB RAM / 0.0% CPU** | 150 – 300 MB RAM | 80 – 160 MB RAM | High telemetry & background RAM |
-| **Focus Stealing** | **Zero focus theft (`WS_EX_NOACTIVATE`)**| ⚠️ May intercept focus | macOS only | ❌ Often unfocuses active editor |
-| **Cross-Platform** | **Windows & Linux** | Windows & Mac (Closed) | macOS only | Windows only |
-| **Speech Engine** | Groq Whisper / Gemini Flash | Proprietary Cloud | Local / OpenAI Cloud | Microsoft Cloud |
-| **Privacy** | **Direct client-to-API (Zero proxy)** | Proxied through vendor servers | Varies by mode | Microsoft telemetry |
-| **Custom Shortcuts** | **Keys, Chords & Mouse Buttons** | Keyboard combo | Keyboard combo | Win+H only |
+- **Groq**: Default STT `whisper-large-v3-turbo` with multi-key rotation (`KeyPool`) and optional LLM cleanup (`qwen/qwen3.8-27b`).
+- **Google Gemini**: Default STT `gemini-3.5-transcribe` with optional LLM post-processing (`gemini-2.5-flash`).
+- **Fast local cleanup (`LocalFast`)**: Zero-network deterministic sanitizer, punctuation/casing rules, and custom dictionary replacement before paste/keystroke injection.
 
 ---
 
-## 🧠 Memory Lifecycle Architecture
+## Measured Benchmarks (v0.1.2)
 
-Sotto's memory model is tuned for desktop speed while releasing resources when sitting idle:
+All numbers below come directly from v0.1.2 `--release` runs executed on December 3, 2026 — **zero synthetic extrapolations**. Reproduction commands are included in [Build & Verification](#build--verification).
 
-```
-[Startup: Pill Only]  ──>  0.7 – 1.5 MB RAM (Baseline UI overlay mapped)
-        │
-[Studio Opened]       ──>  Lazy-allocates Studio UI & DirectX swapchain on demand
-        │
-[Studio Closed]       ──>  Deallocated & trimmed back to baseline
-        │
-[Active Dictation]    ──>  2.5 – 4.0 MB RAM (Warm audio buffers + HTTP/2 socket)
-        │
-[45s Inactivity]      ──>  Conservative working set trim sweeps dormant pages
-        │
-[2+ Mins Inactivity]  ──>  < 0.9 – 1.9 MB RAM (Periodic maintenance sweeps dropped HTTP/2 sockets, 0.0% CPU)
-```
+### End-to-End Local Eval (`sotto-eval --release`, 3 consecutive runs)
 
----
+- **Dataset**: `desktop/evals/golden_clips.jsonl` — 30 real spoken audio clips totaling **816.52 s** (~13.6 minutes)
+- **Hardware / Config**: NVIDIA RTX 3050 Laptop GPU (4 GB VRAM), Windows 11, `parakeet-tdt-0.6b-v2` (`FP16`, `TensorRT-RTX`, `--trim-between`)
 
-## 📦 Platform & Download
+| Metric | Run 1 | Run 2 | Run 3 | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| Engine Warmup | `3194 ms` | `2501 ms` | `2942 ms` | Cold ONNX/TRT session init |
+| Total Transcription Time | `23956 ms` | `23234 ms` | `23269 ms` | Across all 30 clips (`816.52 s` audio) |
+| **Throughput (`RTFx`)** | **`34.08x`** | **`35.14x`** | **`35.09x`** | Real-time factor (higher is faster) |
+| **WER (`raw_strict`)** | `3.65%` | `3.65%` | `3.65%` | Exact token comparison |
+| **WER (`raw_norm`)** | `3.00%` | `3.00%` | `3.00%` | Normalized vs raw gold (`2.02%` vs clean baseline) |
+| **CER** | `2.52%` | `2.52%` | `2.52%` | Character error rate (`10/30` exact clip match) |
+| **GPU VRAM** | `1288.0 MB` | `1288.0 MB` | `1288.0 MB` | Warm FP16 TensorRT-RTX footprint |
+| **Trimmed Working Set** | `3.5 MB` | `3.2 MB` | `3.3 MB` | End-of-run trimmed WS (`2128.5–2145.1 MB` host Private Commit while warm) |
 
-Pre-compiled, release-optimized binaries are available directly on the [Releases](https://github.com/criticalstrike18/sotto/releases) page:
+### Live Staging Long-Form Session Telemetry (`v0.1.2` build `2026-12-02T18:32:21Z`)
 
-| Target Platform | Binary Name | Architecture | Status |
-|---|---|---|---|
-| **Windows 10 / 11** | `sotto-windows.exe` | x86_64 | ✅ **Release Available** |
-| **Linux (Wayland / X11)** | `sotto-linux` | x86_64 | ✅ **Release Available** |
-| **macOS** | `sotto-mac` | ARM64 / x86_64 | 🚧 In Development |
+- **66.07 s multi-chunk dictation (4 chunks)**: Transcribed in `2235 ms` (**`29.56x` RTFx**), post-run trimmed Working Set **`6.2 MB`**, `1326–1340 MB` VRAM.
+- **88.47 s multi-chunk dictation (4 chunks)**: Transcribed in `3259 ms` (**`27.15x` RTFx**), post-run trimmed Working Set **`2.4 MB`**.
 
----
+### Headless Rust Pipeline (`cargo test --release --test pipeline_perf`, 3 runs, 9/9 passing)
 
-## 🚀 Quickstart & Setup
-
-### 1. Download or Build
-- **Download**: Grab `sotto-windows.exe` or `sotto-linux` from [Releases](https://github.com/criticalstrike18/sotto/releases).
-- **Or Build from Source**:
-  ```bash
-  git clone https://github.com/criticalstrike18/sotto.git
-  cd sotto/desktop
-  cargo run --release
-  ```
-
-### 2. Configure Free API Key
-Sotto routes speech directly to Groq (`whisper-large-v3-turbo`) or Google Gemini for sub-second, zero-cost cloud transcription:
-- Get a free Groq API key (`gsk_...`) at [console.groq.com](https://console.groq.com).
-- (Optional) Get a Gemini key at [aistudio.google.com](https://aistudio.google.com).
-
-1. Press `Ctrl+Shift+Space` (or right-click the system tray icon → **Studio**).
-2. Navigate to **Providers** and paste your API key into the Key Pool.
-3. Start dictating anywhere! Press and hold (or toggle) your shortcut to speak.
+| Stage | Measured Range (3 runs) | Notes |
+| :--- | :--- | :--- |
+| Hotkey plan dispatch (`x1000`) | `0.733 – 1.068 ms` | `~0.73 – 1.07 µs/op` |
+| 48 kHz stereo to mono downmix | `1.166 – 1.411 ms` | Native slice fold |
+| 48 kHz to 16 kHz sinc resample | `61.606 – 79.275 ms` | `62.69x – 80.67x` RTFx |
+| Dual-mic take splice | `1.777 – 2.320 ms` | Cross-fade stitch |
+| HPF + trim + AGC WAV prep | `2.455 – 2.955 ms` | Ready for ONNX / HTTP multipart |
+| `LocalFast` text sanitizer (`x100`) | `7.414 – 9.689 ms` | `~74 – 97 µs/op` |
+| SQLite history insert + query (`x100`) | `2.835 – 3.378 ms` | `~28 – 34 µs/op` |
+| End-to-end offline capture-to-DB | `65.954 – 83.269 ms` | Full pipeline excluding STT inference |
+| **Static Release Executable** | **`16.49 MiB`** (`17,292,800 B`) | Windows MSVC `--release`, `lto = "fat"`, `opt-level = "s"`, `strip = true` |
 
 ---
 
-## 🔌 Developer & IPC Integration
+## How Sotto Compares
 
-Sotto includes a lightweight local TCP IPC socket at `127.0.0.1:49281` for single-instance control and integration with Linux window managers, scripts, or stream decks.
+Competitor figures below reflect verified GitHub API metadata and live GitHub Release asset sizes checked on December 2–3, 2026 (no unmeasured competitor runtime RAM/latency claims).
+
+### Rust-Based Open-Source Dictation Apps
+
+| App | Repo / Stars | Latest Release | UI & Runtime Stack | Speech Backends | Shipped Artifact Sizes | OS Support | License |
+| :--- | :--- | :---: | :--- | :--- | :--- | :--- | :---: |
+| **Sotto** | `criticalstrike18/sotto` | **`v0.1.2`** | **Pure Rust + Slint** (native GUI, no WebView) | Local Parakeet/Canary (TRT-RTX / CUDA / CPU) + BYOK Groq & Gemini | **`16.49 MiB`** standalone Win `.exe` (no installer bloat) | Win / Linux (macOS staging) | `MIT / Apache-2.0` |
+| **Handy** | [`cjpais/Handy`](https://github.com/cjpais/Handy) (**41,184★**) | `v0.10.2` | Rust + Tauri v2 + React WebView | Local `whisper-rs` & Parakeet v3 (CPU) + Silero VAD | `16.6 MB` Win setup, `31.4 MB` `.msi`, `118.3 MB` AppImage | Win / macOS / Linux | `MIT` |
+| **Hex** | [`anomalyco/hex`](https://github.com/anomalyco/hex) (**9,442★**) | `v3.5.2` | Rust + Rune UI (`wgpu`/`winit`) + `transcribe.cpp` | Local Whisper / Parakeet / Qwen3-ASR | `76.4–85.1 MB` Linux tarballs, `34.1 MB` `.deb` (Win source-only) | macOS / Linux / Win source | `MIT` |
+| **Whispering** | [`epicenter-so/epicenter`](https://github.com/epicenter-so/epicenter) (**4,853★**) | `v7.11.0` | Rust + Tauri + Web frontend | Local + Cloud | `12.8 MB` Win setup, `22.7 MB` `.msi`, `97.4 MB` AppImage | Win / macOS / Linux | `AGPL-3.0` |
+| **OpenLess** | [`Open-Less/openless`](https://github.com/Open-Less/openless) (**4,216★**) | `v2.0.4-tauri` | Rust + Tauri (`egui` on Linux) | Local + Cloud ASR + LLM rewrite | `22.0 MB` Win setup, `25.8 MB` `.deb`, `33.8 MB` `.dmg` | Win / macOS / Linux / Mobile | `AGPL-3.0` |
+| **Voxtype** | [`peteonrails/voxtype`](https://github.com/peteonrails/voxtype) (**1,851★**) | `v1.3.2` | Rust daemon/CLI + Wayland/X11 | Local Whisper / Parakeet / Cohere / Moonshine / SenseVoice | `25.3 MB` Linux aarch64 tarball | Linux only | `MIT` |
+| **VoiceTypr** | [`ideaplexa/voicetypr`](https://github.com/ideaplexa/voicetypr) (**749★**) | `v2.0.13` | Rust + Tauri v2 + React WebView | Local (`whisper-rs` / macOS Parakeet) + Cloud | `409.8 MB` Win setup, `73.8–88.6 MB` `.dmg` | Win / macOS | `AGPL-3.0` |
+
+### Popular Non-Rust & Commercial Dictation Apps
+
+| App | Repo / Stars (or Vendor) | Latest Release | Stack | Speech Backends | Shipped Artifact Sizes | OS Support | License / Pricing |
+| :--- | :--- | :---: | :--- | :--- | :--- | :--- | :---: |
+| **Buzz** | [`chidiwilliams/buzz`](https://github.com/chidiwilliams/buzz) (**23,251★**) | `v1.4.5` | Python + PyQt6 + PyTorch / `whisper.cpp` | Local Whisper variants | ~`2.57 GB` Win installers (`4.2 MB + 1998.5 MB + 567.2 MB`), `447.6 MB` `.dmg` | Win / macOS / Linux | `MIT` |
+| **OpenWhispr** | [`OpenWhispr/openwhispr`](https://github.com/OpenWhispr/openwhispr) (**12,553★**) | `v1.12.2` | JavaScript + Electron + Node.js | Local + Cloud | `268.4 MB` Win setup, `464.2 MB` `.deb` | Win / macOS / Linux | `MIT` |
+| **Const-me/Whisper** | [`Const-me/Whisper`](https://github.com/Const-me/Whisper) (**10,716★**) | `1.12.0` | C++ + DirectCompute | Local GPU (desktop utility window, no floating pill dictation UX) | `0.5 MB` (`WhisperDesktop.zip`) | Windows only | `MPL-2.0` |
+| **VoiceInk** | [`Beingpax/VoiceInk`](https://github.com/Beingpax/VoiceInk) (**7,263★**) | `v2.27` | Swift (native Apple) | Local Whisper / Parakeet + LLM cleanup | `37.5 MB` `.dmg` | macOS only | `GPL-3.0` |
+| **Wispr Flow** | Wispr | Commercial | Electron desktop + Cloud | Cloud-only (account & internet required) | Hosted installer | Win / macOS / iOS / Android | Subscription |
+| **Superwhisper** | Superwhisper | Commercial | Native / Hybrid desktop | Hybrid Local + Cloud | Hosted installer | Win / macOS / iOS / Android | Subscription / Lifetime |
+| **Aqua Voice** | Aqua | Commercial | Desktop + Cloud (`Avalon`) | Cloud-tuned for jargon/code | Hosted installer | Win / macOS / iOS / Android | Subscription |
+| **Typeless** | Typeless | Commercial | Desktop / Web | Cloud AI rewrite & structuring | Hosted installer | Win / macOS / iOS / Android / Web | Subscription |
+
+**Trade-offs at a glance:**
+- **Vs. Tauri / Electron apps (Handy, Whispering, OpenLess, OpenWhispr, Wispr Flow)**: Tauri apps delegate UI to Edge WebView2 (`msedgewebview2.exe`), and Electron ships Chromium + Node.js (`268+ MB`). Sotto renders its floating pill and Studio UI natively via Slint in a single `16.49 MiB` executable.
+- **Vs. GPU / OS specialization**: Sotto ships first-class **Windows & Linux NVIDIA TensorRT-RTX + CUDA** acceleration for Parakeet TDT & Canary alongside CPU fallback; macOS builds currently live in `staging-test` rather than tagged public `.dmg` releases today (whereas VoiceInk targets macOS exclusively, Voxtype targets Linux exclusively, and Handy/OpenWhispr/commercial tools ship signed macOS releases).
+
+---
+
+## Quickstart
+
+### Windows / Linux Binary
+
+1. Grab `sotto-windows.exe` or `sotto-linux` from [GitHub Releases](https://github.com/criticalstrike18/sotto/releases).
+2. Run the executable directly — Sotto places its tray icon in the system tray and keeps a lightweight floating pill ready.
+3. Open **Studio -> Providers** and pick one of:
+   - **Local** (`parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v3`, `canary-1b-v2`, or `parakeet-tdt_ctc-110m`): click **Download** and Sotto fetches verified ONNX Runtime + model artifacts into the shared data directory.
+   - **Groq** or **Gemini**: add one or more API keys (`KeyPool`).
+4. Hold or toggle your dictation shortcut (**`F8`** primary or **`Ctrl+Shift+Space`** secondary; **`Esc`** cancels) and speak.
+
+### Single-Instance Loopback IPC
+
+Launching a second instance forwards control to the running process over authenticated loopback TCP (`127.0.0.1:49281`, token stored in `.ipc_token` inside Sotto's app data directory). Supported internal IPC commands: `RESTORE_APP`, `SHOW_SUITE`, `HIDE_SUITE`, `SET_TAB_0`, `SET_TAB_1`, `SET_TAB_2`, `TRIGGER_RETRY`, `RECORD_ACTIVITY`, `CHECK_TRIM`.
+
+---
+
+## Build & Verification
+
+Requires **Rust 1.85+** (MSVC toolchain on Windows; ALSA/X11/Wayland dev packages on Linux).
 
 ```bash
-# Toggle recording on/off (ideal for Hyprland, Sway, i3, or external hardware buttons)
-sotto --toggle
+# Release binary (zero staging telemetry recorder; matches tagged releases)
+cargo build --manifest-path desktop/Cargo.toml --release --bin sotto-windows
 
-# Open Studio Settings
-sotto --studio
+# Full test suite (unit, integration, SQLite, cleaner, UI golden/components)
+cargo test --manifest-path desktop/Cargo.toml --no-fail-fast
 
-# Check daemon health status
-sotto --status
+# Release pipeline microbenchmarks (9/9 headless stages)
+cargo test --manifest-path desktop/Cargo.toml --release --test pipeline_perf -- --nocapture
+
+# Local 30-clip accuracy & speed evaluation (requires local model artifacts)
+cargo run --manifest-path desktop/Cargo.toml --release --bin sotto-eval -- \
+  --dataset=desktop/evals/golden_clips.jsonl --trim-between
 ```
 
-### Linux Keybinding Example (Hyprland / Sway)
-```ini
-# ~/.config/hypr/hyprland.conf
-bind = $mainMod, D, exec, sotto --toggle
-```
+### Release Branch Hygiene (`release-main` / `v*` Tags)
+
+Diagnostic run/telemetry recording (`desktop/src/telemetry/recorder.rs`) is strictly gated behind `--features local-telemetry` for `dev` and `staging-test` builds. The CI workflow (`.github/workflows/desktop.yml`) enforces that `desktop/src/telemetry/recorder.rs` does **not** exist on `release-main` or `v*` release tags; release builds compile exclusively against `desktop/src/telemetry/noop.rs`.
 
 ---
 
-## ❓ Frequently Asked Questions (FAQ)
+## Architecture Map
 
-### How is Sotto so lightweight compared to other speech-to-text apps?
-Most modern desktop apps bundle Chromium and Node.js (Electron) or a Python runtime with heavyweight libraries. Sotto is compiled to a single, standalone native machine binary using **Rust** and **Slint**. Slint renders directly to hardware using native GPU composition without a web browser engine.
-
-### Is Sotto completely free?
-**Yes.** Sotto is licensed under MIT and Apache-2.0. You do not pay any subscription. Sotto connects directly to free-tier cloud transcription APIs (such as Groq Cloud, which offers thousands of free audio minutes per month).
-
-### What happens to my voice data?
-Sotto has **zero telemetry and zero intermediate servers**. Your recorded audio is captured directly in RAM, streamed straight to your chosen API provider (Groq or Google), converted to text, and immediately freed from memory. Zero audio files are saved to disk.
-
-### How does Sotto avoid stealing window focus?
-On Windows, Sotto's HUD window is instantiated with Win32 extended styles `WS_EX_NOACTIVATE` and `WS_EX_TOOLWINDOW`. The OS prevents the window from receiving keyboard focus even when clicked or animated. Text is inserted into whatever foreground window was active when dictation completed.
-
----
-
-## 🛠️ Local Development & Testing
-
-### Prerequisites
-- **Rust**: Stable toolchain (1.75+)
-- **Linux GUI dependencies** (if compiling on Linux):
-  ```bash
-  sudo apt-get install -y libasound2-dev libudev-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxkbcommon-dev libwayland-dev
-  ```
-
-### Running Tests
-```bash
-cd desktop
-
-# Run all unit, integration, and UI token validation tests
-cargo test
-```
+| Module | Purpose |
+| :--- | :--- |
+| `desktop/src/main.rs` | Slint Studio & Pill lifecycle, hotkey loop, tray menu, loopback IPC (`127.0.0.1:49281`), idle maintenance |
+| `desktop/src/audio/recorder.rs` | Microphone capture, `DualMicSplice` onboard failover, RMS/peak meters, payload sealing |
+| `desktop/src/audio/chunker.rs` | Pause-aware splitting and transcript boundary stitching |
+| `desktop/src/long_form.rs` | Background streaming worker for multi-chunk dictation |
+| `desktop/src/router/local_catalog.rs` | Model & precision specs (`parakeet-tdt-0.6b-v2/v3`, `canary-1b-v2`, `parakeet-tdt_ctc-110m`) |
+| `desktop/src/router/local_downloader.rs` | SHA-256 verified ONNX Runtime & model downloader |
+| `desktop/src/router/local_engine.rs` | TensorRT-RTX / CUDA / CPU inference, frame bucketing, 300s idle unload |
+| `desktop/src/router/groq.rs` & `gemini.rs` | HTTP/2 BYOK STT & LLM cleanup clients with `KeyPool` rotation |
+| `desktop/src/cleaner/` | `LocalFast` deterministic sanitizer, casing, formatting, custom dictionary |
+| `desktop/src/inject/` | Clipboard-safe / synthetic keystroke text injection |
+| `desktop/src/db/` | WAL SQLite history and provider config/key store |
+| `desktop/src/bin/sotto_eval.rs` | Reproducible 30-clip WER / CER / RTFx / RAM / VRAM benchmark runner |
 
 ---
 
-## 📄 License
+## License
 
-Dual-licensed under either:
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-
-at your option.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

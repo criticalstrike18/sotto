@@ -6,7 +6,7 @@
 // Backend: headless Slint testing backend (no windows, CI-safe).
 
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
-use sotto_desktop::{app_icon, HistoryItem, StudioWindow};
+use sotto_desktop::{app_icon, HistoryItem, LocalModelItem, StudioWindow};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::rc::Rc;
 
@@ -958,5 +958,137 @@ fn test_customization_cards_stack_and_align_across_viewport_sizes() {
                 Some(rw) => assert!((size.width - rw).abs() <= 1.5, "{w}x{h} {id}: card width {:.1} misaligned from {:.1}", size.width, rw),
             }
         }
+    }
+}
+
+#[test]
+fn test_local_panel_clean_alignment_and_bounds() {
+    let sample_models = || {
+        vec![
+            LocalModelItem {
+                id: "parakeet-tdt-0.6b-v2".into(),
+                display_name: "Parakeet TDT 0.6B v2".into(),
+                rank_label: "#1".into(),
+                wer_label: "6.05% WER · 94.0% acc".into(),
+                language_scope: "EN".into(),
+                param_summary: "".into(),
+                selected: true,
+                has_int8: true,
+                int8_badge: "635 MB".into(),
+                int8_downloaded: false,
+                int8_selected: false,
+                has_fp16: true,
+                fp16_badge: "1.17 GB".into(),
+                fp16_downloaded: true,
+                fp16_selected: true,
+                has_fp32: true,
+                fp32_badge: "2.43 GB · CPU".into(),
+                fp32_downloaded: false,
+                fp32_selected: false,
+            },
+            LocalModelItem {
+                id: "canary-1b-v2".into(),
+                display_name: "Canary 1B v2".into(),
+                rank_label: "#2".into(),
+                wer_label: "6.18% WER · 93.8% acc".into(),
+                language_scope: "25 EU".into(),
+                param_summary: "".into(),
+                selected: false,
+                has_int8: true,
+                int8_badge: "950 MB".into(),
+                int8_downloaded: false,
+                int8_selected: false,
+                has_fp16: false,
+                fp16_badge: "".into(),
+                fp16_downloaded: false,
+                fp16_selected: false,
+                has_fp32: false,
+                fp32_badge: "".into(),
+                fp32_downloaded: false,
+                fp32_selected: false,
+            },
+        ]
+    };
+
+    for (w, h) in [(760, 600), (1040, 840)] {
+        let s = studio();
+        s.window().set_size(slint::PhysicalSize::new(w, h));
+        s.set_active_tab(1);
+        s.set_provider_id("local".into());
+        s.set_local_company("nvidia".into());
+        s.set_local_hardware_summary("RTX 3050 Laptop · 4.0 GB VRAM · TensorRT-RTX".into());
+        s.set_local_section_title("NVIDIA MODELS · ENGLISH".into());
+        s.set_local_models(ModelRc::from(Rc::new(VecModel::from(sample_models()))));
+        s.set_local_selected_ready(false);
+        s.set_local_action_label("Download & Warm Up · 1.17 GB".into());
+
+        let container = find_one(&s, "StudioWindow::providers_container");
+        let cx = container.absolute_position().x;
+        let cw = container.size().width;
+        let ch = container.size().height.max(200.0);
+        let max_scroll = (s.get_providers_content_height() - ch).max(0.0);
+
+        let scroll_to = |id: &str| -> ElementHandle {
+            let mut offset = 0.0f32;
+            loop {
+                s.set_providers_viewport_y(-offset);
+                if let Some(el) = ElementHandle::find_by_element_id(&s, id).next() {
+                    if el.size().width > 0.0 && el.size().height > 0.0 {
+                        return el;
+                    }
+                }
+                if offset >= max_scroll {
+                    panic!("{w}x{h}: local UI element must render: {id}");
+                }
+                offset = (offset + ch * 0.35).min(max_scroll);
+            }
+        };
+
+        for touch_id in [
+            "StudioWindow::int8-touch",
+            "StudioWindow::fp16-touch",
+            "StudioWindow::fp32-touch",
+            "StudioWindow::dl-btn-touch",
+        ] {
+            let el = scroll_to(touch_id);
+            let pos = el.absolute_position();
+            let size = el.size();
+            assert!(
+                size.width >= 60.0 && size.height >= 29.5,
+                "{w}x{h} {touch_id}: unexpected size {size:?}"
+            );
+            assert!(
+                pos.x >= cx && pos.x + size.width <= cx + cw + 1.0,
+                "{w}x{h} {touch_id}: overflows providers_container ({:.1}..{:.1} vs {:.1}..{:.1})",
+                pos.x,
+                pos.x + size.width,
+                cx,
+                cx + cw
+            );
+        }
+
+        // Ready state surfaces Warm Up + Delete cleanly inside container bounds.
+        s.set_local_selected_ready(true);
+        s.set_local_action_label("Warm Up".into());
+        s.set_local_engine_badge("✓ Ready · TensorRT-RTX".into());
+        let del = scroll_to("StudioWindow::del-touch");
+        assert!(del.size().width >= 50.0 && del.size().height >= 31.5);
+        assert!(del.absolute_position().x + del.size().width <= cx + cw + 1.0);
+
+        // Downloading state surfaces progress + Cancel button cleanly inside bounds.
+        s.set_local_downloading(true);
+        s.set_local_progress_pct(0.65);
+        s.set_local_progress_pct_label("65%".into());
+        s.set_local_progress_text("Downloading model weights...".into());
+        let cancel = scroll_to("StudioWindow::cancel-dl-touch");
+        assert!(cancel.size().width >= 50.0 && cancel.size().height >= 27.5);
+        assert!(cancel.absolute_position().x + cancel.size().width <= cx + cw + 1.0);
+
+        // AI Smart Polish section must stay hidden when Local Model provider is active.
+        s.set_local_downloading(false);
+        let smart_polish_visible = ElementHandle::find_by_element_id(&s, "StudioWindow::smart_polish_touch")
+            .next()
+            .is_some_and(|el| el.size().width > 0.0 && el.size().height > 0.0);
+        assert!(!smart_polish_visible, "{w}x{h}: Smart Polish must stay hidden in local provider mode");
     }
 }

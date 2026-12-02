@@ -1,11 +1,15 @@
 [package]
 name = "sotto-desktop"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Sotto: Ultra-fast, zero-friction voice dictation & HUD built with Rust and Slint"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/criticalstrike18/sotto"
 readme = "../README.md"
+
+[features]
+default = []
+local-telemetry = []
 
 [lib]
 name = "sotto_desktop"
@@ -14,6 +18,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "sotto-windows"
 path = "src/main.rs"
+
+[[bin]]
+name = "sotto-eval"
+path = "src/bin/sotto_eval.rs"
 
 [dependencies]
 cpal = "0.15"
@@ -24,6 +32,12 @@ serde_json = "1.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23", "ndarray", "cuda", "nvrtx", "half"] }
+half = "2.7"
+ndarray = "0.17"
+sha2 = "0.11"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+libloading = "0.9"
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 slint = { version = "1.9", default-features = false, features = [
@@ -77,9 +91,12 @@ windows-sys = { version = "0.60", features = [
     "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_Media_Audio",
-    "Win32_Security_Cryptography"
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader"
 ] }
-windows = { version = "0.62", features = ["Media_Control"] }
+windows = { version = "0.62", features = ["Media_Control", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 raw-window-handle = "0.6"
 
 [build-dependencies]

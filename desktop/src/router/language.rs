@@ -24,14 +24,33 @@ pub const OTHER_LANGUAGES: &[(&str, &str)] = &[
     ("tr", "Turkish"),
     ("uk", "Ukrainian"),
     ("sv", "Swedish"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
+    ("fi", "Finnish"),
+    ("el", "Greek"),
+    ("hu", "Hungarian"),
+    ("ro", "Romanian"),
+    ("bg", "Bulgarian"),
+    ("hr", "Croatian"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("et", "Estonian"),
+    ("lv", "Latvian"),
+    ("lt", "Lithuanian"),
+    ("mt", "Maltese"),
 ];
 
 /// Determines if a specific model is strictly English-only.
-/// English-only models (like whisper-base.en or distil-whisper-large-v3-en)
-/// cannot transcribe other languages and will error or hallucinate if sent foreign language codes.
+/// English-only models (like whisper-base.en, distil-whisper-large-v3-en,
+/// parakeet-tdt-0.6b-v2, and parakeet-tdt_ctc-110m) only transcribe English.
 pub fn is_english_only_model(model: &str) -> bool {
     let m = model.trim().to_lowercase();
-    m.ends_with(".en") || m.contains("-en") || m.contains(".en-") || m.contains("english")
+    m.ends_with(".en")
+        || m.contains("-en")
+        || m.contains(".en-")
+        || m.contains("english")
+        || m == "parakeet-tdt-0.6b-v2"
+        || m == "parakeet-tdt_ctc-110m"
 }
 
 /// Returns a human-friendly display name for the language code.

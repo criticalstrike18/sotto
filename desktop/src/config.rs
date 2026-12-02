@@ -137,10 +137,18 @@ pub struct AppConfig {
     #[serde(default)]
     pub trigger_mode: i32,
 
-    // Active transcription provider ("groq" | "gemini"). API keys themselves
+    // Active transcription provider ("groq" | "gemini" | "local"). API keys themselves
     // live in the SQLite provider store (see db::providers), never here.
     #[serde(default = "default_provider")]
     pub active_provider: String,
+
+    // Local ONNX / TensorRT-RTX STT selection
+    #[serde(default = "default_local_company")]
+    pub local_company: String,
+    #[serde(default)]
+    pub local_model_id: String,
+    #[serde(default)]
+    pub local_precision: String,
 
     /// Audio capture strategy. Missing from older configs -> new bridge mode.
     #[serde(default)]
@@ -194,6 +202,10 @@ pub struct AppConfig {
     pub post_process_llm_model: String,
     #[serde(default)]
     pub post_process_style: i32,
+
+    // Local telemetry & validation dataset capture (staging opt-in via `local-telemetry` feature)
+    #[serde(default = "default_telemetry_enabled")]
+    pub telemetry_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -217,6 +229,9 @@ impl Default for AppConfig {
             migrated_v2: true,
             mouse_trigger: 0,
             active_provider: default_provider(),
+            local_company: default_local_company(),
+            local_model_id: String::new(),
+            local_precision: String::new(),
             capture_mode: CaptureMode::default(),
             chimes_enabled: true,
             media_pause_enabled: true,
@@ -233,8 +248,65 @@ impl Default for AppConfig {
             post_process_llm_provider: default_llm_provider(),
             post_process_llm_model: default_llm_model(),
             post_process_style: 0,
+            telemetry_enabled: default_telemetry_enabled(),
         }
     }
+}
+
+fn non_empty_env(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn resolve_app_data_dir_from(
+    target_os: &str,
+    appdata: Option<&str>,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    match target_os {
+        "windows" => {
+            if let Some(dir) = non_empty_env(appdata) {
+                return Path::new(dir).join("Sotto");
+            }
+            if let Some(h) = non_empty_env(home) {
+                return Path::new(h).join("AppData").join("Roaming").join("Sotto");
+            }
+            PathBuf::from("Sotto")
+        }
+        "macos" => {
+            if let Some(h) = non_empty_env(home) {
+                return Path::new(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Sotto");
+            }
+            PathBuf::from("Sotto")
+        }
+        _ => {
+            if let Some(xdg) = non_empty_env(xdg_data_home) {
+                return Path::new(xdg).join("Sotto");
+            }
+            if let Some(h) = non_empty_env(home) {
+                return Path::new(h).join(".local").join("share").join("Sotto");
+            }
+            PathBuf::from("Sotto")
+        }
+    }
+}
+
+/// Returns the per-user persistent application data directory for Sotto across
+/// Windows (`%APPDATA%\Sotto`), macOS (`~/Library/Application Support/Sotto`),
+/// and Linux (`$XDG_DATA_HOME/Sotto` or `~/.local/share/Sotto`).
+pub fn sotto_app_data_dir() -> PathBuf {
+    let appdata = std::env::var("APPDATA").ok();
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_app_data_dir_from(
+        std::env::consts::OS,
+        appdata.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+    )
 }
 
 impl AppConfig {
@@ -304,8 +376,7 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-        let dir = Path::new(&appdata).join("Sotto");
+        let dir = sotto_app_data_dir();
         let _ = fs::create_dir_all(&dir);
         dir.join("config.json")
     }
@@ -408,4 +479,61 @@ mod tests {
         assert!(!decoded.chimes_enabled);
         assert!(!decoded.media_pause_enabled);
     }
+
+    #[test]
+    fn local_model_fields_default_cleanly_for_legacy_configs() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("local_company");
+        object.remove("local_model_id");
+        object.remove("local_precision");
+
+        let cfg: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(cfg.local_company, "nvidia");
+        assert!(cfg.local_model_id.is_empty());
+        assert!(cfg.local_precision.is_empty());
+        assert_eq!(cfg.telemetry_enabled, cfg!(feature = "local-telemetry"));
+    }
+
+    #[test]
+    fn telemetry_defaults_match_build_feature_for_legacy_configs() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("telemetry_enabled");
+        let cfg: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(cfg.telemetry_enabled, cfg!(feature = "local-telemetry"));
+    }
+
+    #[test]
+    fn sotto_app_data_dir_resolves_standard_paths_per_os() {
+        assert_eq!(
+            resolve_app_data_dir_from("windows", Some(r"C:\Users\alice\AppData\Roaming"), None, None),
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming").join("Sotto")
+        );
+        assert_eq!(
+            resolve_app_data_dir_from("macos", None, Some("/ignored"), Some("/Users/alice")),
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("Sotto")
+        );
+        assert_eq!(
+            resolve_app_data_dir_from("linux", None, Some("/home/alice/.xdg-data"), Some("/home/alice")),
+            PathBuf::from("/home/alice/.xdg-data").join("Sotto")
+        );
+        assert_eq!(
+            resolve_app_data_dir_from("linux", None, Some("   "), Some("/home/alice")),
+            PathBuf::from("/home/alice")
+                .join(".local")
+                .join("share")
+                .join("Sotto")
+        );
+    }
+}
+
+fn default_telemetry_enabled() -> bool {
+    cfg!(feature = "local-telemetry")
+}
+
+fn default_local_company() -> String {
+    "nvidia".to_string()
 }

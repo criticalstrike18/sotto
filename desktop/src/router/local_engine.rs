@@ -1,0 +1,2653 @@
+// Copyright (c) 2026 Sotto
+// Local ONNX Runtime / TensorRT-RTX / CUDA inference engine for NVIDIA NeMo
+// Parakeet TDT & Canary AED speech-to-text models, including 90%->100% warmup
+// pass, automatic GPU->CPU fallback, and 5-minute idle VRAM unloading.
+
+use crate::audio::resample::resample_sinc;
+use crate::router::local_catalog::{
+    find_model, find_precision, normalize_language_code, ExecutionBackend, LocalModelArch,
+    LocalModelSpec, PrecisionTier,
+};
+use crate::router::local_downloader::{
+    artifact_target_path, is_model_downloaded, is_runtime_ready, ort_library_path,
+    resolve_installed_runtime_backend, runtime_dir, shared_models_dir, tensorrt_cache_dir,
+    LocalSetupProgress, SetupProgressCallback, RUNTIME_MANIFEST_VERSION,
+};
+use half::f16;
+use ndarray::{s, Array, Array1, Array2, Array3, ArrayD, ArrayView, Dimension, Ix2, Ix3};
+use ort::environment::Environment;
+use ort::ep;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::{Session, SessionInputValue, SessionOutputs};
+use ort::value::{DynValue, Tensor, TensorElementType};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub const LOCAL_IDLE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
+
+/// Fixed TensorRT-RTX encoder frame buckets (`100` frames/sec via NeMo frontend).
+/// Quantizing `audio_signal`'s time axis to these 5 shapes (while still passing true
+/// `length = feat_len`) stops TensorRT-RTX from compiling and permanently pinning
+/// ~230-300 MB of host Private Commit for every arbitrary recording length, while
+/// keeping padding overhead small around the 20s soft-pause split (`2150`).
+const TRT_ENCODER_FRAME_BUCKETS: &[usize] = &[400, 900, 1500, 2150, 2700];
+
+pub(crate) fn select_trt_frame_bucket(feat_len: usize) -> usize {
+    for &bucket in TRT_ENCODER_FRAME_BUCKETS {
+        if feat_len <= bucket {
+            return bucket;
+        }
+    }
+    if feat_len <= 2800 {
+        2800
+    } else {
+        feat_len
+    }
+}
+
+pub(crate) fn pad_features_to_bucket(
+    features: Array3<f32>,
+    feat_len: usize,
+    bucket_len: usize,
+) -> Array3<f32> {
+    let shape = features.shape();
+    let batch = shape[0];
+    let feat_dim = shape[1];
+    let cur_len = shape[2];
+    if cur_len == bucket_len && feat_len <= bucket_len {
+        return features;
+    }
+    let copy_len = feat_len.min(cur_len).min(bucket_len);
+    let mut padded = Array3::<f32>::zeros((batch, feat_dim, bucket_len));
+    padded
+        .slice_mut(s![.., .., ..copy_len])
+        .assign(&features.slice(s![.., .., ..copy_len]));
+    padded
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalTranscriptionOutput {
+    pub text: String,
+    pub latency_ms: u64,
+    pub backend: ExecutionBackend,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct NeMoConfig {
+    #[serde(default = "default_max_tokens")]
+    max_tokens_per_step: usize,
+    #[serde(default)]
+    features_size: Option<u32>,
+}
+
+fn default_max_tokens() -> usize {
+    10
+}
+
+struct EnvHolder {
+    dll_path: PathBuf,
+    backend_family: ExecutionBackend,
+    env: Arc<Environment>,
+    _preloaded: Vec<libloading::Library>,
+}
+
+static ORT_ENV_STATE: OnceLock<Mutex<Option<EnvHolder>>> = OnceLock::new();
+
+fn ort_env_mutex() -> &'static Mutex<Option<EnvHolder>> {
+    ORT_ENV_STATE.get_or_init(|| Mutex::new(None))
+}
+
+struct LoadedModel {
+    model_id: String,
+    precision: PrecisionTier,
+    backend: ExecutionBackend,
+    arch: LocalModelArch,
+    max_tokens_per_step: usize,
+    preprocessor_path: PathBuf,
+    decoder_path: PathBuf,
+    intra_threads: usize,
+    preprocessor: Option<Session>,
+    encoder: Session,
+    decoder: Option<Session>,
+    cpu_compacted: bool,
+    vocab: Vec<String>,
+    token_to_id: HashMap<String, usize>,
+    blank_id: usize,
+    last_used: Instant,
+}
+
+const GPU_FALLBACK_COOLDOWN: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct EngineInner {
+    loaded: Option<LoadedModel>,
+    last_error: Option<String>,
+    last_warmup_steps: Vec<crate::telemetry::TelemetryStepRecord>,
+    last_inference_steps: Vec<crate::telemetry::TelemetryStepRecord>,
+    gpu_fallback_until: Option<(String, PrecisionTier, Instant)>,
+}
+
+fn should_reload_for_request(
+    loaded: Option<(&str, PrecisionTier, ExecutionBackend)>,
+    requested_model_id: &str,
+    requested_precision: PrecisionTier,
+    requested_backend: ExecutionBackend,
+    cpu_fallback_cooldown_active: bool,
+) -> bool {
+    match loaded {
+        Some((m_id, prec, backend)) => {
+            m_id != requested_model_id
+                || prec != requested_precision
+                || (backend != requested_backend
+                    && !(backend == ExecutionBackend::Cpu && cpu_fallback_cooldown_active))
+        }
+        None => true,
+    }
+}
+
+/// Shared, thread-safe local inference handle held by `Transcriber` and `main.rs`.
+#[derive(Clone, Default)]
+pub struct LocalSttEngine {
+    inner: Arc<Mutex<EngineInner>>,
+    load_lock: Arc<Mutex<()>>,
+}
+
+impl LocalSttEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn take_last_warmup_steps(&self) -> Vec<crate::telemetry::TelemetryStepRecord> {
+        self.inner
+            .lock()
+            .map(|mut g| std::mem::take(&mut g.last_warmup_steps))
+            .unwrap_or_default()
+    }
+
+    pub fn take_last_inference_steps(&self) -> Vec<crate::telemetry::TelemetryStepRecord> {
+        self.inner
+            .lock()
+            .map(|mut g| std::mem::take(&mut g.last_inference_steps))
+            .unwrap_or_default()
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.loaded.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn loaded_summary(&self) -> Option<(String, PrecisionTier, ExecutionBackend)> {
+        self.inner.lock().ok().and_then(|g| {
+            g.loaded
+                .as_ref()
+                .map(|m| (m.model_id.clone(), m.precision, m.backend))
+        })
+    }
+
+    pub fn has_gpu_resident_model(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.loaded.as_ref().map(|m| m.backend != ExecutionBackend::Cpu))
+            .unwrap_or(false)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.inner.lock().ok().and_then(|g| g.last_error.clone())
+    }
+
+    /// Deep-idle compaction (e.g. after 5 minutes): drops lightweight CPU
+    /// preprocessor/decoder sessions & their host ORT arenas while keeping the
+    /// GPU encoder weights warm so subsequent dictation wakes up in milliseconds.
+    pub fn compact_cpu_if_idle(&self, idle_timeout: Duration) -> bool {
+        let (dropped_prep, dropped_dec) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            let Some(loaded) = guard.loaded.as_mut() else {
+                return false;
+            };
+            if loaded.cpu_compacted || loaded.last_used.elapsed() < idle_timeout {
+                return false;
+            }
+            let prep = loaded.preprocessor.take();
+            let dec = loaded.decoder.take();
+            loaded.cpu_compacted = true;
+            if prep.is_none() && dec.is_none() {
+                return false;
+            }
+            (prep, dec)
+        };
+
+        drop(dropped_prep);
+        drop(dropped_dec);
+        crate::trim_working_set();
+        true
+    }
+
+    /// Drops loaded ONNX / TensorRT-RTX sessions from GPU VRAM and RAM once
+    /// `idle_timeout` has elapsed since last transcription or warmup.
+    pub fn unload_if_idle(&self, idle_timeout: Duration) -> bool {
+        let evicted = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            let Some(loaded) = guard.loaded.as_ref() else {
+                return false;
+            };
+            if loaded.last_used.elapsed() < idle_timeout {
+                return false;
+            }
+            guard.loaded.take()
+        };
+        if let Some(evicted) = evicted {
+            println!(
+                "[Local STT] Unloaded {} ({} / {}) after {}s inactivity to free GPU/RAM.",
+                evicted.model_id,
+                evicted.precision.label(),
+                evicted.backend.short_label(),
+                idle_timeout.as_secs()
+            );
+            drop(evicted);
+            crate::trim_working_set();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediately drops any currently loaded local model sessions from GPU VRAM & RAM.
+    pub fn unload_now(&self) -> bool {
+        let evicted = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            guard.loaded.take()
+        };
+        if let Some(m) = evicted {
+            drop(m);
+            crate::trim_working_set();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Initializes ONNX Runtime, loads sessions with optimal EP configuration,
+    /// builds TensorRT-RTX caches if applicable, and executes a real warmup pass
+    /// (progress `90..=100%`), falling back cleanly to CUDA/CPU if a GPU EP fails.
+    pub fn warmup_and_load(
+        &self,
+        model_id: &str,
+        precision: PrecisionTier,
+        requested_backend: ExecutionBackend,
+        progress: Option<SetupProgressCallback>,
+    ) -> Result<ExecutionBackend, String> {
+        let report = |pct: u8, msg: &str| {
+            if let Some(ref cb) = progress {
+                cb(LocalSetupProgress {
+                    percent: pct,
+                    stage: msg.to_string(),
+                    bytes_downloaded: 0,
+                    bytes_total: 0,
+                });
+            }
+        };
+
+        let _load_guard = self
+            .load_lock
+            .lock()
+            .map_err(|_| "Local engine load mutex poisoned".to_string())?;
+        let res = self.warmup_and_load_inner(model_id, precision, requested_backend, &report);
+        if let Err(ref err) = res {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.last_error = Some(err.clone());
+            }
+        }
+        res
+    }
+
+    fn warmup_and_load_inner(
+        &self,
+        model_id: &str,
+        precision: PrecisionTier,
+        requested_backend: ExecutionBackend,
+        report: &dyn Fn(u8, &str),
+    ) -> Result<ExecutionBackend, String> {
+        let model_spec =
+            find_model(model_id).ok_or_else(|| format!("Unknown local model '{}'", model_id))?;
+        let precision_spec = find_precision(model_spec, precision)
+            .ok_or_else(|| format!("Model '{}' does not define {}", model_id, precision.label()))?;
+
+        if !is_model_downloaded(model_spec, precision) {
+            return Err(format!(
+                "Model weights for {} ({}) are not downloaded yet.",
+                model_spec.display_name,
+                precision.label()
+            ));
+        }
+
+        let resolved_backend = resolve_installed_runtime_backend(requested_backend).ok_or_else(|| {
+            format!(
+                "{} runtime is not installed yet.",
+                requested_backend.short_label()
+            )
+        })?;
+
+        // Fast-path: already warm on the exact requested model, precision, and backend.
+        // Re-hydrate CPU preprocessor/decoder if compacted after prolonged idle (~35ms)
+        // without touching GPU encoder weights.
+        {
+            let mut needs_resume = false;
+            let already_ready = {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return Err("Local engine mutex poisoned".to_string());
+                };
+                match guard.loaded.as_mut() {
+                    Some(m)
+                        if m.model_id == model_spec.id
+                            && m.precision == precision
+                            && m.backend == resolved_backend =>
+                    {
+                        needs_resume = m.preprocessor.is_none() || m.decoder.is_none();
+                        m.last_used = Instant::now();
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if already_ready {
+                if needs_resume {
+                    let (env, _) = ensure_ort_environment(resolved_backend)?;
+                    if let Ok(mut guard) = self.inner.lock() {
+                        if let Some(m) = guard.loaded.as_mut() {
+                            ensure_cpu_sessions_loaded(&env, m)?;
+                        }
+                    }
+                    crate::trim_working_set();
+                }
+                report(
+                    100,
+                    &format!(
+                        "Ready · {} {} ({} warmed)",
+                        model_spec.display_name,
+                        precision.label(),
+                        resolved_backend.short_label()
+                    ),
+                );
+                return Ok(resolved_backend);
+            }
+        }
+
+        let mut trace = crate::telemetry::StepTrace::start(
+            "warmup_begin",
+            Some(serde_json::json!({
+                "model": model_spec.id,
+                "precision": precision.id(),
+                "requested_backend": resolved_backend.short_label(),
+            })),
+        );
+
+        report(91, &format!("Loading {} runtime...", resolved_backend.short_label()));
+        let (env, loaded_runtime_family) = ensure_ort_environment(resolved_backend)?;
+        trace.mark_and_emit(
+            "local_setup_step",
+            "warmup_ort_env_loaded",
+            Some(serde_json::json!({ "runtime_family": loaded_runtime_family.short_label() })),
+        );
+
+        // Release previously loaded model first so VRAM is reclaimed before loading the next one.
+        let evicted_prev = if let Ok(mut guard) = self.inner.lock() {
+            guard.last_error = None;
+            guard.loaded.take()
+        } else {
+            None
+        };
+        if let Some(prev) = evicted_prev {
+            drop(prev);
+            crate::trim_working_set();
+        }
+
+        let preprocessor_path = shared_models_dir().join(model_spec.preprocessor_filename);
+        let encoder_path = artifact_target_path(
+            model_spec,
+            precision,
+            precision_spec
+                .artifacts
+                .iter()
+                .find(|a| a.filename == precision_spec.encoder_filename)
+                .ok_or_else(|| "Encoder artifact missing from catalog".to_string())?,
+        );
+        let decoder_path = artifact_target_path(
+            model_spec,
+            precision,
+            precision_spec
+                .artifacts
+                .iter()
+                .find(|a| a.filename == precision_spec.decoder_filename)
+                .ok_or_else(|| "Decoder artifact missing from catalog".to_string())?,
+        );
+        let model_root = crate::router::local_downloader::model_dir(model_spec.id, precision);
+        let vocab_path = model_root.join("vocab.txt");
+        let config_path = model_root.join("config.json");
+
+        let (vocab, token_to_id, blank_id) = load_vocab_txt(&vocab_path)?;
+        let nemo_cfg = fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<NeMoConfig>(&raw).ok());
+        let features_size = nemo_cfg
+            .as_ref()
+            .and_then(|c| c.features_size)
+            .unwrap_or(model_spec.features_size);
+        let max_tokens_per_step = nemo_cfg
+            .as_ref()
+            .map(|c| c.max_tokens_per_step.clamp(1, 20))
+            .unwrap_or(10);
+
+        let intra_threads = cpu_intra_threads();
+        let candidates = backend_fallback_candidates(
+            resolved_backend,
+            loaded_runtime_family,
+            is_runtime_ready(ExecutionBackend::Cuda),
+        );
+
+        let warmup_samples = vec![0.0_f32; 24_000]; // 1.5s @ 16 kHz
+        let mut last_attempt_err: Option<String> = None;
+
+        for (idx, candidate_backend) in candidates.iter().copied().enumerate() {
+            report(92, "Initializing acoustic feature extractor...");
+            let preprocessor =
+                match build_cpu_session(&env, &preprocessor_path, intra_threads.min(4), false, false)
+                {
+                    Ok(sess) => sess,
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed loading preprocessor ({:?}) on {}/{}: {}",
+                            preprocessor_path,
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            e
+                        ));
+                    }
+                };
+            trace.mark_and_emit(
+                "local_setup_step",
+                "warmup_preprocessor_loaded",
+                Some(serde_json::json!({ "backend": "CPU" })),
+            );
+
+            let stage_msg = if idx == 0 {
+                match candidate_backend {
+                    ExecutionBackend::TensorRtRtx => {
+                        "Compiling TensorRT-RTX engine (first setup only)..."
+                    }
+                    ExecutionBackend::Cuda => "Initializing CUDA encoder kernels...",
+                    ExecutionBackend::Cpu => "Optimizing CPU encoder graph...",
+                }
+            } else {
+                "Falling back to CPU execution engine..."
+            };
+            report(94, stage_msg);
+
+            let encoder = match build_encoder_session_exact(
+                &env,
+                &encoder_path,
+                model_spec,
+                precision,
+                features_size,
+                candidate_backend,
+                intra_threads,
+            ) {
+                Ok(sess) => sess,
+                Err(e) => {
+                    eprintln!(
+                        "[Local STT] {} encoder init failed on {}/{}: {}",
+                        candidate_backend.short_label(),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                        e
+                    );
+                    last_attempt_err = Some(e);
+                    continue;
+                }
+            };
+            trace.mark_and_emit(
+                "local_setup_step",
+                "warmup_encoder_loaded",
+                Some(serde_json::json!({ "backend": candidate_backend.short_label() })),
+            );
+
+            report(96, "Initializing sequence decoder...");
+            let decoder = match build_decoder_session_exact(
+                &env,
+                &decoder_path,
+                candidate_backend,
+                intra_threads,
+            ) {
+                Ok(sess) => sess,
+                Err(e) => {
+                    eprintln!(
+                        "[Local STT] {} decoder init failed: {}",
+                        candidate_backend.short_label(),
+                        e
+                    );
+                    last_attempt_err = Some(e);
+                    continue;
+                }
+            };
+            trace.mark_and_emit(
+                "local_setup_step",
+                "warmup_decoder_loaded",
+                Some(serde_json::json!({ "backend": candidate_backend.short_label() })),
+            );
+
+            let mut loaded = LoadedModel {
+                model_id: model_spec.id.to_string(),
+                precision,
+                backend: candidate_backend,
+                arch: model_spec.arch,
+                max_tokens_per_step,
+                preprocessor_path: preprocessor_path.clone(),
+                decoder_path: decoder_path.clone(),
+                intra_threads,
+                preprocessor: Some(preprocessor),
+                encoder,
+                decoder: Some(decoder),
+                cpu_compacted: false,
+                vocab: vocab.clone(),
+                token_to_id: token_to_id.clone(),
+                blank_id,
+                last_used: Instant::now(),
+            };
+
+            report(98, "Running warmup inference pass...");
+            match run_inference_on_loaded(
+                &mut loaded,
+                &warmup_samples,
+                "en",
+                Some(&mut trace),
+                "warmup",
+            ) {
+                Ok(_) => {
+                    loaded.last_used = Instant::now();
+                    if idx > 0 {
+                        crate::telemetry::record_event(
+                            "local_backend_fallback",
+                            serde_json::json!({
+                                "model": model_spec.id,
+                                "precision": precision.id(),
+                                "requested": resolved_backend.short_label(),
+                                "active": candidate_backend.short_label(),
+                                "reason": last_attempt_err,
+                            }),
+                        );
+                    }
+                    let pass_rec = trace.mark_and_emit(
+                        "local_setup_step",
+                        "warmup_inference_done",
+                        Some(serde_json::json!({ "backend": candidate_backend.short_label() })),
+                    );
+                    let _ = pass_rec;
+                    if let Ok(mut guard) = self.inner.lock() {
+                        guard.loaded = Some(loaded);
+                        guard.last_error = None;
+                        if candidate_backend == ExecutionBackend::Cpu && idx > 0 {
+                            guard.gpu_fallback_until = Some((
+                                model_spec.id.to_string(),
+                                precision,
+                                Instant::now() + GPU_FALLBACK_COOLDOWN,
+                            ));
+                        } else if candidate_backend != ExecutionBackend::Cpu {
+                            guard.gpu_fallback_until = None;
+                        }
+                    }
+                    // Trim temporary ONNX parser / TRT engine builder working-set pages immediately.
+                    crate::trim_working_set();
+                    trace.mark_and_emit(
+                        "local_setup_step",
+                        "warmup_post_load_trimmed",
+                        Some(serde_json::json!({
+                            "model": model_spec.id,
+                            "precision": precision.id(),
+                            "backend": candidate_backend.short_label(),
+                        })),
+                    );
+                    let (warmup_steps, _) = trace.into_steps_and_summary();
+                    if let Ok(mut guard) = self.inner.lock() {
+                        guard.last_warmup_steps = warmup_steps;
+                    }
+                    report(
+                        100,
+                        &format!(
+                            "Ready · {} {} ({} warmed)",
+                            model_spec.display_name,
+                            precision.label(),
+                            candidate_backend.short_label()
+                        ),
+                    );
+                    return Ok(candidate_backend);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[Local STT] {} warmup inference failed: {}",
+                        candidate_backend.short_label(),
+                        e
+                    );
+                    last_attempt_err = Some(format!(
+                        "{} warmup failed ({}): {}",
+                        candidate_backend.short_label(),
+                        model_spec.id,
+                        e
+                    ));
+                }
+            }
+        }
+
+        Err(last_attempt_err.unwrap_or_else(|| {
+            format!(
+                "Failed loading {} {} on {}/{}. Try Delete and re-download if weights are corrupted.",
+                model_spec.display_name,
+                precision.label(),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        }))
+    }
+
+    /// Transcribes mono/multi-channel PCM16 WAV bytes locally (auto-resampling to 16 kHz if needed).
+    pub fn transcribe_wav(
+        &self,
+        wav_bytes: &[u8],
+        model_id: &str,
+        precision: PrecisionTier,
+        backend: ExecutionBackend,
+        language: &str,
+    ) -> Result<LocalTranscriptionOutput, String> {
+        let mut trace = crate::telemetry::StepTrace::start(
+            "local_wav_decode_start",
+            Some(serde_json::json!({ "wav_bytes": wav_bytes.len() })),
+        );
+        let samples = decode_wav_to_f32_16k_mono(wav_bytes)?;
+        trace.mark(
+            "local_wav_decoded",
+            Some(serde_json::json!({
+                "samples_16k": samples.len(),
+                "audio_ms": (samples.len() as u64 * 1000) / 16_000,
+            })),
+        );
+        self.transcribe_samples_internal(&samples, model_id, precision, backend, language, Some(trace))
+    }
+
+    /// Transcribes mono 16 kHz normalized f32 samples (`[-1.0, 1.0]`) locally,
+    /// automatically falling back to CPU EP if a GPU session fails mid-run.
+    pub fn transcribe_samples(
+        &self,
+        samples: &[f32],
+        model_id: &str,
+        precision: PrecisionTier,
+        requested_backend: ExecutionBackend,
+        language: &str,
+    ) -> Result<LocalTranscriptionOutput, String> {
+        self.transcribe_samples_internal(samples, model_id, precision, requested_backend, language, None)
+    }
+
+    fn transcribe_samples_internal(
+        &self,
+        samples: &[f32],
+        model_id: &str,
+        precision: PrecisionTier,
+        requested_backend: ExecutionBackend,
+        language: &str,
+        trace_opt: Option<crate::telemetry::StepTrace>,
+    ) -> Result<LocalTranscriptionOutput, String> {
+        let start = Instant::now();
+        let mut trace = trace_opt.unwrap_or_else(|| {
+            crate::telemetry::StepTrace::start(
+                "local_samples_ready",
+                Some(serde_json::json!({ "samples_16k": samples.len() })),
+            )
+        });
+
+        let needs_load = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "Local engine mutex poisoned".to_string())?;
+            let cooldown_active = guard
+                .gpu_fallback_until
+                .as_ref()
+                .map(|(m, p, until)| m == model_id && *p == precision && Instant::now() < *until)
+                .unwrap_or(false);
+            if !cooldown_active {
+                guard.gpu_fallback_until = None;
+            }
+            let loaded_key = guard
+                .loaded
+                .as_ref()
+                .map(|m| (m.model_id.as_str(), m.precision, m.backend));
+            should_reload_for_request(
+                loaded_key,
+                model_id,
+                precision,
+                requested_backend,
+                cooldown_active,
+            )
+        };
+
+        if needs_load {
+            self.warmup_and_load(model_id, precision, requested_backend, None)?;
+            for step in self.take_last_warmup_steps() {
+                trace.push_rebased(step);
+            }
+        }
+
+        let attempt = self.run_chunks_locked(samples, language, &mut trace);
+        let (combined_parts, active_backend) = match attempt {
+            Ok(out) => out,
+            Err((err, was_gpu)) if was_gpu => {
+                eprintln!(
+                    "[Local STT] Runtime inference failed on GPU ({}); reloading on CPU for seamless recovery...",
+                    err
+                );
+                crate::telemetry::record_event(
+                    "local_runtime_fallback",
+                    serde_json::json!({
+                        "model": model_id,
+                        "precision": precision.id(),
+                        "error": err,
+                    }),
+                );
+                trace.mark("local_gpu_fallback_triggered", Some(serde_json::json!({ "error": err })));
+                self.unload_now();
+                self.warmup_and_load(model_id, precision, ExecutionBackend::Cpu, None)?;
+                if let Ok(mut g) = self.inner.lock() {
+                    g.gpu_fallback_until = Some((
+                        model_id.to_string(),
+                        precision,
+                        Instant::now() + GPU_FALLBACK_COOLDOWN,
+                    ));
+                }
+                for step in self.take_last_warmup_steps() {
+                    trace.push_rebased(step);
+                }
+                self.run_chunks_locked(samples, language, &mut trace)
+                    .map_err(|(e, _)| {
+                        let (steps, _) = trace.clone().into_steps_and_summary();
+                        if let Ok(mut g) = self.inner.lock() {
+                            g.last_error = Some(e.clone());
+                            g.last_inference_steps = steps;
+                        }
+                        e
+                    })?
+            }
+            Err((e, _)) => {
+                let (steps, _) = trace.into_steps_and_summary();
+                if let Ok(mut g) = self.inner.lock() {
+                    g.last_error = Some(e.clone());
+                    g.last_inference_steps = steps;
+                }
+                return Err(e);
+            }
+        };
+
+        let (steps, _) = trace.into_steps_and_summary();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_inference_steps = steps;
+        }
+
+        Ok(LocalTranscriptionOutput {
+            text: combined_parts.join(" "),
+            latency_ms: start.elapsed().as_millis() as u64,
+            backend: active_backend,
+        })
+    }
+
+    fn run_chunks_locked(
+        &self,
+        samples: &[f32],
+        language: &str,
+        trace: &mut crate::telemetry::StepTrace,
+    ) -> Result<(Vec<String>, ExecutionBackend), (String, bool)> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ("Local engine mutex poisoned".to_string(), false))?;
+        let loaded = guard
+            .loaded
+            .as_mut()
+            .ok_or_else(|| ("Local model failed to stay loaded".to_string(), false))?;
+        let was_gpu = loaded.backend != ExecutionBackend::Cpu;
+
+        if loaded.preprocessor.is_none() || loaded.decoder.is_none() {
+            let (env, _) = ensure_ort_environment(loaded.backend).map_err(|e| (e, false))?;
+            ensure_cpu_sessions_loaded(&env, loaded).map_err(|e| (e, false))?;
+            trace.mark("local_cpu_resumed", None);
+        }
+
+        // Keep inference chunks <= 26s so TensorRT-RTX max_shapes (2800 frames = 28s) stays tight.
+        // Split at natural speech pauses between 20s and 26s (matching LongFormSession) instead of
+        // cutting mid-word at fixed 26.00s offsets.
+        const MAX_CHUNK_SAMPLES: usize = 16_000 * 26;
+        let chunks = split_samples_pause_aware(samples, MAX_CHUNK_SAMPLES);
+        let total_chunks = chunks.len();
+        let mut combined_parts = Vec::new();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            if chunk.len() < 400 {
+                continue;
+            }
+            let prefix = if total_chunks <= 1 {
+                "local".to_string()
+            } else {
+                format!("local_seg{}", idx + 1)
+            };
+            let part = run_inference_on_loaded(loaded, chunk, language, Some(trace), &prefix)
+                .map_err(|e| (e, was_gpu))?;
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                combined_parts.push(trimmed.to_string());
+            }
+            if total_chunks > 1 {
+                crate::trim_working_set();
+            }
+        }
+        loaded.last_used = Instant::now();
+        Ok((combined_parts, loaded.backend))
+    }
+}
+
+fn split_samples_pause_aware(samples: &[f32], max_chunk_samples: usize) -> Vec<&[f32]> {
+    if samples.len() <= max_chunk_samples {
+        return vec![samples];
+    }
+    let soft_bytes = crate::audio::chunker::wav_bytes_for_samples(16_000 * 20);
+    let hard_bytes = crate::audio::chunker::wav_bytes_for_samples(max_chunk_samples);
+    let mut chunks = Vec::new();
+    let mut offset = 0usize;
+    while offset < samples.len() {
+        let remaining = &samples[offset..];
+        if remaining.len() <= max_chunk_samples {
+            chunks.push(remaining);
+            break;
+        }
+        let split_len = crate::audio::chunker::plan_chunk_split_f32(
+            remaining,
+            soft_bytes,
+            hard_bytes,
+            crate::audio::chunker::MIN_PAUSE_MS,
+            crate::audio::chunker::RELAXED_PAUSE_MS,
+            10_000,
+        )
+        .map(|p| p.sample_index.min(remaining.len()).max(1))
+        .unwrap_or_else(|| max_chunk_samples.min(remaining.len()));
+        chunks.push(&remaining[..split_len]);
+        offset += split_len;
+    }
+    chunks
+}
+
+pub(crate) fn env_supports_backend(
+    loaded_runtime: ExecutionBackend,
+    requested: ExecutionBackend,
+) -> bool {
+    match loaded_runtime {
+        ExecutionBackend::TensorRtRtx => {
+            matches!(requested, ExecutionBackend::TensorRtRtx | ExecutionBackend::Cpu)
+        }
+        ExecutionBackend::Cuda => matches!(requested, ExecutionBackend::Cuda | ExecutionBackend::Cpu),
+        ExecutionBackend::Cpu => requested == ExecutionBackend::Cpu,
+    }
+}
+
+pub(crate) fn backend_fallback_candidates(
+    requested: ExecutionBackend,
+    loaded_runtime: ExecutionBackend,
+    cuda_runtime_installed: bool,
+) -> Vec<ExecutionBackend> {
+    let mut out = Vec::with_capacity(3);
+    if env_supports_backend(loaded_runtime, requested) {
+        out.push(requested);
+    }
+    if requested == ExecutionBackend::TensorRtRtx
+        && cuda_runtime_installed
+        && env_supports_backend(loaded_runtime, ExecutionBackend::Cuda)
+        && !out.contains(&ExecutionBackend::Cuda)
+    {
+        out.push(ExecutionBackend::Cuda);
+    }
+    if !out.contains(&ExecutionBackend::Cpu) {
+        out.push(ExecutionBackend::Cpu);
+    }
+    out
+}
+
+fn cpu_intra_threads() -> usize {
+    let total = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (total / 2).clamp(2, 8)
+}
+
+fn ensure_ort_environment(backend: ExecutionBackend) -> Result<(Arc<Environment>, ExecutionBackend), String> {
+    let custom_lib = std::env::var("SOTTO_ORT_LIBRARY_PATH")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    let dll_path = custom_lib.unwrap_or_else(|| ort_library_path(backend));
+    let rt_dir = dll_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| runtime_dir(backend));
+
+    if !dll_path.is_file() {
+        return Err(format!("Missing ONNX Runtime library at {:?}", dll_path));
+    }
+
+    let mut guard = ort_env_mutex()
+        .lock()
+        .map_err(|_| "ORT environment mutex poisoned".to_string())?;
+
+    if let Some(holder) = guard.as_ref() {
+        configure_runtime_search_path(&rt_dir);
+        if !env_supports_backend(holder.backend_family, backend) {
+            return Err(format!(
+                "{} runtime is active in this session. Restart Sotto once to activate {} acceleration (loaded: {:?}).",
+                holder.backend_family.short_label(),
+                backend.short_label(),
+                holder.dll_path
+            ));
+        }
+        return Ok((Arc::clone(&holder.env), holder.backend_family));
+    }
+
+    configure_runtime_search_path(&rt_dir);
+    let preloaded = preload_runtime_dependencies(&rt_dir, backend);
+    let builder = ort::init_from(&dll_path)
+        .map_err(|e| format!("Failed loading ONNX Runtime from {:?}: {}", dll_path, e))?;
+    let env = builder
+        .with_name("sotto-local-stt")
+        .with_telemetry(false)
+        .build()
+        .map_err(|e| format!("Failed initializing ONNX Runtime environment: {}", e))?;
+
+    let arc_env = Arc::new(env);
+    *guard = Some(EnvHolder {
+        dll_path,
+        backend_family: backend,
+        env: Arc::clone(&arc_env),
+        _preloaded: preloaded,
+    });
+    Ok((arc_env, backend))
+}
+
+fn configure_runtime_search_path(rt_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+        let wide: Vec<u16> = rt_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = SetDllDirectoryW(wide.as_ptr());
+        }
+        prepend_env_path("PATH", rt_dir, ';');
+    }
+    #[cfg(target_os = "linux")]
+    prepend_env_path("LD_LIBRARY_PATH", rt_dir, ':');
+    #[cfg(target_os = "macos")]
+    prepend_env_path("DYLD_LIBRARY_PATH", rt_dir, ':');
+}
+
+fn prepend_env_path(var: &str, dir: &Path, sep: char) {
+    let dir_str = dir.to_string_lossy();
+    if dir_str.is_empty() {
+        return;
+    }
+    let current = std::env::var(var).unwrap_or_default();
+    if current
+        .split(sep)
+        .any(|entry| !entry.is_empty() && Path::new(entry) == dir)
+    {
+        return;
+    }
+    let updated = if current.is_empty() {
+        dir_str.into_owned()
+    } else {
+        format!("{}{}{}", dir_str, sep, current)
+    };
+    std::env::set_var(var, updated);
+}
+
+fn preload_runtime_dependencies(rt_dir: &Path, backend: ExecutionBackend) -> Vec<libloading::Library> {
+    let mut loaded = Vec::new();
+    if backend == ExecutionBackend::Cpu {
+        return loaded;
+    }
+
+    #[cfg(target_os = "windows")]
+    let ordered_names: &[&str] = &[
+        "cudart64_12.dll",
+        "cublasLt64_12.dll",
+        "cublas64_12.dll",
+        "nvrtc64_120_0.dll",
+        "cufft64_11.dll",
+        "curand64_10.dll",
+        "cudnn64_9.dll",
+        "cudnn_ops64_9.dll",
+        "cudnn_cnn64_9.dll",
+        "cudnn_graph64_9.dll",
+        "cudnn_engines_precompiled64_9.dll",
+        "cudnn_engines_runtime_compiled64_9.dll",
+        "cudnn_heuristic64_9.dll",
+        "cudnn_adv64_9.dll",
+        "tensorrt_rtx_1_2.dll",
+        "tensorrt_onnxparser_rtx_1_2.dll",
+        "onnxruntime_providers_shared.dll",
+    ];
+    #[cfg(target_os = "linux")]
+    let ordered_names: &[&str] = &[
+        "libcudart.so.12",
+        "libcublasLt.so.12",
+        "libcublas.so.12",
+        "libnvrtc.so.12",
+        "libcufft.so.11",
+        "libcurand.so.10",
+        "libcudnn.so.9",
+        "libcudnn_ops.so.9",
+        "libcudnn_cnn.so.9",
+        "libcudnn_graph.so.9",
+        "libcudnn_engines_precompiled.so.9",
+        "libcudnn_engines_runtime_compiled.so.9",
+        "libcudnn_heuristic.so.9",
+        "libcudnn_adv.so.9",
+        "libonnxruntime_providers_shared.so",
+    ];
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let ordered_names: &[&str] = &[];
+
+    let mut loaded_paths: Vec<PathBuf> = Vec::new();
+    for name in ordered_names {
+        let p = rt_dir.join(name);
+        if p.is_file() {
+            if let Some(lib) = open_dep_library(&p) {
+                loaded.push(lib);
+                loaded_paths.push(p);
+            }
+        }
+    }
+
+    // Load any sibling split dependency libs we didn't explicitly name (multi-pass for topo order).
+    if let Ok(entries) = fs::read_dir(rt_dir) {
+        let mut extras: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && !loaded_paths.contains(p))
+            .filter(|p| {
+                let fname = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_ort_core = fname.starts_with("onnxruntime") || fname.starts_with("libonnxruntime");
+                !is_ort_core && (fname.ends_with(".dll") || fname.contains(".so"))
+            })
+            .collect();
+        extras.sort();
+
+        for _pass in 0..2 {
+            let mut next_extras = Vec::new();
+            for p in extras {
+                if let Some(lib) = open_dep_library(&p) {
+                    loaded.push(lib);
+                } else {
+                    next_extras.push(p);
+                }
+            }
+            if next_extras.is_empty() {
+                break;
+            }
+            extras = next_extras;
+        }
+    }
+
+    loaded
+}
+
+fn open_dep_library(path: &Path) -> Option<libloading::Library> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libloading::os::unix::Library::open(
+            Some(path),
+            libloading::os::unix::RTLD_LAZY | libloading::os::unix::RTLD_GLOBAL,
+        )
+        .ok()
+        .map(Into::into)
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        libloading::Library::new(path).ok()
+    }
+}
+
+fn build_cpu_session(
+    env: &Arc<Environment>,
+    model_path: &Path,
+    intra_threads: usize,
+    use_arena: bool,
+    mem_pattern: bool,
+) -> Result<Session, String> {
+    Session::builder(env)
+        .map_err(|e| format!("ORT session builder error: {}", e))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| format!("ORT opt error: {}", e))?
+        .with_memory_pattern(mem_pattern)
+        .map_err(|e| format!("ORT mem pattern error: {}", e))?
+        .with_intra_threads(intra_threads.max(1))
+        .map_err(|e| format!("ORT threads error: {}", e))?
+        .with_execution_providers([ep::CPU::default().with_arena_allocator(use_arena).build()])
+        .map_err(|e| format!("ORT CPU EP error: {}", e))?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("Failed loading {:?}: {}", model_path, e))
+}
+
+const EP_CTX_CACHE_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct EpCtxCacheMeta {
+    schema: u32,
+    ort_version: String,
+    encoder_size: u64,
+    encoder_mtime_ms: u128,
+    #[serde(default)]
+    external_data: Option<(u64, u128)>,
+    min_shapes: String,
+    opt_shapes: String,
+    max_shapes: String,
+    max_workspace: usize,
+}
+
+fn single_file_fingerprint(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ms))
+}
+
+fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn encoder_external_data_fingerprint(encoder_path: &Path) -> Option<(u64, u128)> {
+    single_file_fingerprint(&path_with_suffix(encoder_path, ".data"))
+        .or_else(|| single_file_fingerprint(&path_with_suffix(encoder_path, "_data")))
+}
+
+fn encoder_file_fingerprint(path: &Path) -> Option<(u64, u128)> {
+    single_file_fingerprint(path)
+}
+
+fn has_nonempty_engine_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        let is_engine = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("engine"))
+            .unwrap_or(false);
+        is_engine && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
+    })
+}
+
+fn expected_ep_ctx_meta(
+    encoder_path: &Path,
+    min_shapes: &str,
+    opt_shapes: &str,
+    max_shapes: &str,
+    max_workspace: usize,
+) -> Option<EpCtxCacheMeta> {
+    let (encoder_size, encoder_mtime_ms) = encoder_file_fingerprint(encoder_path)?;
+    let external_data = encoder_external_data_fingerprint(encoder_path);
+    Some(EpCtxCacheMeta {
+        schema: EP_CTX_CACHE_SCHEMA,
+        ort_version: RUNTIME_MANIFEST_VERSION.to_string(),
+        encoder_size,
+        encoder_mtime_ms,
+        external_data,
+        min_shapes: min_shapes.to_string(),
+        opt_shapes: opt_shapes.to_string(),
+        max_shapes: max_shapes.to_string(),
+        max_workspace,
+    })
+}
+
+fn is_valid_ep_ctx_cache(
+    ep_ctx_dir: &Path,
+    ctx_onnx_path: &Path,
+    meta_path: &Path,
+    expected: &EpCtxCacheMeta,
+) -> bool {
+    if !ctx_onnx_path.is_file() || !meta_path.is_file() || !has_nonempty_engine_file(ep_ctx_dir) {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(meta_path) else {
+        return false;
+    };
+    serde_json::from_str::<EpCtxCacheMeta>(&raw)
+        .map(|saved| &saved == expected)
+        .unwrap_or(false)
+}
+
+fn build_nvrtx_ep_dispatch(
+    min_shapes: &str,
+    opt_shapes: &str,
+    max_shapes: &str,
+    max_workspace: usize,
+    cache_dir: &Path,
+) -> ort::ep::ExecutionProviderDispatch {
+    ep::NVRTX::default()
+        .with_device_id(0)
+        .with_profile_min_shapes(min_shapes)
+        .with_profile_opt_shapes(opt_shapes)
+        .with_profile_max_shapes(max_shapes)
+        .with_max_workspace(max_workspace)
+        .with_runtime_cache_path(cache_dir.to_string_lossy())
+        .build()
+        .error_on_failure()
+}
+
+fn build_encoder_session_exact(
+    env: &Arc<Environment>,
+    encoder_path: &Path,
+    model: &LocalModelSpec,
+    precision: PrecisionTier,
+    features_size: u32,
+    backend: ExecutionBackend,
+    intra_threads: usize,
+) -> Result<Session, String> {
+    match backend {
+        ExecutionBackend::TensorRtRtx => {
+            const MAX_WORKSPACE_BYTES: usize = 192 * 1024 * 1024;
+            let cache_dir = tensorrt_cache_dir(model.id, precision);
+            let _ = fs::create_dir_all(&cache_dir);
+
+            let min_shapes = format!("audio_signal:1x{}x1,length:1", features_size);
+            let opt_shapes = format!("audio_signal:1x{}x900,length:1", features_size);
+            let max_shapes = format!("audio_signal:1x{}x2800,length:1", features_size);
+
+            let ep_ctx_dir = cache_dir.join("ep_ctx");
+            let ctx_onnx_path = ep_ctx_dir.join("encoder_ep_ctx.onnx");
+            let meta_path = ep_ctx_dir.join("ep_ctx_meta.json");
+            let expected_meta = expected_ep_ctx_meta(
+                encoder_path,
+                &min_shapes,
+                &opt_shapes,
+                &max_shapes,
+                MAX_WORKSPACE_BYTES,
+            );
+
+            // Fast path: load precompiled external-engine EPContext (~2.7s vs ~27s JIT build,
+            // ~1.4 GB PeakWS vs ~7.4 GB) whenever fingerprint and shape bounds match.
+            if let Some(ref meta) = expected_meta {
+                if is_valid_ep_ctx_cache(&ep_ctx_dir, &ctx_onnx_path, &meta_path, meta) {
+                    let nvrtx_ep = build_nvrtx_ep_dispatch(
+                        &min_shapes,
+                        &opt_shapes,
+                        &max_shapes,
+                        MAX_WORKSPACE_BYTES,
+                        &cache_dir,
+                    );
+                    match Session::builder(env)
+                        .map_err(|e| format!("ORT builder error: {}", e))?
+                        .with_optimization_level(GraphOptimizationLevel::Level3)
+                        .map_err(|e| format!("ORT opt error: {}", e))?
+                        .with_memory_pattern(false)
+                        .map_err(|e| format!("ORT mem pattern error: {}", e))?
+                        .with_execution_providers([nvrtx_ep])
+                        .map_err(|e| format!("TensorRT-RTX EP error: {}", e))?
+                        .commit_from_file(&ctx_onnx_path)
+                    {
+                        Ok(sess) => {
+                            println!(
+                                "[Local STT] Loaded precompiled TensorRT-RTX EPContext ({} / {})",
+                                model.id,
+                                precision.label()
+                            );
+                            return Ok(sess);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[Local STT] Stale TensorRT-RTX EPContext cache ({}); rebuilding cleanly...",
+                                e
+                            );
+                            let _ = fs::remove_dir_all(&ep_ctx_dir);
+                        }
+                    }
+                }
+            }
+
+            // Cache miss: clear partial state and compile external `.engine` EPContext once.
+            if expected_meta.is_some() {
+                let _ = fs::remove_dir_all(&ep_ctx_dir);
+                if fs::create_dir_all(&ep_ctx_dir).is_ok() {
+                    let nvrtx_ep_compile = build_nvrtx_ep_dispatch(
+                        &min_shapes,
+                        &opt_shapes,
+                        &max_shapes,
+                        MAX_WORKSPACE_BYTES,
+                        &cache_dir,
+                    );
+                    let compiled = (|| -> ort::Result<Session> {
+                        Session::builder(env)?
+                            .with_optimization_level(GraphOptimizationLevel::Level3)?
+                            .with_memory_pattern(false)?
+                            .with_config_entry("ep.context_enable", "1")?
+                            .with_config_entry("ep.context_embed_mode", "0")?
+                            .with_config_entry(
+                                "ep.context_file_path",
+                                ctx_onnx_path.to_string_lossy(),
+                            )?
+                            .with_execution_providers([nvrtx_ep_compile])?
+                            .commit_from_file(encoder_path)
+                    })();
+
+                    match compiled {
+                        Ok(sess) => {
+                            if ctx_onnx_path.is_file() && has_nonempty_engine_file(&ep_ctx_dir) {
+                                if let Some(ref meta) = expected_meta {
+                                    if let Ok(json) = serde_json::to_string_pretty(meta) {
+                                        let _ = fs::write(&meta_path, json);
+                                    }
+                                }
+                            } else {
+                                let _ = fs::remove_dir_all(&ep_ctx_dir);
+                            }
+                            return Ok(sess);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[Local STT] TensorRT-RTX EPContext export skipped ({}); falling back to standard load.",
+                                e
+                            );
+                            let _ = fs::remove_dir_all(&ep_ctx_dir);
+                        }
+                    }
+                }
+            }
+
+            let nvrtx_ep = build_nvrtx_ep_dispatch(
+                &min_shapes,
+                &opt_shapes,
+                &max_shapes,
+                MAX_WORKSPACE_BYTES,
+                &cache_dir,
+            );
+
+            Session::builder(env)
+                .map_err(|e| format!("ORT builder error: {}", e))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| format!("ORT opt error: {}", e))?
+                .with_memory_pattern(false)
+                .map_err(|e| format!("ORT mem pattern error: {}", e))?
+                .with_execution_providers([nvrtx_ep])
+                .map_err(|e| format!("TensorRT-RTX EP error: {}", e))?
+                .commit_from_file(encoder_path)
+                .map_err(|e| format!("TensorRT-RTX encoder load error: {}", e))
+        }
+        ExecutionBackend::Cuda => {
+            let cuda_ep = ep::CUDA::default()
+                .with_device_id(0)
+                .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+                .with_conv_max_workspace(false)
+                .with_tf32(true)
+                .build()
+                .error_on_failure();
+
+            Session::builder(env)
+                .map_err(|e| format!("ORT builder error: {}", e))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| format!("ORT opt error: {}", e))?
+                .with_memory_pattern(false)
+                .map_err(|e| format!("ORT mem pattern error: {}", e))?
+                .with_execution_providers([cuda_ep])
+                .map_err(|e| format!("CUDA EP error: {}", e))?
+                .commit_from_file(encoder_path)
+                .map_err(|e| format!("CUDA encoder load error: {}", e))
+        }
+        ExecutionBackend::Cpu => build_cpu_session(env, encoder_path, intra_threads, false, false),
+    }
+}
+
+fn build_decoder_session_exact(
+    env: &Arc<Environment>,
+    decoder_path: &Path,
+    backend: ExecutionBackend,
+    intra_threads: usize,
+) -> Result<Session, String> {
+    if backend == ExecutionBackend::Cuda {
+        let cuda_ep = ep::CUDA::default()
+            .with_device_id(0)
+            .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+            .build();
+        if let Ok(sess) = (|| -> ort::Result<Session> {
+            let b = Session::builder(env)?;
+            let b = b.with_optimization_level(GraphOptimizationLevel::Level3)?;
+            let mut b = b.with_execution_providers([
+                cuda_ep,
+                ep::CPU::default().with_arena_allocator(true).build(),
+            ])?;
+            b.commit_from_file(decoder_path)
+        })() {
+            return Ok(sess);
+        }
+    }
+
+    build_cpu_session(env, decoder_path, intra_threads.min(4), true, true)
+}
+
+fn session_input_element_type(session: &Session, input_name: &str) -> Option<TensorElementType> {
+    session
+        .inputs()
+        .iter()
+        .find(|o| o.name() == input_name)
+        .and_then(|o| o.dtype().tensor_type())
+}
+
+fn make_int_1d_input(
+    session: &Session,
+    input_name: &str,
+    values: &[i64],
+) -> Result<SessionInputValue<'static>, String> {
+    let dtype = session_input_element_type(session, input_name).unwrap_or(TensorElementType::Int64);
+    match dtype {
+        TensorElementType::Int32 => {
+            let v: Vec<i32> = values.iter().map(|&x| x as i32).collect();
+            let arr = Array1::from_vec(v);
+            Ok(Tensor::from_array(arr).map_err(|e| e.to_string())?.into())
+        }
+        _ => {
+            let arr = Array1::from_vec(values.to_vec());
+            Ok(Tensor::from_array(arr).map_err(|e| e.to_string())?.into())
+        }
+    }
+}
+
+fn make_int_2d_input(
+    session: &Session,
+    input_name: &str,
+    arr: &Array2<i64>,
+) -> Result<SessionInputValue<'static>, String> {
+    let dtype = session_input_element_type(session, input_name).unwrap_or(TensorElementType::Int64);
+    match dtype {
+        TensorElementType::Int32 => {
+            let cast = arr.mapv(|v| v as i32);
+            Ok(Tensor::from_array(cast).map_err(|e| e.to_string())?.into())
+        }
+        TensorElementType::Bool => {
+            let cast = arr.mapv(|v| v != 0);
+            Ok(Tensor::from_array(cast).map_err(|e| e.to_string())?.into())
+        }
+        _ => {
+            let cloned = arr.to_owned();
+            Ok(Tensor::from_array(cloned).map_err(|e| e.to_string())?.into())
+        }
+    }
+}
+
+fn make_float_input<D: Dimension + 'static>(
+    session: &Session,
+    input_name: &str,
+    arr: ArrayView<'_, f32, D>,
+) -> Result<SessionInputValue<'static>, String> {
+    let dtype = session_input_element_type(session, input_name).unwrap_or(TensorElementType::Float32);
+    match dtype {
+        TensorElementType::Float16 => {
+            let shape = arr.raw_dim();
+            let data: Vec<f16> = arr.iter().copied().map(f16::from_f32).collect();
+            let owned = Array::from_shape_vec(shape, data).map_err(|e| e.to_string())?;
+            Ok(Tensor::from_array(owned).map_err(|e| e.to_string())?.into())
+        }
+        _ => {
+            let owned = arr.to_owned();
+            Ok(Tensor::from_array(owned).map_err(|e| e.to_string())?.into())
+        }
+    }
+}
+
+fn describe_outputs(outs: &SessionOutputs<'_>) -> String {
+    outs.iter()
+        .map(|(k, v)| format!("{}:{:?}", k, v.dtype()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn select_output<'r>(
+    outs: &'r SessionOutputs<'_>,
+    preferred_names: &[&str],
+    fallback_idx: Option<usize>,
+    label: &str,
+) -> Result<&'r DynValue, String> {
+    for name in preferred_names {
+        if let Some(val) = outs.get(name) {
+            return Ok(val);
+        }
+    }
+    if let Some(idx) = fallback_idx {
+        if idx < outs.len() {
+            return Ok(&outs[idx]);
+        }
+    }
+    Err(format!(
+        "Missing ORT output '{}' (available: [{}])",
+        label,
+        describe_outputs(outs)
+    ))
+}
+
+fn is_floating_dyn(val: &DynValue) -> bool {
+    matches!(
+        val.dtype().tensor_type(),
+        Some(TensorElementType::Float32 | TensorElementType::Float16)
+    )
+}
+
+fn select_tdt_state_outputs<'r>(
+    outs: &'r SessionOutputs<'_>,
+    logits_name: &str,
+) -> Result<(&'r DynValue, &'r DynValue), String> {
+    let s1 = outs
+        .get("output_states_1")
+        .or_else(|| outs.get("states_1"))
+        .or_else(|| outs.get("out_states_1"));
+    let s2 = outs
+        .get("output_states_2")
+        .or_else(|| outs.get("states_2"))
+        .or_else(|| outs.get("out_states_2"));
+
+    if let (Some(a), Some(b)) = (s1, s2) {
+        return Ok((a, b));
+    }
+
+    // Fallback: pick the two floating-point tensors other than logits (ignoring prednet_lengths i32).
+    let mut float_states: Vec<&'r DynValue> = Vec::new();
+    for (idx, name) in outs.keys().enumerate() {
+        if name == logits_name {
+            continue;
+        }
+        let val = &outs[idx];
+        if is_floating_dyn(val) {
+            float_states.push(val);
+        }
+    }
+    if float_states.len() >= 2 {
+        return Ok((float_states[0], float_states[1]));
+    }
+
+    Err(format!(
+        "Could not locate TDT LSTM state outputs (available: [{}])",
+        describe_outputs(outs)
+    ))
+}
+
+fn extract_float_array_dyn(val: &DynValue, label: &str) -> Result<ArrayD<f32>, String> {
+    match val.dtype().tensor_type() {
+        Some(TensorElementType::Float32) => val
+            .try_extract_array::<f32>()
+            .map(|v| v.to_owned())
+            .map_err(|e| format!("Failed extracting f32 tensor '{}': {}", label, e)),
+        Some(TensorElementType::Float16) => val
+            .try_extract_array::<f16>()
+            .map(|v| v.mapv(|x| x.to_f32()))
+            .map_err(|e| format!("Failed extracting f16 tensor '{}': {}", label, e)),
+        other => Err(format!(
+            "Unsupported dtype {:?} for float tensor '{}'",
+            other, label
+        )),
+    }
+}
+
+fn extract_float_array_3d(val: &DynValue, label: &str) -> Result<Array3<f32>, String> {
+    let dyn_arr = extract_float_array_dyn(val, label)?;
+    let ndim = dyn_arr.ndim();
+    if ndim == 3 {
+        return dyn_arr
+            .into_dimensionality::<Ix3>()
+            .map_err(|e| format!("3D cast error on '{}': {}", label, e));
+    }
+    if ndim == 4 && dyn_arr.shape()[1] == 1 {
+        let s = dyn_arr.shape().to_vec();
+        return dyn_arr
+            .into_shape_with_order((s[0], s[2], s[3]))
+            .map_err(|e| format!("4D->3D reshape error on '{}': {}", label, e));
+    }
+    Err(format!(
+        "Expected 3D float tensor '{}' but got shape {:?}",
+        label,
+        dyn_arr.shape()
+    ))
+}
+
+fn extract_logits_1d(val: &DynValue, label: &str) -> Result<Vec<f32>, String> {
+    match val.dtype().tensor_type() {
+        Some(TensorElementType::Float32) => val
+            .try_extract_array::<f32>()
+            .map(|a| a.iter().copied().collect())
+            .map_err(|e| format!("Failed extracting f32 logits '{}': {}", label, e)),
+        Some(TensorElementType::Float16) => val
+            .try_extract_array::<f16>()
+            .map(|a| a.iter().copied().map(f16::to_f32).collect())
+            .map_err(|e| format!("Failed extracting f16 logits '{}': {}", label, e)),
+        other => Err(format!(
+            "Unsupported dtype {:?} for logits '{}'",
+            other, label
+        )),
+    }
+}
+
+fn extract_scalar_i64(val: &DynValue, label: &str) -> Result<i64, String> {
+    match val.dtype().tensor_type() {
+        Some(TensorElementType::Int64) => val
+            .try_extract_array::<i64>()
+            .ok()
+            .and_then(|a| a.iter().next().copied()),
+        Some(TensorElementType::Int32) => val
+            .try_extract_array::<i32>()
+            .ok()
+            .and_then(|a| a.iter().next().map(|&v| v as i64)),
+        Some(TensorElementType::Uint64) => val
+            .try_extract_array::<u64>()
+            .ok()
+            .and_then(|a| a.iter().next().map(|&v| v as i64)),
+        Some(TensorElementType::Uint32) => val
+            .try_extract_array::<u32>()
+            .ok()
+            .and_then(|a| a.iter().next().map(|&v| v as i64)),
+        Some(TensorElementType::Float32) => val
+            .try_extract_array::<f32>()
+            .ok()
+            .and_then(|a| a.iter().next().map(|&v| v.round() as i64)),
+        other => {
+            return Err(format!(
+                "Unsupported integer scalar dtype {:?} for '{}'",
+                other, label
+            ));
+        }
+    }
+    .ok_or_else(|| format!("Empty scalar integer tensor '{}'", label))
+}
+
+fn extract_array_i64_2d(val: &DynValue, label: &str) -> Result<Array2<i64>, String> {
+    match val.dtype().tensor_type() {
+        Some(TensorElementType::Int64) => val
+            .try_extract_array::<i64>()
+            .map_err(|e| e.to_string())?
+            .into_dimensionality::<Ix2>()
+            .map(|a| a.to_owned())
+            .map_err(|e| format!("2D cast error on '{}': {}", label, e)),
+        Some(TensorElementType::Int32) => val
+            .try_extract_array::<i32>()
+            .map_err(|e| e.to_string())?
+            .into_dimensionality::<Ix2>()
+            .map(|a| a.mapv(|v| v as i64))
+            .map_err(|e| format!("2D i32 cast error on '{}': {}", label, e)),
+        Some(TensorElementType::Bool) => val
+            .try_extract_array::<bool>()
+            .map_err(|e| e.to_string())?
+            .into_dimensionality::<Ix2>()
+            .map(|a| a.mapv(|v| if v { 1_i64 } else { 0_i64 }))
+            .map_err(|e| format!("2D bool cast error on '{}': {}", label, e)),
+        Some(TensorElementType::Float32) => val
+            .try_extract_array::<f32>()
+            .map_err(|e| e.to_string())?
+            .into_dimensionality::<Ix2>()
+            .map(|a| a.mapv(|v| if v > 0.5 { 1_i64 } else { 0_i64 }))
+            .map_err(|e| format!("2D f32 mask cast error on '{}': {}", label, e)),
+        Some(TensorElementType::Float16) => val
+            .try_extract_array::<f16>()
+            .map_err(|e| e.to_string())?
+            .into_dimensionality::<Ix2>()
+            .map(|a| a.mapv(|v| if v.to_f32() > 0.5 { 1_i64 } else { 0_i64 }))
+            .map_err(|e| format!("2D f16 mask cast error on '{}': {}", label, e)),
+        other => Err(format!(
+            "Unsupported dtype {:?} for mask '{}'",
+            other, label
+        )),
+    }
+}
+
+fn ensure_cpu_sessions_loaded(env: &Arc<Environment>, loaded: &mut LoadedModel) -> Result<(), String> {
+    if loaded.preprocessor.is_none() {
+        let prep = build_cpu_session(
+            env,
+            &loaded.preprocessor_path,
+            loaded.intra_threads.min(4),
+            false,
+            false,
+        )
+        .map_err(|e| format!("Failed resuming preprocessor: {}", e))?;
+        loaded.preprocessor = Some(prep);
+    }
+    if loaded.decoder.is_none() {
+        let dec = build_decoder_session_exact(
+            env,
+            &loaded.decoder_path,
+            loaded.backend,
+            loaded.intra_threads,
+        )
+        .map_err(|e| format!("Failed resuming decoder: {}", e))?;
+        loaded.decoder = Some(dec);
+    }
+    loaded.cpu_compacted = false;
+    Ok(())
+}
+
+fn run_inference_on_loaded(
+    loaded: &mut LoadedModel,
+    samples: &[f32],
+    language: &str,
+    mut trace: Option<&mut crate::telemetry::StepTrace>,
+    step_prefix: &str,
+) -> Result<String, String> {
+    if samples.is_empty() {
+        return Ok(String::new());
+    }
+
+    // 1. Preprocessor (`waveforms: [1, T]`, `waveforms_lens: [1]`)
+    let (features, features_len) = {
+        let preprocessor = loaded
+            .preprocessor
+            .as_mut()
+            .ok_or_else(|| "Preprocessor session missing".to_string())?;
+        let wave_arr = Array2::from_shape_vec((1, samples.len()), samples.to_vec())
+            .map_err(|e| format!("Waveform shape error: {}", e))?;
+        let wave_val = make_float_input(preprocessor, "waveforms", wave_arr.view())?;
+        drop(wave_arr);
+        let lens_val = make_int_1d_input(
+            preprocessor,
+            "waveforms_lens",
+            &[samples.len() as i64],
+        )?;
+
+        let outs = preprocessor
+            .run(ort::inputs![
+                "waveforms" => wave_val,
+                "waveforms_lens" => lens_val,
+            ])
+            .map_err(|e| format!("Preprocessor inference error: {}", e))?;
+
+        let feat_val = select_output(&outs, &["features", "mel_features"], Some(0), "features")?;
+        let flen_val = select_output(
+            &outs,
+            &["features_lens", "length", "features_length"],
+            Some(1),
+            "features_lens",
+        )?;
+        let features = extract_float_array_3d(feat_val, "preprocessor.features")?;
+        let features_len = extract_scalar_i64(flen_val, "preprocessor.features_lens")?;
+        (features, features_len)
+    };
+
+    let feat_len = (features_len.max(1) as usize).min(features.shape()[2]);
+    let mut enc_features = if feat_len == features.shape()[2] {
+        features
+    } else {
+        features.slice(s![.., .., ..feat_len]).to_owned()
+    };
+    let bucket_frames = if loaded.backend == ExecutionBackend::TensorRtRtx {
+        let bucket = select_trt_frame_bucket(feat_len);
+        enc_features = pad_features_to_bucket(enc_features, feat_len, bucket);
+        bucket
+    } else {
+        feat_len
+    };
+
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_preprocessor_done"),
+            Some(serde_json::json!({
+                "feature_frames": feat_len,
+                "bucket_frames": bucket_frames,
+            })),
+        );
+    }
+
+    let subtrace = trace.as_deref_mut();
+    match loaded.arch {
+        LocalModelArch::NemoConformerTdt => decode_tdt(loaded, &enc_features, feat_len, subtrace, step_prefix),
+        LocalModelArch::NemoConformerAed => {
+            decode_canary_aed(loaded, &enc_features, feat_len, language, subtrace, step_prefix)
+        }
+    }
+}
+
+fn decode_tdt(
+    loaded: &mut LoadedModel,
+    features: &Array3<f32>,
+    feat_len: usize,
+    mut trace: Option<&mut crate::telemetry::StepTrace>,
+    step_prefix: &str,
+) -> Result<String, String> {
+    let (mut enc_outputs, enc_len) = {
+        let sig_val = make_float_input(&loaded.encoder, "audio_signal", features.view())?;
+        let len_val = make_int_1d_input(&loaded.encoder, "length", &[feat_len as i64])?;
+
+        let outs = loaded
+            .encoder
+            .run(ort::inputs![
+                "audio_signal" => sig_val,
+                "length" => len_val,
+            ])
+            .map_err(|e| format!("Encoder inference error: {}", e))?;
+
+        let enc_val = select_output(&outs, &["outputs", "encoder_outputs"], Some(0), "encoder.outputs")?;
+        let enc_len_val = select_output(
+            &outs,
+            &["encoded_lengths", "length", "encoder_lengths"],
+            Some(1),
+            "encoder.encoded_lengths",
+        )?;
+        let enc_outputs = extract_float_array_3d(enc_val, "encoder.outputs")?;
+        let enc_len = extract_scalar_i64(enc_len_val, "encoder.encoded_lengths")?;
+        (enc_outputs, enc_len)
+    };
+
+    // Adapt `[1, T_enc, D]` to `[1, D, T_enc]` automatically if an ONNX export swaps axes.
+    let decoder = loaded
+        .decoder
+        .as_mut()
+        .ok_or_else(|| "Decoder session missing".to_string())?;
+
+    if let Some(expected_dim) = inspect_tdt_encoder_channel_dim(decoder) {
+        if enc_outputs.shape()[1] != expected_dim && enc_outputs.shape()[2] == expected_dim {
+            enc_outputs = enc_outputs.permuted_axes([0, 2, 1]).to_owned();
+        }
+    }
+
+    // enc_outputs shape: [1, hidden_dim, T_enc]
+    let total_t = (enc_len.max(0) as usize).min(enc_outputs.shape()[2]);
+    let enc_dim = enc_outputs.shape()[1];
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_encoder_done"),
+            Some(serde_json::json!({
+                "encoder_frames": total_t,
+                "hidden_dim": enc_dim,
+            })),
+        );
+    }
+    if total_t == 0 {
+        return Ok(String::new());
+    }
+
+    let (layers, hidden) = inspect_lstm_state_dims(decoder);
+    let mut state1 = Array3::<f32>::zeros((layers, 1, hidden));
+    let mut state2 = Array3::<f32>::zeros((layers, 1, hidden));
+
+    let vocab_len = loaded.vocab.len();
+    let blank_id = loaded.blank_id;
+    let max_tokens_per_step = loaded.max_tokens_per_step;
+
+    let mut token_ids: Vec<usize> = Vec::new();
+    let mut last_token = blank_id;
+    let mut t = 0usize;
+
+    while t < total_t {
+        let step_slice = enc_outputs.slice(s![0..1, 0..enc_dim, t..t + 1]).to_owned();
+        let mut emitted = 0usize;
+        let mut advance = 1usize;
+
+        while emitted < max_tokens_per_step {
+            let (tok, dur, next_s1, next_s2) = run_tdt_decoder_step(
+                decoder,
+                &step_slice,
+                last_token,
+                &state1,
+                &state2,
+                vocab_len,
+            )?;
+
+            if tok != blank_id {
+                token_ids.push(tok);
+                last_token = tok;
+                state1 = next_s1;
+                state2 = next_s2;
+                emitted += 1;
+            }
+
+            if dur > 0 {
+                advance = dur;
+                break;
+            } else if tok == blank_id {
+                advance = 1;
+                break;
+            }
+        }
+
+        t = t.saturating_add(advance.max(1));
+    }
+
+    let text = detokenize_sentencepiece(&token_ids, &loaded.vocab, blank_id);
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_decoder_done"),
+            Some(serde_json::json!({
+                "tokens": token_ids.len(),
+                "chars": text.chars().count(),
+            })),
+        );
+    }
+    Ok(text)
+}
+
+fn run_tdt_decoder_step(
+    decoder: &mut Session,
+    enc_step: &Array3<f32>,
+    last_token: usize,
+    state1: &Array3<f32>,
+    state2: &Array3<f32>,
+    vocab_len: usize,
+) -> Result<(usize, usize, Array3<f32>, Array3<f32>), String> {
+    let enc_val = make_float_input(decoder, "encoder_outputs", enc_step.view())?;
+    let tgt_arr = Array2::from_elem((1, 1), last_token as i64);
+    let tgt_val = make_int_2d_input(decoder, "targets", &tgt_arr)?;
+    let len_val = make_int_1d_input(decoder, "target_length", &[1_i64])?;
+    let s1_in = make_float_input(decoder, "input_states_1", state1.view())?;
+    let s2_in = make_float_input(decoder, "input_states_2", state2.view())?;
+
+    let outs = decoder
+        .run(ort::inputs![
+            "encoder_outputs" => enc_val,
+            "targets" => tgt_val,
+            "target_length" => len_val,
+            "input_states_1" => s1_in,
+            "input_states_2" => s2_in,
+        ])
+        .map_err(|e| format!("TDT decoder step failed: {}", e))?;
+
+    let (logits_name, logits_val) = ["outputs", "logits", "joint_outputs"]
+        .iter()
+        .find_map(|&n| outs.get(n).map(|v| (n, v)))
+        .or_else(|| {
+            outs.keys()
+                .enumerate()
+                .find(|(idx, _)| is_floating_dyn(&outs[*idx]))
+                .map(|(idx, n)| (n, &outs[idx]))
+        })
+        .ok_or_else(|| {
+            format!(
+                "Missing TDT decoder logits output (available: [{}])",
+                describe_outputs(&outs)
+            )
+        })?;
+
+    let logits = extract_logits_1d(logits_val, logits_name)?;
+    let split_at = vocab_len.min(logits.len());
+    let tok_id = argmax_f32(&logits[..split_at]);
+    let dur = if split_at < logits.len() {
+        argmax_f32(&logits[split_at..])
+    } else {
+        1
+    };
+
+    let (s1_val, s2_val) = select_tdt_state_outputs(&outs, logits_name)?;
+    let s1 = extract_float_array_3d(s1_val, "decoder.output_states_1")?;
+    let s2 = extract_float_array_3d(s2_val, "decoder.output_states_2")?;
+
+    Ok((tok_id, dur, s1, s2))
+}
+
+fn build_canary_prompt_ids(
+    token_to_id: &HashMap<String, usize>,
+    language: &str,
+) -> Result<Vec<i64>, String> {
+    let norm_lang = normalize_language_code(language);
+    let lang_tok = format!("<|{}|>", norm_lang);
+    if !token_to_id.contains_key(&lang_tok) {
+        return Err(format!(
+            "Canary 1B v2 does not support language '{}' (missing prompt token {})",
+            norm_lang, lang_tok
+        ));
+    }
+
+    let prompt_strs = [
+        " ",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|emo:undefined|>",
+        lang_tok.as_str(),
+        lang_tok.as_str(),
+        "<|pnc|>",
+        "<|noitn|>",
+        "<|notimestamp|>",
+        "<|nodiarize|>",
+    ];
+    let mut prompt_ids: Vec<i64> = Vec::with_capacity(prompt_strs.len());
+    for p in prompt_strs {
+        if let Some(&id) = token_to_id.get(p) {
+            prompt_ids.push(id as i64);
+        }
+    }
+    Ok(prompt_ids)
+}
+
+fn decode_canary_aed(
+    loaded: &mut LoadedModel,
+    features: &Array3<f32>,
+    feat_len: usize,
+    language: &str,
+    mut trace: Option<&mut crate::telemetry::StepTrace>,
+    step_prefix: &str,
+) -> Result<String, String> {
+    let prompt_ids = build_canary_prompt_ids(&loaded.token_to_id, language)?;
+    let (enc_embeddings, enc_mask_i64) = {
+        let sig_val = make_float_input(&loaded.encoder, "audio_signal", features.view())?;
+        let len_val = make_int_1d_input(&loaded.encoder, "length", &[feat_len as i64])?;
+
+        let outs = loaded
+            .encoder
+            .run(ort::inputs![
+                "audio_signal" => sig_val,
+                "length" => len_val,
+            ])
+            .map_err(|e| format!("Canary encoder error: {}", e))?;
+
+        let emb_val = select_output(
+            &outs,
+            &["encoder_embeddings", "outputs"],
+            Some(0),
+            "canary.encoder_embeddings",
+        )?;
+        let mask_val = select_output(
+            &outs,
+            &["encoder_mask", "mask"],
+            Some(1),
+            "canary.encoder_mask",
+        )?;
+        let enc_embeddings = extract_float_array_3d(emb_val, "canary.encoder_embeddings")?;
+        let enc_mask_i64 = extract_array_i64_2d(mask_val, "canary.encoder_mask")?;
+        (enc_embeddings, enc_mask_i64)
+    };
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_encoder_done"),
+            Some(serde_json::json!({ "encoder_frames": enc_embeddings.shape().get(1).copied().unwrap_or(0) })),
+        );
+    }
+
+    let eos_id = loaded
+        .token_to_id
+        .get("<|endoftext|>")
+        .copied()
+        .unwrap_or(3);
+
+    let decoder = loaded
+        .decoder
+        .as_mut()
+        .ok_or_else(|| "Decoder session missing".to_string())?;
+    let (mems_layers, mems_dim) = inspect_canary_mems_dims(decoder);
+    let mut decoder_mems = ArrayD::<f32>::zeros(ndarray::IxDyn(&[mems_layers, 1, 0, mems_dim]));
+
+    let mut cur_ids = prompt_ids;
+    let mut generated: Vec<usize> = Vec::new();
+    let max_steps = 384usize;
+
+    for _ in 0..max_steps {
+        let step_len = cur_ids.len();
+        let ids_i64_arr =
+            Array2::from_shape_vec((1, step_len), cur_ids.clone()).map_err(|e| e.to_string())?;
+
+        let ids_val = make_int_2d_input(decoder, "input_ids", &ids_i64_arr)?;
+        let enc_val = make_float_input(
+            decoder,
+            "encoder_embeddings",
+            enc_embeddings.view(),
+        )?;
+        let mask_in = make_int_2d_input(decoder, "encoder_mask", &enc_mask_i64)?;
+        let mems_in = make_float_input(decoder, "decoder_mems", decoder_mems.view())?;
+
+        let outs = decoder
+            .run(ort::inputs![
+                "input_ids" => ids_val,
+                "encoder_embeddings" => enc_val,
+                "encoder_mask" => mask_in,
+                "decoder_mems" => mems_in,
+            ])
+            .map_err(|e| format!("Canary decoder error: {}", e))?;
+
+        let logits_val = select_output(&outs, &["logits", "outputs"], Some(0), "canary.logits")?;
+        let mems_out_val = select_output(
+            &outs,
+            &["decoder_hidden_states", "decoder_mems"],
+            Some(1),
+            "canary.decoder_hidden_states",
+        )?;
+
+        let logits = extract_float_array_3d(logits_val, "canary.logits")?;
+        let seq_pos = logits.shape()[1].saturating_sub(1);
+        let row = logits.slice(s![0, seq_pos, ..]);
+        let next_tok = argmax_f32_iter(row.iter().copied());
+
+        decoder_mems = extract_float_array_dyn(mems_out_val, "canary.decoder_hidden_states")?;
+
+        if next_tok == eos_id {
+            break;
+        }
+        generated.push(next_tok);
+        cur_ids = vec![next_tok as i64];
+    }
+
+    let text = detokenize_sentencepiece(&generated, &loaded.vocab, usize::MAX);
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_decoder_done"),
+            Some(serde_json::json!({
+                "tokens": generated.len(),
+                "chars": text.chars().count(),
+            })),
+        );
+    }
+    Ok(text)
+}
+
+fn inspect_tdt_encoder_channel_dim(decoder: &Session) -> Option<usize> {
+    decoder
+        .inputs()
+        .iter()
+        .find(|o| o.name() == "encoder_outputs")
+        .and_then(|o| o.dtype().tensor_shape())
+        .and_then(|s| s.get(1).copied())
+        .filter(|&d| d > 0)
+        .map(|d| d as usize)
+}
+
+fn inspect_lstm_state_dims(decoder: &Session) -> (usize, usize) {
+    if let Some(outlet) = decoder.inputs().iter().find(|o| o.name() == "input_states_1") {
+        if let Some(shape) = outlet.dtype().tensor_shape() {
+            let layers = shape.first().copied().unwrap_or(2).max(1) as usize;
+            let hidden = shape.get(2).copied().unwrap_or(640).max(1) as usize;
+            return (layers, hidden);
+        }
+    }
+    (2, 640)
+}
+
+fn inspect_canary_mems_dims(decoder: &Session) -> (usize, usize) {
+    if let Some(outlet) = decoder.inputs().iter().find(|o| o.name() == "decoder_mems") {
+        if let Some(shape) = outlet.dtype().tensor_shape() {
+            let layers = shape.first().copied().unwrap_or(10).max(1) as usize;
+            let dim = shape.get(3).copied().unwrap_or(1024).max(1) as usize;
+            return (layers, dim);
+        }
+    }
+    (10, 1024)
+}
+
+fn argmax_f32(slice: &[f32]) -> usize {
+    argmax_f32_iter(slice.iter().copied())
+}
+
+fn argmax_f32_iter<I: Iterator<Item = f32>>(iter: I) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, v) in iter.enumerate() {
+        if v.is_finite() && v > best_val {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+fn load_vocab_txt(path: &Path) -> Result<(Vec<String>, HashMap<String, usize>, usize), String> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("Failed reading vocab {:?}: {}", path, e))?;
+    let mut entries: Vec<(usize, String)> = Vec::new();
+    let mut token_to_id = HashMap::new();
+    let mut blank_id = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((tok, idx_str)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        let Ok(id) = idx_str.trim().parse::<usize>() else {
+            continue;
+        };
+        if tok == "<blk>" {
+            blank_id = Some(id);
+        }
+        token_to_id.insert(tok.to_string(), id);
+        entries.push((id, tok.to_string()));
+    }
+
+    if entries.is_empty() {
+        return Err(format!("Vocab file {:?} is empty or invalid", path));
+    }
+
+    let max_id = entries.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    let mut vocab = vec![String::new(); max_id + 1];
+    for (id, tok) in entries {
+        vocab[id] = tok;
+    }
+    let resolved_blank = blank_id.unwrap_or_else(|| vocab.len().saturating_sub(1));
+    Ok((vocab, token_to_id, resolved_blank))
+}
+
+pub fn detokenize_sentencepiece(token_ids: &[usize], vocab: &[String], blank_id: usize) -> String {
+    let mut raw = String::new();
+    for &id in token_ids {
+        if id == blank_id {
+            continue;
+        }
+        let Some(tok) = vocab.get(id) else {
+            continue;
+        };
+        if tok.is_empty()
+            || tok == "<unk>"
+            || tok == "<blk>"
+            || tok == "<pad>"
+            || (tok.starts_with("<|") && tok.ends_with("|>"))
+        {
+            continue;
+        }
+        for ch in tok.chars() {
+            if ch == '▁' {
+                raw.push(' ');
+            } else {
+                raw.push(ch);
+            }
+        }
+    }
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Decodes PCM16 mono/multi-channel WAV bytes cleanly into `[-1.0, 1.0]`
+/// normalized 16 kHz mono f32 samples (auto-resampling if `sample_rate != 16000`).
+pub fn decode_wav_to_f32_16k_mono(wav_bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return Err("Invalid WAV buffer passed to local STT engine".to_string());
+    }
+
+    let mut pos = 12usize;
+    let mut channels = 1u16;
+    let mut sample_rate = 16_000u32;
+    let mut bits_per_sample = 16u16;
+
+    while pos + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes(
+            wav_bytes[pos + 4..pos + 8]
+                .try_into()
+                .map_err(|_| "Corrupt WAV chunk header".to_string())?,
+        ) as usize;
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(chunk_len).min(wav_bytes.len());
+
+        if chunk_id == b"fmt " && chunk_len >= 16 && data_end >= data_start + 16 {
+            channels = u16::from_le_bytes([wav_bytes[data_start + 2], wav_bytes[data_start + 3]]);
+            sample_rate = u32::from_le_bytes([
+                wav_bytes[data_start + 4],
+                wav_bytes[data_start + 5],
+                wav_bytes[data_start + 6],
+                wav_bytes[data_start + 7],
+            ]);
+            bits_per_sample =
+                u16::from_le_bytes([wav_bytes[data_start + 14], wav_bytes[data_start + 15]]);
+        } else if chunk_id == b"data" {
+            if bits_per_sample != 16 {
+                return Err(format!("Unsupported local STT WAV bit depth: {}", bits_per_sample));
+            }
+            let payload = &wav_bytes[data_start..data_end];
+            let frame_bytes = (channels.max(1) as usize) * 2;
+            let num_frames = payload.len() / frame_bytes;
+            let mut out = Vec::with_capacity(num_frames);
+            for frame in payload.chunks_exact(frame_bytes) {
+                if channels == 1 {
+                    let s = i16::from_le_bytes([frame[0], frame[1]]);
+                    out.push((s as f32) / 32768.0);
+                } else {
+                    let mut sum = 0.0_f32;
+                    for ch in 0..channels as usize {
+                        let off = ch * 2;
+                        sum += i16::from_le_bytes([frame[off], frame[off + 1]]) as f32 / 32768.0;
+                    }
+                    out.push(sum / channels as f32);
+                }
+            }
+            if sample_rate > 0 && sample_rate != 16_000 {
+                return Ok(resample_sinc(&out, sample_rate, 16_000));
+            }
+            return Ok(out);
+        }
+
+        // RIFF chunks are padded to even byte offsets
+        pos = data_start.saturating_add(chunk_len + (chunk_len % 2));
+    }
+
+    Err("WAV stream contains no 'data' chunk".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detokenize_sentencepiece_filters_special_tokens() {
+        let vocab = vec![
+            "<unk>".to_string(),
+            "▁Hello".to_string(),
+            "▁world,".to_string(),
+            "<|endoftext|>".to_string(),
+            "▁from".to_string(),
+            "▁Sotto.".to_string(),
+            "<blk>".to_string(),
+        ];
+        let text = detokenize_sentencepiece(&[6, 1, 2, 0, 3, 4, 5, 6], &vocab, 6);
+        assert_eq!(text, "Hello world, from Sotto.");
+    }
+
+    #[test]
+    fn test_decode_wav_roundtrip() {
+        let wav = crate::audio::wav::encode_pcm16_to_wav(&[0_i16, 16384_i16, -32768_i16], 16_000);
+        let samples = decode_wav_to_f32_16k_mono(&wav).unwrap();
+        assert_eq!(samples.len(), 3);
+        assert!((samples[0] - 0.0).abs() < 1e-6);
+        assert!((samples[1] - 0.5).abs() < 1e-4);
+        assert!((samples[2] - (-1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_decode_wav_resamples_48k_to_16k() {
+        let samples_48k = vec![0_i16; 4800]; // 100 ms @ 48 kHz
+        let wav = crate::audio::wav::encode_pcm16_to_wav(&samples_48k, 48_000);
+        let samples = decode_wav_to_f32_16k_mono(&wav).unwrap();
+        assert_eq!(samples.len(), 1600);
+    }
+
+    #[test]
+    fn test_local_engine_idle_unload_noop_when_empty() {
+        let eng = LocalSttEngine::new();
+        assert!(!eng.unload_if_idle(Duration::ZERO));
+        assert!(!eng.compact_cpu_if_idle(Duration::ZERO));
+        assert!(!eng.has_gpu_resident_model());
+        assert!(!eng.is_loaded());
+    }
+
+    #[test]
+    fn test_ep_ctx_cache_validation_requires_matching_meta_and_engine_file() {
+        let tmp = std::env::temp_dir().join(format!("sotto_ep_ctx_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src = tmp.join("encoder-model.fp16.onnx");
+        fs::write(&src, b"dummy-onnx").unwrap();
+
+        let ep_ctx_dir = tmp.join("ep_ctx");
+        fs::create_dir_all(&ep_ctx_dir).unwrap();
+        let ctx_onnx = ep_ctx_dir.join("encoder_ep_ctx.onnx");
+        let meta_path = ep_ctx_dir.join("ep_ctx_meta.json");
+        let engine_path = ep_ctx_dir.join("model.engine");
+
+        let meta = expected_ep_ctx_meta(&src, "min", "opt", "max", 1024).unwrap();
+        // Incomplete cache (missing files) -> false
+        assert!(!is_valid_ep_ctx_cache(&ep_ctx_dir, &ctx_onnx, &meta_path, &meta));
+
+        fs::write(&ctx_onnx, b"ctx").unwrap();
+        fs::write(&meta_path, serde_json::to_string(&meta).unwrap()).unwrap();
+        // Still missing .engine file -> false
+        assert!(!is_valid_ep_ctx_cache(&ep_ctx_dir, &ctx_onnx, &meta_path, &meta));
+
+        fs::write(&engine_path, b"engine-bytes").unwrap();
+        assert!(is_valid_ep_ctx_cache(&ep_ctx_dir, &ctx_onnx, &meta_path, &meta));
+
+        // Changing shape bounds invalidates cache
+        let mismatched = expected_ep_ctx_meta(&src, "min2", "opt", "max", 1024).unwrap();
+        assert!(!is_valid_ep_ctx_cache(&ep_ctx_dir, &ctx_onnx, &meta_path, &mismatched));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_env_supports_backend_compatibility() {
+        assert!(env_supports_backend(ExecutionBackend::TensorRtRtx, ExecutionBackend::TensorRtRtx));
+        assert!(env_supports_backend(ExecutionBackend::TensorRtRtx, ExecutionBackend::Cpu));
+        assert!(env_supports_backend(ExecutionBackend::Cuda, ExecutionBackend::Cpu));
+        assert!(env_supports_backend(ExecutionBackend::Cpu, ExecutionBackend::Cpu));
+        assert!(!env_supports_backend(ExecutionBackend::Cpu, ExecutionBackend::TensorRtRtx));
+        assert!(!env_supports_backend(ExecutionBackend::Cpu, ExecutionBackend::Cuda));
+    }
+
+    #[test]
+    fn test_backend_fallback_candidates_order() {
+        assert_eq!(
+            backend_fallback_candidates(
+                ExecutionBackend::TensorRtRtx,
+                ExecutionBackend::TensorRtRtx,
+                false
+            ),
+            vec![ExecutionBackend::TensorRtRtx, ExecutionBackend::Cpu]
+        );
+        assert_eq!(
+            backend_fallback_candidates(
+                ExecutionBackend::TensorRtRtx,
+                ExecutionBackend::TensorRtRtx,
+                true
+            ),
+            vec![ExecutionBackend::TensorRtRtx, ExecutionBackend::Cpu]
+        );
+        assert_eq!(
+            backend_fallback_candidates(
+                ExecutionBackend::Cuda,
+                ExecutionBackend::Cuda,
+                true
+            ),
+            vec![ExecutionBackend::Cuda, ExecutionBackend::Cpu]
+        );
+        assert_eq!(
+            backend_fallback_candidates(
+                ExecutionBackend::TensorRtRtx,
+                ExecutionBackend::Cpu,
+                false
+            ),
+            vec![ExecutionBackend::Cpu]
+        );
+    }
+
+    #[test]
+    fn test_trt_frame_bucket_selection_and_padding() {
+        assert_eq!(select_trt_frame_bucket(1), 400);
+        assert_eq!(select_trt_frame_bucket(151), 400);
+        assert_eq!(select_trt_frame_bucket(400), 400);
+        assert_eq!(select_trt_frame_bucket(401), 900);
+        assert_eq!(select_trt_frame_bucket(900), 900);
+        assert_eq!(select_trt_frame_bucket(1500), 1500);
+        assert_eq!(select_trt_frame_bucket(2138), 2150);
+        assert_eq!(select_trt_frame_bucket(2601), 2700);
+        assert_eq!(select_trt_frame_bucket(2750), 2800);
+
+        let arr = Array3::from_shape_fn((1, 4, 3), |(_, c, t)| (c * 10 + t + 1) as f32);
+        let padded = pad_features_to_bucket(arr, 2, 6);
+        assert_eq!(padded.shape(), &[1, 4, 6]);
+        assert_eq!(padded[[0, 1, 0]], 11.0);
+        assert_eq!(padded[[0, 1, 1]], 12.0);
+        assert_eq!(padded[[0, 1, 2]], 0.0);
+        assert_eq!(padded[[0, 1, 5]], 0.0);
+    }
+
+    #[test]
+    fn test_live_installed_local_model_warmup_and_transcribe() {
+        if std::env::var_os("SOTTO_SKIP_LOCAL_STT_SMOKE").is_some() {
+            println!("[LIVE TEST] Skipped via SOTTO_SKIP_LOCAL_STT_SMOKE");
+            return;
+        }
+
+        let (clip, samples_16k, is_eval) = crate::eval_fixtures::load_audio_clip_or_fallback(
+            &["clip_03", "clip_01", "clip_08"],
+            1500,
+            8000,
+            2.0,
+            0.25,
+        );
+        if !is_eval && std::env::var_os("SOTTO_LIVE_TEST_WAV").is_none() {
+            println!(
+                "[LIVE TEST] Skipping live local STT smoke test (no desktop/evals WAV fixtures on disk)"
+            );
+            return;
+        }
+
+        let Some(model_spec) = crate::router::local_catalog::find_model("parakeet-tdt-0.6b-v2") else {
+            println!("[LIVE TEST] Skipping: parakeet-tdt-0.6b-v2 catalog spec missing");
+            return;
+        };
+        let hw = crate::router::hardware::detect_hardware_profile();
+        let ready_precision = [PrecisionTier::Fp16, PrecisionTier::Int8, PrecisionTier::Fp32]
+            .into_iter()
+            .find(|&tier| {
+                crate::router::local_downloader::is_model_and_runtime_ready(
+                    model_spec,
+                    tier,
+                    hw.preferred_backend,
+                )
+            });
+        let Some(precision) = ready_precision else {
+            println!(
+                "[LIVE TEST] Skipping local STT smoke test: model/runtime not installed in %APPDATA%\\Sotto"
+            );
+            return;
+        };
+
+        let eng = LocalSttEngine::new();
+        let backend = eng
+            .warmup_and_load("parakeet-tdt-0.6b-v2", precision, hw.preferred_backend, None)
+            .expect("warmup_and_load must succeed cleanly on installed Parakeet v2");
+        println!(
+            "[LIVE TEST] Warmed up {:?} ({:?}) successfully",
+            precision, backend
+        );
+
+        let wav = if let Ok(wav_path) = std::env::var("SOTTO_LIVE_TEST_WAV") {
+            std::fs::read(&wav_path).expect("test wav readable")
+        } else {
+            let pcm16 = crate::audio::resample::float_to_pcm16(&samples_16k);
+            crate::audio::wav::encode_pcm16_to_wav(&pcm16, 16_000)
+        };
+
+        let out = eng
+            .transcribe_wav(&wav, "parakeet-tdt-0.6b-v2", precision, backend, "en")
+            .expect("transcribe_wav must succeed");
+        println!(
+            "[LIVE TEST] Eval clip={} ({:?}, {}ms): {:?} | expected: {:?}",
+            clip.id,
+            out.backend,
+            out.latency_ms,
+            out.text,
+            clip.best_clean_text()
+        );
+        assert!(
+            !out.text.trim().is_empty(),
+            "live speech WAV should produce non-empty transcript"
+        );
+        if clip.id == "clip_03" && std::env::var_os("SOTTO_LIVE_TEST_WAV").is_none() {
+            let lower = out.text.to_ascii_lowercase();
+            assert!(
+                lower.contains("work"),
+                "expected clip_03 transcript to recognize speech about working, got {:?}",
+                out.text
+            );
+        }
+
+        // Immediately release GPU VRAM and host arenas so concurrent desktop sessions stay unaffected.
+        assert!(eng.unload_if_idle(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_should_reload_for_request_handles_backend_and_cooldown() {
+        assert!(!should_reload_for_request(
+            Some(("parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, ExecutionBackend::TensorRtRtx)),
+            "parakeet-tdt-0.6b-v2",
+            PrecisionTier::Fp16,
+            ExecutionBackend::TensorRtRtx,
+            false,
+        ));
+        // Sticky CPU fallback recovery once cooldown expires: must reload onto GPU.
+        assert!(should_reload_for_request(
+            Some(("parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, ExecutionBackend::Cpu)),
+            "parakeet-tdt-0.6b-v2",
+            PrecisionTier::Fp16,
+            ExecutionBackend::TensorRtRtx,
+            false,
+        ));
+        // Active GPU fallback cooldown avoids retry-looping a failing GPU until cooldown expires.
+        assert!(!should_reload_for_request(
+            Some(("parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, ExecutionBackend::Cpu)),
+            "parakeet-tdt-0.6b-v2",
+            PrecisionTier::Fp16,
+            ExecutionBackend::TensorRtRtx,
+            true,
+        ));
+        assert!(should_reload_for_request(None, "parakeet-tdt-0.6b-v2", PrecisionTier::Fp16, ExecutionBackend::Cpu, false));
+    }
+
+    #[test]
+    fn test_ep_ctx_meta_tracks_external_weights_files() {
+        let dir = std::env::temp_dir().join(format!("sotto_epctx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let enc = dir.join("encoder-model.onnx");
+        let ext = dir.join("encoder-model.onnx.data");
+        fs::write(&enc, b"onnx-header").unwrap();
+        fs::write(&ext, b"weights-v1").unwrap();
+
+        let meta1 = expected_ep_ctx_meta(&enc, "min", "opt", "max", 1024).unwrap();
+        assert_eq!(meta1.external_data.map(|(sz, _)| sz), Some(10));
+
+        fs::write(&ext, b"weights-v2-changed").unwrap();
+        let meta2 = expected_ep_ctx_meta(&enc, "min", "opt", "max", 1024).unwrap();
+        assert_ne!(meta1, meta2, "changing .onnx.data must invalidate EPContext meta");
+
+        let _ = fs::remove_file(&ext);
+        let ext_underscore = dir.join("encoder-model.onnx_data");
+        fs::write(&ext_underscore, b"underscore-weights").unwrap();
+        let meta3 = expected_ep_ctx_meta(&enc, "min", "opt", "max", 1024).unwrap();
+        assert_eq!(meta3.external_data.map(|(sz, _)| sz), Some(18));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_canary_prompt_ids_rejects_unknown_language() {
+        let mut vocab = HashMap::new();
+        vocab.insert("<|startofcontext|>".to_string(), 1usize);
+        vocab.insert("<|startoftranscript|>".to_string(), 2);
+        vocab.insert("<|en|>".to_string(), 10);
+        vocab.insert("<|fr|>".to_string(), 11);
+
+        let en_ids = build_canary_prompt_ids(&vocab, "en").expect("en supported");
+        assert!(en_ids.contains(&10));
+
+        let err = build_canary_prompt_ids(&vocab, "hi").unwrap_err();
+        assert!(err.contains("missing prompt token <|hi|>"));
+
+        let auto_err = build_canary_prompt_ids(&vocab, "auto").unwrap_err();
+        assert!(auto_err.contains("<|auto|>"));
+    }
+}

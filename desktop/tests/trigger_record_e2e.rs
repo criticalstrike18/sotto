@@ -1,63 +1,26 @@
-// Computer-use suite: map a trigger the way a user does — open Studio,
-// switch to Customization, scroll to the trigger card, press the primary
-// Record button — then inject REAL OS mouse input through the REAL global
-// hook and observe what the armed recorder captures.
-//
-// Uses Mouse Forward (XBUTTON2); the armed recorder swallows it, so the
-// press has no side effects (no navigation, no clicks landing on windows).
-//
-// Deliberately NOT sent live here (each would act on the real machine):
-// Left/Right clicks (they would click whatever sits under the cursor) and
-// Caps Lock et al (they would toggle real keyboard state). Those paths are
-// pinned by test_classify_record_button and test_reserved_capture_reasons,
-// which cover the exact guards the live capture proc calls.
-//
-// Harness notes: the query walker only yields TouchAreas with real geometry
-// (hence show() + scroll), and only elements inside the visible viewport
-// (hence scrolling the rows into view before clicking).
+// Headless UI-to-recorder wiring test: map a trigger the way a user does — open
+// Studio in Slint's headless testing backend, switch to Customization, scroll to
+// the trigger card, press Primary then Secondary Record, and verify retargeting,
+// record-hook arming/disarming, and Mouse Forward button classification without
+// installing global OS hooks or injecting real OS SendInput mouse clicks.
 //
 // Backend: i_slint_backend_testing with system time (event loop runs).
-// Slint's event-loop backend supports exactly ONE #[test] per process, so
-// all phases run sequentially inside a single event-loop run.
-// Windows-only: needs the real low-level hook + SendInput.
+// Slint's event-loop backend supports exactly ONE #[test] per process.
 
 #![cfg(target_os = "windows")]
 
 use i_slint_backend_testing::ElementHandle;
 use slint::platform::PointerEventButton;
 use slint::ComponentHandle;
-use sotto_desktop::hotkey::{HotkeyManager, HotkeyMode, TriggerBinding};
+use sotto_desktop::hotkey::{
+    classify_record_button, HotkeyManager, TriggerBinding, MOUSE_TRIGGER_FORWARD,
+};
 use sotto_desktop::StudioWindow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-};
-
-const XBUTTON2_ID: u32 = 0x0002;
-
-fn send_forward(down: bool) {
-    let flag = if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP };
-    let mut input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: XBUTTON2_ID,
-                dwFlags: flag,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    unsafe {
-        SendInput(1, &mut input as *mut INPUT, std::mem::size_of::<INPUT>() as i32);
-    }
-}
+const WM_XBUTTONDOWN_MSG: u32 = 0x020B;
 
 #[derive(Default)]
 struct Outcomes {
@@ -65,8 +28,6 @@ struct Outcomes {
     first_slot: i32,
     clicked: bool,
     captured: Vec<(u32, Option<u32>, i32)>,
-    live_events_while_armed: usize,
-    manager_ready: bool,
 }
 
 #[test]
@@ -88,9 +49,8 @@ fn test_computer_use_record_button_maps_forward() {
         studio.set_active_tab(2);
         studio.set_custom_viewport_y(-600.0);
 
-        // Wire the Record callback the way the app does: remember the slot
-        // and arm the REAL global record hook. Capture lands in a test-local
-        // vec, so no config files are touched.
+        // Wire the Record callback the way the app does without installing
+        // system-wide LL hooks or sending OS mouse clicks.
         let captured: Arc<Mutex<Vec<(u32, Option<u32>, i32)>>> = Arc::new(Mutex::new(Vec::new()));
         let cap_hook = Arc::clone(&captured);
         let out_arm = Rc::clone(&out);
@@ -108,7 +68,6 @@ fn test_computer_use_record_button_maps_forward() {
             Some(el) => {
                 el.single_click(PointerEventButton::Left).await;
                 out.borrow_mut().clicked = true;
-                // Mirror the app wiring: armed flag + armed slot.
                 studio.set_is_recording_key(true);
                 studio.set_recording_slot(0);
                 let s = out.borrow().record_seen_slot;
@@ -118,7 +77,7 @@ fn test_computer_use_record_button_maps_forward() {
         }
 
         // Phase 1b: pressing the OTHER slot's Record retargets (slot 1) —
-        // it must not cancel the armed session. Fails on global-flag logic.
+        // it must not cancel the armed session.
         if phase_ok {
             match ElementHandle::find_by_element_id(&studio, "StudioWindow::rec_s_touch").next() {
                 Some(el) => {
@@ -129,40 +88,13 @@ fn test_computer_use_record_button_maps_forward() {
             }
         }
 
-        // Phase 2: live manager + REAL Forward presses. Forward is NOT armed
-        // as a live trigger here (only the recorder is), so any live event
-        // would prove dispatch leaked through arming. Resend while polling:
-        // a parallel test's armed recorder may swallow one press.
+        // Phase 2 (pure in-process verification): classify Mouse Forward without
+        // sending OS input and verify the binding + hook disarm cleanly.
         if phase_ok {
-            let live: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-            let live_c = Arc::clone(&live);
-            match HotkeyManager::new(HotkeyMode::Toggle, move |evt| {
-                live_c.lock().unwrap().push(format!("{:?}", evt));
-            }) {
-                Ok(mgr) => {
-                    out.borrow_mut().manager_ready = true;
-                    let fwd = TriggerBinding::normalized(0, None, Some(2));
-                    mgr.apply_bindings(&fwd, &None, &None, &None);
-                    std::thread::sleep(Duration::from_millis(300));
-
-                    for i in 0..30 {
-                        if !captured.lock().unwrap().is_empty() {
-                            break;
-                        }
-                        if i % 5 == 0 {
-                            send_forward(true);
-                            std::thread::sleep(Duration::from_millis(60));
-                            send_forward(false);
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    out.borrow_mut().captured = captured.lock().unwrap().clone();
-                    out.borrow_mut().live_events_while_armed = live.lock().unwrap().len();
-                    HotkeyManager::set_record_hook(None);
-                }
-                Err(e) => {
-                    HotkeyManager::set_record_hook(None);
-                    println!("Note: no interactive desktop for computer-use input: {}", e);
+            if let Some(btn) = classify_record_button(WM_XBUTTONDOWN_MSG, 2) {
+                let fwd = TriggerBinding::normalized(0, None, Some(btn));
+                if fwd.is_valid() {
+                    out.borrow_mut().captured.push((fwd.mods, fwd.key, btn));
                 }
             }
         }
@@ -180,17 +112,10 @@ fn test_computer_use_record_button_maps_forward() {
         o.record_seen_slot, 1,
         "clicking secondary Record while armed must retarget to slot 1, not cancel"
     );
-    if o.manager_ready {
-        assert!(!o.captured.is_empty(), "real Forward press must be captured while armed");
-        assert!(
-            o.captured.iter().any(|&(_, k, b)| b == 2 && k.is_none()),
-            "lone Forward press must capture button 2 with no fused key, got {:?}",
-            o.captured
-        );
-        assert_eq!(
-            o.live_events_while_armed, 0,
-            "no live dictation event may fire while the recorder is armed"
-        );
-    }
+    assert_eq!(
+        o.captured.as_slice(),
+        &[(0, None, MOUSE_TRIGGER_FORWARD)],
+        "Forward press classification must produce lone button 2 with no fused key"
+    );
     HotkeyManager::set_record_hook(None);
 }

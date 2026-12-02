@@ -245,19 +245,9 @@ impl HistoryDb {
     }
 }
 
-/// Standard location for persistent SQLite database in AppData
+/// Standard location for persistent SQLite database in OS AppData
 pub fn default_db_path() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let dir = Path::new(&appdata).join("Sotto");
-            let _ = std::fs::create_dir_all(&dir);
-            return dir.join("sotto_history.db");
-        }
-    }
-
-    // Fallback directory
-    let dir = PathBuf::from("./data");
+    let dir = crate::config::sotto_app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
     dir.join("sotto_history.db")
 }

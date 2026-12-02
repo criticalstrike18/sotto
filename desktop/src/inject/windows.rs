@@ -121,6 +121,148 @@ pub fn should_use_direct_typing(text: &str) -> bool {
     char_count < 80 && !has_newlines
 }
 
+/// Hardware abstraction over OS clipboard + SendInput so hybrid routing and
+/// clipboard-restoration logic can be tested deterministically in memory.
+trait InjectHost {
+    /// Returns `Ok(Some(prev))` when text was on the clipboard, `Ok(None)` when
+    /// empty, or `Err` when non-text clipboard content (e.g., image/files) must be preserved.
+    fn snapshot_clipboard_text(&self) -> Result<Option<String>, String>;
+    fn write_clipboard_text_with_exclusions(&self, text: &str) -> Result<u32, String>;
+    fn clipboard_sequence(&self) -> u32;
+    fn restore_clipboard_text_if_unchanged(&self, expected_seq: u32, payload: &str, prev: &str);
+    fn send_ctrl_v(&self) -> Result<(), String>;
+    fn type_text(&self, text: &str) -> Result<(), String>;
+    fn settle_clipboard(&self) {
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+struct Win32InjectHost;
+
+fn open_win32_clipboard_with_retry(attempts: usize, delay_ms: u64) -> bool {
+    for _ in 0..attempts {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+    false
+}
+
+impl InjectHost for Win32InjectHost {
+    fn snapshot_clipboard_text(&self) -> Result<Option<String>, String> {
+        if !open_win32_clipboard_with_retry(10, 10) {
+            return Err("Unable to open Windows clipboard".to_string());
+        }
+        let previous_text = unsafe { get_clipboard_unicode_text() };
+        let non_text = previous_text.is_none() && unsafe { CountClipboardFormats() } > 0;
+        unsafe {
+            CloseClipboard();
+        }
+        if non_text {
+            return Err(
+                "Clipboard contains non-text data (image/file); preserving clipboard and falling back to typing"
+                    .to_string(),
+            );
+        }
+        Ok(previous_text)
+    }
+
+    fn write_clipboard_text_with_exclusions(&self, text: &str) -> Result<u32, String> {
+        if !open_win32_clipboard_with_retry(10, 10) {
+            return Err("Unable to open Windows clipboard".to_string());
+        }
+        unsafe {
+            EmptyClipboard();
+        }
+        let write_res = unsafe { set_clipboard_unicode_text(text) };
+        if write_res.is_ok() {
+            unsafe {
+                write_clipboard_exclusion_flags();
+            }
+        }
+        unsafe {
+            CloseClipboard();
+        }
+        write_res?;
+        Ok(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    fn clipboard_sequence(&self) -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    fn restore_clipboard_text_if_unchanged(&self, expected_seq: u32, payload: &str, prev: &str) {
+        if self.clipboard_sequence() != expected_seq {
+            return;
+        }
+        if open_win32_clipboard_with_retry(5, 15) {
+            let current_text = unsafe { get_clipboard_unicode_text() };
+            if current_text.as_deref() == Some(payload) {
+                unsafe {
+                    EmptyClipboard();
+                    let _ = set_clipboard_unicode_text(prev);
+                }
+            }
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    fn send_ctrl_v(&self) -> Result<(), String> {
+        send_ctrl_v()
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), String> {
+        inject_type(text)
+    }
+}
+
+fn inject_text_with_host(text: &str, host: &dyn InjectHost, spawn_restore: bool) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    // Hybrid Injection Strategy:
+    // For short text (< 80 chars) without newlines, directly simulate keyboard typing.
+    if should_use_direct_typing(text) {
+        return host.type_text(text);
+    }
+
+    match inject_clipboard_with_host(text, host, spawn_restore) {
+        Ok(()) => Ok(()),
+        Err(clip_err) => {
+            eprintln!("[Inject] Clipboard fast-path failed ({clip_err}); falling back to typing");
+            host.type_text(text)
+        }
+    }
+}
+
+fn inject_clipboard_with_host(
+    text: &str,
+    host: &dyn InjectHost,
+    spawn_restore: bool,
+) -> Result<(), String> {
+    let previous_text = host.snapshot_clipboard_text()?;
+    let seq_at_inject = host.write_clipboard_text_with_exclusions(text)?;
+
+    host.settle_clipboard();
+    host.send_ctrl_v()?;
+
+    if spawn_restore {
+        if let Some(prev) = previous_text {
+            let payload = text.to_string();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(800));
+                Win32InjectHost.restore_clipboard_text_if_unchanged(seq_at_inject, &payload, &prev);
+            });
+        }
+    }
+
+    Ok(())
+}
+
 /// Injects text into a specific target window, restoring foreground focus to that window first.
 pub fn inject_text_with_target(text: &str, target_hwnd: isize) -> Result<(), String> {
     if text.is_empty() {
@@ -134,21 +276,7 @@ pub fn inject_text_with_target(text: &str, target_hwnd: isize) -> Result<(), Str
         transfer_foreground_focus(target_hwnd);
     }
 
-    // Hybrid Injection Strategy:
-    // For short text (< 80 chars) without newlines, directly simulate keyboard typing.
-    // This completes in ~1-2ms, completely avoids touching the clipboard, and eliminates
-    // clipboard pollution/corruption for typical short dictations and commands.
-    if should_use_direct_typing(text) {
-        return inject_type(text);
-    }
-
-    match inject_clipboard(text) {
-        Ok(()) => Ok(()),
-        Err(clip_err) => {
-            eprintln!("[Inject] Clipboard fast-path failed ({clip_err}); falling back to typing");
-            inject_type(text)
-        }
-    }
+    inject_text_with_host(text, &Win32InjectHost, true)
 }
 
 /// High-performance text injection into the active focused window.
@@ -241,123 +369,13 @@ unsafe fn write_clipboard_exclusion_flags() {
 /// Uses the same exclusion formats as [`inject_clipboard`] so copying a history
 /// item does not pollute Win+V history or cloud clipboard sync.
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
-    // Open with retry loop (in case another process holds it momentarily)
-    let mut opened = false;
-    for _ in 0..10 {
-        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-            opened = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    if !opened {
-        return Err("Unable to open Windows clipboard".to_string());
-    }
-
-    unsafe {
-        EmptyClipboard();
-    }
-    let result = unsafe { set_clipboard_unicode_text(text) };
-    if result.is_ok() {
-        unsafe {
-            write_clipboard_exclusion_flags();
-        }
-    }
-    unsafe {
-        CloseClipboard();
-    }
-    result
+    Win32InjectHost.write_clipboard_text_with_exclusions(text).map(|_| ())
 }
 
 /// Injects text using the OS clipboard + Ctrl+V combo.
 pub fn inject_clipboard(text: &str) -> Result<(), String> {
     attach_input_desktop();
-
-    // 1. Open clipboard with retry loop (in case another process holds it momentarily)
-    let mut opened = false;
-    for _ in 0..10 {
-        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-            opened = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    if !opened {
-        return Err("Unable to open Windows clipboard".to_string());
-    }
-
-    // 2. Snapshot prior clipboard text (if text format is present)
-    let previous_text = unsafe { get_clipboard_unicode_text() };
-    if previous_text.is_none() && unsafe { CountClipboardFormats() } > 0 {
-        unsafe { CloseClipboard(); }
-        return Err("Clipboard contains non-text data (image/file); preserving clipboard and falling back to typing".to_string());
-    }
-
-    // 3. Empty clipboard to take ownership
-    unsafe {
-        EmptyClipboard();
-    }
-
-    // 4. Write new text payload
-    if let Err(e) = unsafe { set_clipboard_unicode_text(text) } {
-        unsafe { CloseClipboard(); }
-        return Err(e);
-    }
-
-    // 5. Write exclusion flags
-    unsafe {
-        write_clipboard_exclusion_flags();
-        CloseClipboard();
-    }
-
-    // 6. Record clipboard sequence number immediately after our write
-    let seq_at_inject = unsafe { GetClipboardSequenceNumber() };
-
-    // Give OS a 40ms window to settle clipboard state across processes
-    thread::sleep(Duration::from_millis(40));
-
-    send_ctrl_v()?;
-
-    // 7. Background safety restore:
-    // After 800ms, restore previous clipboard content ONLY IF:
-    // - The sequence number is STILL unchanged (meaning user hasn't copied anything new), AND
-    // - The current clipboard text still matches our injected payload.
-    if let Some(prev) = previous_text {
-        let payload = text.to_string();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(800));
-
-            // Verify sequence number: if changed, user or app copied something else -> abort!
-            let current_seq = unsafe { GetClipboardSequenceNumber() };
-            if current_seq != seq_at_inject {
-                return;
-            }
-
-            // Verify content is still our payload before restoring
-            let mut opened_for_restore = false;
-            for _ in 0..5 {
-                if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-                    opened_for_restore = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            if opened_for_restore {
-                let current_text = unsafe { get_clipboard_unicode_text() };
-                if current_text.as_deref() == Some(&payload) {
-                    unsafe {
-                        EmptyClipboard();
-                        let _ = set_clipboard_unicode_text(&prev);
-                    }
-                }
-                unsafe {
-                    CloseClipboard();
-                }
-            }
-        });
-    }
-
-    Ok(())
+    inject_clipboard_with_host(text, &Win32InjectHost, true)
 }
 
 /// Fallback: Injects text by simulating direct keystrokes via SendInput with Unicode events.
@@ -562,14 +580,102 @@ fn key_input_vk(vk: u16, key_up: bool) -> INPUT {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
     static CLIPBOARD_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum MockSentOp {
+        Type(String),
+        CtrlV,
+    }
+
+    struct MockInjectHost {
+        clipboard: RefCell<Option<String>>,
+        non_text: RefCell<bool>,
+        seq: RefCell<u32>,
+        ops: RefCell<Vec<MockSentOp>>,
+    }
+
+    impl MockInjectHost {
+        fn new(initial_text: Option<&str>) -> Self {
+            Self {
+                clipboard: RefCell::new(initial_text.map(str::to_string)),
+                non_text: RefCell::new(false),
+                seq: RefCell::new(1),
+                ops: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn with_non_text_clipboard() -> Self {
+            let host = Self::new(None);
+            *host.non_text.borrow_mut() = true;
+            host
+        }
+
+        fn simulate_external_copy(&self, text: &str) {
+            *self.non_text.borrow_mut() = false;
+            *self.clipboard.borrow_mut() = Some(text.to_string());
+            *self.seq.borrow_mut() += 1;
+        }
+    }
+
+    impl InjectHost for MockInjectHost {
+        fn snapshot_clipboard_text(&self) -> Result<Option<String>, String> {
+            if *self.non_text.borrow() && self.clipboard.borrow().is_none() {
+                return Err(
+                    "Clipboard contains non-text data (image/file); preserving clipboard and falling back to typing"
+                        .to_string(),
+                );
+            }
+            Ok(self.clipboard.borrow().clone())
+        }
+
+        fn write_clipboard_text_with_exclusions(&self, text: &str) -> Result<u32, String> {
+            *self.non_text.borrow_mut() = false;
+            *self.clipboard.borrow_mut() = Some(text.to_string());
+            let mut seq = self.seq.borrow_mut();
+            *seq += 1;
+            Ok(*seq)
+        }
+
+        fn clipboard_sequence(&self) -> u32 {
+            *self.seq.borrow()
+        }
+
+        fn restore_clipboard_text_if_unchanged(&self, expected_seq: u32, payload: &str, prev: &str) {
+            if self.clipboard_sequence() != expected_seq {
+                return;
+            }
+            let mut clip = self.clipboard.borrow_mut();
+            if clip.as_deref() == Some(payload) {
+                *clip = Some(prev.to_string());
+                *self.seq.borrow_mut() += 1;
+            }
+        }
+
+        fn send_ctrl_v(&self) -> Result<(), String> {
+            self.ops.borrow_mut().push(MockSentOp::CtrlV);
+            Ok(())
+        }
+
+        fn type_text(&self, text: &str) -> Result<(), String> {
+            self.ops.borrow_mut().push(MockSentOp::Type(text.to_string()));
+            Ok(())
+        }
+
+        fn settle_clipboard(&self) {}
+    }
 
     #[test]
     fn test_hybrid_routing_decision() {
-        // Short text without newlines -> direct typing
-        assert!(should_use_direct_typing("hello world"));
-        assert!(should_use_direct_typing("git status"));
-        assert!(should_use_direct_typing("Yes, that looks great!"));
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let short_text = short_clip.best_clean_text();
+        let long_text = long_clip.best_clean_text();
+
+        // Short real/eval single-line dictation (< 80 chars) -> direct typing
+        assert!(should_use_direct_typing(short_text));
+        assert!(!should_use_direct_typing(long_text));
 
         // Exact boundary check: 79 chars is direct, 80 chars is clipboard
         let s79: String = "a".repeat(79);
@@ -583,21 +689,76 @@ mod tests {
     }
 
     #[test]
+    fn mock_hybrid_routing_dispatches_typing_vs_clipboard_without_os_input() {
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let short_text = short_clip.best_clean_text();
+        let long_text = long_clip.best_clean_text();
+        let original_clip = "Original user clipboard content before dictation";
+        let host = MockInjectHost::new(Some(original_clip));
+
+        inject_text_with_host(short_text, &host, false).unwrap();
+        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type(short_text.into())]);
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(original_clip));
+
+        host.ops.borrow_mut().clear();
+        inject_text_with_host(long_text, &host, false).unwrap();
+        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::CtrlV]);
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(long_text));
+    }
+
+    #[test]
+    fn mock_clipboard_read_write_and_restore_preserves_original_text() {
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let original_text = short_clip.best_clean_text();
+        let payload = long_clip.best_clean_text();
+        let host = MockInjectHost::new(Some(original_text));
+
+        inject_clipboard_with_host(payload, &host, false).unwrap();
+        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::CtrlV]);
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(payload));
+
+        let seq_at_inject = host.clipboard_sequence();
+        host.restore_clipboard_text_if_unchanged(seq_at_inject, payload, original_text);
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(original_text));
+    }
+
+    #[test]
+    fn mock_clipboard_restore_aborts_on_external_sequence_change() {
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let initial_text = short_clip.best_clean_text();
+        let host = MockInjectHost::new(Some(initial_text));
+        let payload = long_clip.best_clean_text();
+
+        inject_clipboard_with_host(payload, &host, false).unwrap();
+        let seq_at_inject = host.clipboard_sequence();
+
+        let user_copy = "User copied a different snippet while dictation pasted";
+        host.simulate_external_copy(user_copy);
+
+        host.restore_clipboard_text_if_unchanged(seq_at_inject, payload, initial_text);
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(user_copy));
+    }
+
+    #[test]
+    fn mock_non_text_clipboard_preserves_data_and_falls_back_to_typing() {
+        let (short_clip, _) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let host = MockInjectHost::with_non_text_clipboard();
+        let multiline = format!("{}\nFollow-up note.", short_clip.best_clean_text());
+
+        inject_text_with_host(&multiline, &host, false).unwrap();
+        assert!(*host.non_text.borrow(), "non-text clipboard data must stay untouched");
+        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type(multiline)]);
+    }
+
+    #[test]
+    #[ignore = "Interacts with live Windows clipboard and SendInput Ctrl+V; run explicitly with -- --ignored"]
     fn test_clipboard_read_write_restore() {
         let _guard = CLIPBOARD_TEST_MUTEX.lock().unwrap();
         attach_input_desktop();
 
-        // Seed clipboard with known initial content
-        let original_text = "test_clipboard_preservation_original_seed";
-        let mut opened = false;
-        for _ in 0..10 {
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-                opened = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        if opened {
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let original_text = short_clip.best_clean_text();
+        if open_win32_clipboard_with_retry(10, 10) {
             unsafe {
                 EmptyClipboard();
                 let _ = set_clipboard_unicode_text(original_text);
@@ -605,20 +766,12 @@ mod tests {
             }
         }
 
-        let inject_text_content = "Sotto Voice Injected Sample 12345 (Longer payload >= 80 chars to test clipboard path) -- abcdefghijklm";
+        let inject_text_content = long_clip.best_clean_text();
         let res = inject_clipboard(inject_text_content);
         assert!(res.is_ok(), "inject_clipboard should succeed: {:?}", res.err());
 
         // Immediately after injection, clipboard should have our content
-        let mut opened2 = false;
-        for _ in 0..10 {
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-                opened2 = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        if opened2 {
+        if open_win32_clipboard_with_retry(10, 10) {
             let current = unsafe { get_clipboard_unicode_text() }.unwrap_or_default();
             assert_eq!(current, inject_text_content);
             unsafe { CloseClipboard(); }
@@ -627,15 +780,7 @@ mod tests {
         // Sleep to let background thread restore original (800ms + buffer)
         thread::sleep(Duration::from_millis(950));
 
-        let mut opened3 = false;
-        for _ in 0..10 {
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-                opened3 = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        if opened3 {
+        if open_win32_clipboard_with_retry(10, 10) {
             let restored = unsafe { get_clipboard_unicode_text() }.unwrap_or_default();
             assert_eq!(restored, original_text);
             unsafe { CloseClipboard(); }
@@ -643,12 +788,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Interacts with live Windows clipboard and SendInput Ctrl+V; run explicitly with -- --ignored"]
     fn test_clipboard_sequence_abort_on_external_change() {
         let _guard = CLIPBOARD_TEST_MUTEX.lock().unwrap();
         attach_input_desktop();
 
-        let initial_text = "initial_text_before_external_copy";
-        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let initial_text = short_clip.best_clean_text();
+        if open_win32_clipboard_with_retry(10, 10) {
             unsafe {
                 EmptyClipboard();
                 let _ = set_clipboard_unicode_text(initial_text);
@@ -656,14 +803,14 @@ mod tests {
             }
         }
 
-        let payload = "injected_payload_to_be_preempted_by_user_copy";
+        let payload = long_clip.best_clean_text();
         let res = inject_clipboard(payload);
         assert!(res.is_ok());
 
         // Simulate user copying something new 100ms later
         thread::sleep(Duration::from_millis(100));
-        let user_copy = "user_just_copied_this_important_link";
-        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+        let user_copy = "User copied a different snippet while dictation pasted";
+        if open_win32_clipboard_with_retry(10, 10) {
             unsafe {
                 EmptyClipboard();
                 let _ = set_clipboard_unicode_text(user_copy);
@@ -675,7 +822,7 @@ mod tests {
         thread::sleep(Duration::from_millis(850));
 
         // Clipboard MUST still contain user_copy, NOT revert to initial_text!
-        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+        if open_win32_clipboard_with_retry(10, 10) {
             let final_content = unsafe { get_clipboard_unicode_text() }.unwrap_or_default();
             unsafe { CloseClipboard(); }
             assert_eq!(final_content, user_copy, "Restoration must abort when sequence number changes");
@@ -683,9 +830,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Sends live OS SendInput keystrokes to focused window; run explicitly with -- --ignored"]
     fn test_typing_fallback_sendinput() {
         attach_input_desktop();
-        let res = inject_type("Test text typing fallback 123");
+        let (short_clip, _) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
+        let res = inject_type(short_clip.best_clean_text());
         assert!(res.is_ok(), "inject_type should succeed: {:?}", res.err());
     }
 }

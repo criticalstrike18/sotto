@@ -66,7 +66,27 @@ jobs:
         with:
           workspaces: desktop
 
-      - name: Build Release Binary
+      - name: Verify Release Has No Telemetry Recorder
+        if: startsWith(github.ref, 'refs/tags/') || github.ref_name == 'release-main' || github.base_ref == 'release-main'
+        shell: bash
+        run: |
+          if grep -qE '^default\s*=.*local-telemetry' Cargo.toml; then
+            echo "ERROR: release builds must never enable local-telemetry by default"
+            exit 1
+          fi
+          if [ -f src/telemetry/recorder.rs ]; then
+            echo "ERROR: src/telemetry/recorder.rs must be removed on release branches/tags"
+            exit 1
+          fi
+        working-directory: desktop
+
+      - name: Build Staging Binary (with local telemetry)
+        if: github.ref_name == 'staging-test' || github.base_ref == 'staging-test'
+        run: cargo build --release --features local-telemetry
+        working-directory: desktop
+
+      - name: Build Release Binary (no telemetry)
+        if: github.ref_name != 'staging-test' && github.base_ref != 'staging-test'
         run: cargo build --release
         working-directory: desktop
 
@@ -109,7 +129,16 @@ jobs:
         with:
           workspaces: desktop
 
-      - name: Build macOS Binary
+      - name: Build macOS Binary (with local telemetry on staging)
+        if: github.ref_name == 'staging-test' || github.base_ref == 'staging-test'
+        run: |
+          cargo build --release --features local-telemetry
+          cp target/release/sotto-windows target/release/sotto-macos
+          chmod +x target/release/sotto-macos
+        working-directory: desktop
+
+      - name: Build macOS Binary (no telemetry)
+        if: github.ref_name != 'staging-test' && github.base_ref != 'staging-test'
         run: |
           cargo build --release
           cp target/release/sotto-windows target/release/sotto-macos
@@ -158,6 +187,41 @@ jobs:
         with:
           workspaces: desktop
 
+      - name: Fetch Private Eval Fixtures (staging-test when configured)
+        if: github.ref_name == 'staging-test' || github.base_ref == 'staging-test'
+        shell: bash
+        env:
+          EVALS_GIT_URL: ${{ secrets.EVALS_GIT_URL }}
+          EVALS_GITLAB_TOKEN: ${{ secrets.EVALS_GITLAB_TOKEN }}
+          B2_ACCOUNT_ID: ${{ secrets.B2_ACCOUNT_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          B2_BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          if [ -n "${EVALS_GITLAB_TOKEN:-}" ]; then
+            git clone --depth 1 "https://oauth2:${EVALS_GITLAB_TOKEN}@gitlab.com/saksham.6484/sotto-evals.git" desktop/evals || true
+          elif [ -n "${EVALS_GIT_URL:-}" ]; then
+            git clone --depth 1 "${EVALS_GIT_URL}" desktop/evals || true
+          fi
+          if [ -n "${B2_ACCOUNT_ID:-}" ] && [ -n "${B2_APPLICATION_KEY:-}" ] && [ -n "${B2_BUCKET:-}" ]; then
+            if command -v rclone >/dev/null 2>&1; then
+              mkdir -p desktop/evals/clips
+              export RCLONE_CONFIG_B2_TYPE=b2
+              export RCLONE_CONFIG_B2_ACCOUNT="${B2_ACCOUNT_ID}"
+              export RCLONE_CONFIG_B2_KEY="${B2_APPLICATION_KEY}"
+              rclone copy "b2:${B2_BUCKET}/evals/clips" desktop/evals/clips --include "*.wav" --fast-list || true
+              if [ ! -f desktop/evals/golden_clips.jsonl ]; then
+                rclone copyto "b2:${B2_BUCKET}/evals/golden_clips.jsonl" desktop/evals/golden_clips.jsonl 2>/dev/null || true
+              fi
+            else
+              echo "[evals] rclone unavailable on runner; skipping B2 WAV fetch"
+            fi
+          fi
+          if [ -f desktop/evals/golden_clips.jsonl ]; then
+            echo "[evals] Staging eval fixtures ready for tests"
+          else
+            echo "[evals] Private eval secrets not set; tests will use self-contained synthetic fallback"
+          fi
+
       - name: Run Desktop Test Suite (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -165,6 +229,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path preview-out | Out-Null
           $env:SOTTO_EXPORT_PREVIEW_DIR = "$PWD/preview-out"
           cargo test --no-fail-fast
+          if (Test-Path src/telemetry/recorder.rs) {
+            cargo test --lib --features local-telemetry telemetry
+          }
           if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
             Get-ChildItem preview-out\*.bmp | ForEach-Object {
               ffmpeg -y -i $_.FullName ($_.FullName -replace '\.bmp$', '.png') -loglevel error
@@ -177,6 +244,9 @@ jobs:
         run: |
           mkdir -p preview-out
           SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --no-fail-fast
+          if [ -f src/telemetry/recorder.rs ]; then
+            cargo test --lib --features local-telemetry telemetry
+          fi
           for f in preview-out/*.bmp; do
             ffmpeg -y -i "$f" "${f%.bmp}.png" -loglevel error || true
           done
@@ -187,6 +257,9 @@ jobs:
         run: |
           mkdir -p preview-out
           cargo test --no-fail-fast
+          if [ -f src/telemetry/recorder.rs ]; then
+            cargo test --lib --features local-telemetry telemetry
+          fi
           SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" cargo run --bin sotto-windows -- --snapshot-studio
           for f in preview-out/*.bmp; do
             sips -s format png "$f" --out "${f%.bmp}.png" >/dev/null 2>&1 || true
