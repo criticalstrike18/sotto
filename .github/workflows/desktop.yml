@@ -14,6 +14,7 @@ on:
     paths:
       - "desktop/**"
       - ".github/workflows/desktop.yml"
+      - ".github/actions/**"
   workflow_dispatch:
     inputs:
       include_macos:
@@ -34,8 +35,13 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Split build and test into parallel jobs so Windows and Linux compile release
+  # binaries and run tests concurrently (4 VMs in parallel out of GitHub's 20
+  # free slots), cutting wall-clock time roughly in half and keeping release vs
+  # debug Cargo caches isolated (prevents release-only failures from poisoning
+  # test caches).
   build-desktop:
-    name: Build, Test & Eval (${{ matrix.target-name }})
+    name: Build & Eval (${{ matrix.target-name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -56,21 +62,14 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux Dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libwayland-dev xvfb ffmpeg
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+      # Installs Rust, restores/caches Linux build `.deb` packages + `mold`, caches
+      # `target/release` separately from tests, and enables offline mode when cached.
+      - name: Setup Rust & Cached Build Dependencies
+        uses: ./.github/actions/setup-ci-rust
         with:
-          workspaces: desktop
-          shared-key: "${{ (github.ref_name == 'staging-test' || github.base_ref == 'staging-test') && 'staging' || 'release' }}-${{ matrix.target-name }}"
-          cache-on-failure: true
+          rust-cache-key: "${{ (github.ref_name == 'staging-test' || github.base_ref == 'staging-test') && 'staging-v2-build' || 'release-v2-build' }}-${{ matrix.target-name }}"
+          apt-cache-key: linux-apt-v1-build-mold
+          linux-packages: "libasound2-dev libudev-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libwayland-dev mold"
 
       - name: Verify Release Has No Telemetry Recorder
         if: startsWith(github.ref, 'refs/tags/') || github.ref_name == 'release-main' || github.base_ref == 'release-main'
@@ -86,28 +85,30 @@ jobs:
           fi
         working-directory: desktop
 
-      - name: Build Staging Binaries (Windows, with local telemetry & Thin LTO)
+      # Staging builds disable LTO and use 16 parallel codegen units for fast CI
+      # iteration; release-main / tags keep Cargo.toml's `lto = "fat"` and `codegen-units = 1`.
+      - name: Build Staging Binaries (Windows, fast CI profile)
         if: runner.os == 'Windows' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test')
         env:
           SOTTO_UPDATE_CHANNEL: staging
           SOTTO_IS_CI_BUILD: "1"
           SOTTO_BUILD_NUMBER: ${{ github.run_number }}
           SOTTO_GIT_SHA: ${{ github.sha }}
-          CARGO_PROFILE_RELEASE_LTO: thin
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
-        run: cargo build --release --features local-telemetry --bin sotto-windows
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --locked --release --features local-telemetry --bin sotto-windows
         working-directory: desktop
 
-      - name: Build Staging Binaries (Linux + Eval Runner, with local telemetry & Thin LTO)
+      - name: Build Staging Binaries (Linux + Eval Runner, fast CI profile)
         if: runner.os == 'Linux' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test')
         env:
           SOTTO_UPDATE_CHANNEL: staging
           SOTTO_IS_CI_BUILD: "1"
           SOTTO_BUILD_NUMBER: ${{ github.run_number }}
           SOTTO_GIT_SHA: ${{ github.sha }}
-          CARGO_PROFILE_RELEASE_LTO: thin
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
-        run: cargo build --release --features local-telemetry --bin sotto-windows --bin sotto-eval
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --locked --release --features local-telemetry --bin sotto-windows --bin sotto-eval
         working-directory: desktop
 
       - name: Build Release Binary (no telemetry)
@@ -117,7 +118,7 @@ jobs:
           SOTTO_IS_CI_BUILD: "1"
           SOTTO_BUILD_NUMBER: ${{ github.run_number }}
           SOTTO_GIT_SHA: ${{ github.sha }}
-        run: cargo build --release --bin sotto-windows
+        run: cargo build --locked --release --bin sotto-windows
         working-directory: desktop
 
       - name: Prepare Linux Binary
@@ -127,7 +128,7 @@ jobs:
           chmod +x desktop/target/release/${{ matrix.artifact-name }}
 
       - name: Fetch Private Eval Fixtures (staging-test when configured)
-        if: github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test')
+        if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test')
         shell: bash
         env:
           EVALS_GIT_URL: ${{ secrets.EVALS_GIT_URL }}
@@ -161,42 +162,7 @@ jobs:
             echo "[evals] Private eval secrets not set; synthetic smoke fallback will be used"
           fi
 
-      - name: Run Desktop Test Suite & UI Snapshots (Windows)
-        if: runner.os == 'Windows' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test' || github.event_name == 'workflow_dispatch')
-        shell: pwsh
-        env:
-          CARGO_PROFILE_TEST_DEBUG: "0"
-        run: |
-          New-Item -ItemType Directory -Force -Path preview-out | Out-Null
-          $env:SOTTO_EXPORT_PREVIEW_DIR = "$PWD/preview-out"
-          cargo test --no-fail-fast
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (Test-Path src/telemetry/recorder.rs) {
-            cargo test --lib --features local-telemetry telemetry
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
-            Get-ChildItem preview-out\*.bmp | ForEach-Object {
-              ffmpeg -y -i $_.FullName ($_.FullName -replace '\.bmp$', '.png') -loglevel error
-            }
-          }
-        working-directory: desktop
-
-      - name: Run Desktop Test Suite & UI Snapshots (Linux via Xvfb)
-        if: runner.os == 'Linux' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test' || github.event_name == 'workflow_dispatch')
-        env:
-          CARGO_PROFILE_TEST_DEBUG: "0"
-        run: |
-          mkdir -p preview-out
-          SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --no-fail-fast
-          if [ -f src/telemetry/recorder.rs ]; then
-            cargo test --lib --features local-telemetry telemetry
-          fi
-          for f in preview-out/*.bmp; do
-            ffmpeg -y -i "$f" "${f%.bmp}.png" -loglevel error || true
-          done
-        working-directory: desktop
-
+      # Persist downloaded ONNX CPU runtime + Parakeet 0.6B v2 INT8 weights across CI runs (~454 MB).
       - name: Restore Parakeet CPU Runtime & INT8 Weights Cache
         id: parakeet_cache
         if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch')
@@ -273,14 +239,90 @@ jobs:
           path: desktop/target/release/${{ matrix.artifact-name }}
           if-no-files-found: error
 
-      - name: Upload UI Previews & Eval Reports
-        if: always() && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test' || github.event_name == 'workflow_dispatch')
+      - name: Upload Eval Reports
+        if: always() && runner.os == 'Linux' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@v4
         with:
           name: ci-reports-${{ matrix.target-name }}
-          path: desktop/preview-out/*
+          path: desktop/preview-out/*.json
           if-no-files-found: warn
 
+  # Runs unit, integration, telemetry, and Slint UI snapshot tests concurrently with `build-desktop`.
+  test-desktop:
+    name: Test & UI Snapshots (${{ matrix.target-name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target-name: sotto-windows
+          - os: ubuntu-latest
+            target-name: sotto-linux
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # Installs Rust, restores/caches Linux test `.deb` packages (`xvfb`, `ffmpeg`, `mold`),
+      # and uses a fresh `v2-test` Rust cache so Linux caches all 429 debug test crates cleanly.
+      - name: Setup Rust & Cached Test Dependencies
+        uses: ./.github/actions/setup-ci-rust
+        with:
+          rust-cache-key: "${{ (github.ref_name == 'staging-test' || github.base_ref == 'staging-test') && 'staging-v2-test' || 'release-v2-test' }}-${{ matrix.target-name }}"
+          apt-cache-key: linux-apt-v1-test-xvfb-mold
+          linux-packages: "libasound2-dev libudev-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libwayland-dev xvfb ffmpeg mold"
+
+      # Single-pass test compilation: enabling `--features local-telemetry` directly on
+      # staging runs tests both core behavior and telemetry in one compile instead of rebuilding twice.
+      - name: Run Desktop Test Suite & UI Snapshots (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          New-Item -ItemType Directory -Force -Path preview-out | Out-Null
+          $env:SOTTO_EXPORT_PREVIEW_DIR = "$PWD/preview-out"
+          if (Test-Path src/telemetry/recorder.rs) {
+            cargo test --locked --no-fail-fast --features local-telemetry
+          } else {
+            cargo test --locked --no-fail-fast
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
+            Get-ChildItem preview-out\*.bmp | ForEach-Object {
+              ffmpeg -y -i $_.FullName ($_.FullName -replace '\.bmp$', '.png') -loglevel error
+            }
+          }
+        working-directory: desktop
+
+      - name: Run Desktop Test Suite & UI Snapshots (Linux via Xvfb)
+        if: runner.os == 'Linux'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          mkdir -p preview-out
+          if [ -f src/telemetry/recorder.rs ]; then
+            SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --locked --no-fail-fast --features local-telemetry
+          else
+            SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --locked --no-fail-fast
+          fi
+          for f in preview-out/*.bmp; do
+            ffmpeg -y -i "$f" "${f%.bmp}.png" -loglevel error || true
+          done
+        working-directory: desktop
+
+      - name: Upload UI Preview Screenshots
+        if: always() && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-previews-${{ matrix.target-name }}
+          path: desktop/preview-out/*.png
+          if-no-files-found: warn
+
+  # Kept as 1 consolidated on-demand job so scarce macOS runners are requested 1 slot at a time.
   build-macos-optional:
     name: Build & Test macOS (On-Demand)
     runs-on: macos-latest
@@ -292,29 +334,31 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+      # Reuses existing `staging-macos` Cargo cache (~809 MB release + debug crates) on Apple Silicon.
+      - name: Setup Rust & Cached Dependencies (macOS)
+        uses: ./.github/actions/setup-ci-rust
         with:
-          workspaces: desktop
-          shared-key: "staging-macos"
+          rust-cache-key: "staging-macos"
 
+      # Disable LTO + align test features (`local-telemetry`) so macOS skips ThinLTO and double rebuilds.
       - name: Build & Test macOS
         env:
           SOTTO_UPDATE_CHANNEL: staging
           SOTTO_IS_CI_BUILD: "1"
           SOTTO_BUILD_NUMBER: ${{ github.run_number }}
           SOTTO_GIT_SHA: ${{ github.sha }}
-          CARGO_PROFILE_RELEASE_LTO: thin
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
-          cargo build --release --features local-telemetry --bin sotto-windows
+          cargo build --locked --release --features local-telemetry --bin sotto-windows
           cp target/release/sotto-windows target/release/sotto-macos
           chmod +x target/release/sotto-macos
-          cargo test --no-fail-fast
+          if [ -f src/telemetry/recorder.rs ]; then
+            cargo test --locked --no-fail-fast --features local-telemetry
+          else
+            cargo test --locked --no-fail-fast
+          fi
         working-directory: desktop
 
       - name: Upload macOS Artifact
@@ -326,7 +370,7 @@ jobs:
 
   publish-staging-ota:
     name: Publish Rolling Staging OTA (staging-latest)
-    needs: [build-desktop]
+    needs: [build-desktop, test-desktop]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_name == 'staging-test'
     runs-on: ubuntu-latest
     steps:
@@ -402,7 +446,7 @@ jobs:
 
   publish-stable-release:
     name: Publish Stable GitHub Release & OTA Manifest
-    needs: [build-desktop]
+    needs: [build-desktop, test-desktop]
     if: startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

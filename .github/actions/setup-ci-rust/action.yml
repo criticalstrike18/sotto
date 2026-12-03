@@ -1,0 +1,74 @@
+name: Setup CI Rust Environment
+description: Installs optional cached Linux apt packages, restores Cargo cache, and enables mold linker + offline Cargo mode when cached.
+
+inputs:
+  rust-cache-key:
+    description: Shared key passed to Swatinem/rust-cache
+    required: true
+  apt-cache-key:
+    description: GitHub Actions cache key for Linux .deb packages
+    required: false
+    default: ""
+  linux-packages:
+    description: Space-separated apt packages to install on Linux
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    # Cache resolved .deb archives in a user-owned temp dir so Linux runners skip
+    # `apt-get update` and network fetches (~40s saved per run).
+    - name: Cache Linux APT Packages
+      id: apt_cache
+      if: runner.os == 'Linux' && inputs.linux-packages != ''
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/apt-pkg-cache
+        key: ${{ inputs.apt-cache-key }}
+
+    - name: Install Linux Packages
+      if: runner.os == 'Linux' && inputs.linux-packages != ''
+      shell: bash
+      run: |
+        APT_DIR="${{ runner.temp }}/apt-pkg-cache"
+        PKGS="${{ inputs.linux-packages }}"
+        if [ "${{ steps.apt_cache.outputs.cache-hit }}" = "true" ] && compgen -G "${APT_DIR}/*.deb" >/dev/null; then
+          sudo dpkg -i --skip-same-version "${APT_DIR}"/*.deb || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends -f
+            sudo apt-get install -y --no-install-recommends $PKGS
+          }
+        else
+          mkdir -p "${APT_DIR}/partial"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="${APT_DIR}" \
+            -o APT::Keep-Downloaded-Packages="true" \
+            $PKGS
+          # Reset ownership & drop lock/partial dirs so actions/cache archives cleanly.
+          sudo chown -R "$(id -u):$(id -g)" "${APT_DIR}"
+          rm -rf "${APT_DIR}/lock" "${APT_DIR}/partial"
+        fi
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: desktop
+        shared-key: ${{ inputs.rust-cache-key }}
+        cache-on-failure: true
+
+    # Enable `mold` on Linux (3-5x faster linking) and skip crates.io index updates
+    # (~25s saved on Windows) whenever `~/.cargo` already satisfies Cargo.lock offline.
+    - name: Configure Fast Linker & Cargo Offline Mode
+      shell: bash
+      run: |
+        if [ "${RUNNER_OS}" = "Linux" ] && command -v mold >/dev/null 2>&1; then
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "${GITHUB_ENV}"
+        fi
+        if cargo metadata --manifest-path desktop/Cargo.toml --locked --offline >/dev/null 2>&1; then
+          echo "CARGO_NET_OFFLINE=true" >> "${GITHUB_ENV}"
+        fi
