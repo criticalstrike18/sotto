@@ -197,19 +197,18 @@ jobs:
           done
         working-directory: desktop
 
-      - name: Cache Parakeet CPU Runtime & INT8 Weights
+      - name: Restore Parakeet CPU Runtime & INT8 Weights Cache
+        id: parakeet_cache
         if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch')
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/sotto-data
           key: parakeet-v2-int8-cpu-ort-1.23.2-v1
 
-      - name: Run Parakeet CPU & Cloud API Evals (Linux)
+      - name: Run Parakeet CPU Eval (Linux)
         if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch')
         env:
           XDG_DATA_HOME: ${{ runner.temp }}/sotto-data
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           mkdir -p preview-out "${XDG_DATA_HOME}"
           ./target/release/sotto-eval \
@@ -222,7 +221,22 @@ jobs:
             --limit=2 \
             --tag=ci-parakeet-cpu \
             --out=preview-out/eval-parakeet-cpu.json
+        working-directory: desktop
 
+      - name: Save Parakeet CPU Cache
+        if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch') && steps.parakeet_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sotto-data
+          key: parakeet-v2-int8-cpu-ort-1.23.2-v1
+
+      - name: Run Cloud API Evals (Groq & Gemini, Linux)
+        if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch')
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p preview-out
           if [ -n "${GROQ_API_KEY:-}" ]; then
             ./target/release/sotto-eval \
               --text-only \

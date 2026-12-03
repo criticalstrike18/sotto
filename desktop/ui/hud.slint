@@ -2488,26 +2488,26 @@ export component StudioWindow inherits Window {
 
                                     if root.post-process-llm-provider == "gemini" : HorizontalLayout {
                                         spacing: Theme.space-8;
-                                        // Gemini 2.5 Flash
+                                        // Gemini 3.5 Flash-Lite
                                         Rectangle {
                                             height: 32px;
                                             border-radius: Theme.radius-sm;
-                                            background: root.post-process-llm-model == "gemini-2.5-flash" ? Theme.selected-bg : Theme.chrome-bg;
+                                            background: root.post-process-llm-model == "gemini-3.5-flash-lite" ? Theme.selected-bg : Theme.chrome-bg;
                                             border-width: 1px;
-                                            border-color: root.post-process-llm-model == "gemini-2.5-flash" ? Theme.accent : Theme.line;
+                                            border-color: root.post-process-llm-model == "gemini-3.5-flash-lite" ? Theme.accent : Theme.line;
                                             horizontal-stretch: 1;
                                             Text {
-                                                text: "gemini-2.5-flash (Fastest)";
+                                                text: "gemini-3.5-flash-lite (Fastest)";
                                                 font-size: Theme.type-body.size;
                                                 font-family: Theme.font-mono;
-                                                font-weight: root.post-process-llm-model == "gemini-2.5-flash" ? 600 : 400;
-                                                color: root.post-process-llm-model == "gemini-2.5-flash" ? Theme.accent : Theme.ink-primary;
+                                                font-weight: root.post-process-llm-model == "gemini-3.5-flash-lite" ? 600 : 400;
+                                                color: root.post-process-llm-model == "gemini-3.5-flash-lite" ? Theme.accent : Theme.ink-primary;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
                                             }
                                             TouchArea {
                                                 clicked => {
-                                                    root.set-post-process-model("gemini-2.5-flash");
+                                                    root.set-post-process-model("gemini-3.5-flash-lite");
                                                 }
                                             }
                                         }

@@ -316,7 +316,7 @@ fn test_app_logic_controller_flows_end_to_end() {
     assert_eq!(opts.mode, PostProcessMode::SmartLLM);
 
     let switched = apply_post_process_provider(&mut cfg, &processor, "gemini");
-    assert_eq!(switched, "gemini-2.5-flash");
+    assert_eq!(switched, "gemini-3.5-flash-lite");
     apply_post_process_model(&mut cfg, &processor, "gemini-2.5-pro");
     apply_post_process_style(&mut cfg, &processor, 1);
     assert_eq!(processor.get_options().llm_model, "gemini-2.5-pro");
