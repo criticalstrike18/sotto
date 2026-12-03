@@ -617,21 +617,7 @@ fn main() -> Result<(), String> {
             exact_clean_matches,
             clips.len()
         );
-        if let Some(tmp_dir) = cleanup_tmp_dir {
-        let _ = fs::remove_dir_all(tmp_dir);
-    }
-
-    if args.strict_api {
-        if let Some(failed) = results.iter().find(|r| r.error.is_some()) {
-            return Err(format!(
-                "Local STT inference failed on clip '{}': {}",
-                failed.id,
-                failed.error.as_deref().unwrap_or("unknown error")
-            ));
-        }
-    }
-
-    if let Some(out_path) = args.out_path {
+        if let Some(out_path) = args.out_path {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
