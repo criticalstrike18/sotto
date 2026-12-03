@@ -515,12 +515,17 @@ pub fn spawn_updated_binary(staged: &StagedUpdate, silent_background: bool) -> R
     Ok(())
 }
 
-/// Waits briefly for a replaced predecessor process to exit (if `--updated-from=<pid>` was
-/// passed) and cleans up leftover `*.old` / `*.new` artifacts next to `current_exe`.
-pub fn handle_post_update_startup(args: &[String]) {
+/// Waits briefly for a replaced predecessor process to exit when `--updated-from=<pid>` is passed.
+pub fn wait_for_predecessor_if_updated(args: &[String]) {
     if let Some(pid) = parse_updated_from_pid(args) {
         wait_for_pid_exit(pid, Duration::from_millis(3000));
     }
+}
+
+/// Waits briefly for a replaced predecessor process to exit (if `--updated-from=<pid>` was
+/// passed) and cleans up leftover `*.old` / `*.new` artifacts next to `current_exe`.
+pub fn handle_post_update_startup(args: &[String]) {
+    wait_for_predecessor_if_updated(args);
     if let Ok(exe) = std::env::current_exe() {
         cleanup_stale_update_files_near(&exe);
     }

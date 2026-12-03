@@ -2643,6 +2643,7 @@ async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
             eprintln!("[Updater] Stage download failed: {}", e);
             if let Ok(mut st) = global_ota_state().lock() {
                 st.in_flight = false;
+                st.apply_immediately_when_ready = false;
                 st.phase = OtaUiPhase::Error;
                 st.download_progress = 0.0;
                 st.status_text = e;
@@ -2661,8 +2662,12 @@ fn spawn_ota_check(auto_stage_if_enabled: bool) {
         if st.in_flight || st.applying {
             return;
         }
-        if auto_stage_if_enabled && st.staged.is_some() {
-            return;
+        if let Some(staged) = st.staged.as_ref() {
+            if !staged.staged_path.is_file() {
+                st.staged = None;
+            } else if auto_stage_if_enabled {
+                return;
+            }
         }
         st.in_flight = true;
         st.phase = OtaUiPhase::Checking;
@@ -2718,6 +2723,7 @@ fn spawn_ota_check(auto_stage_if_enabled: bool) {
                     eprintln!("[Updater] Background update check deferred: {}", e);
                     if let Ok(mut st) = global_ota_state().lock() {
                         st.in_flight = false;
+                        st.apply_immediately_when_ready = false;
                         if st.staged.is_some() {
                             st.phase = OtaUiPhase::Ready;
                         } else {
@@ -2778,6 +2784,10 @@ fn execute_ota_swap_and_restart(
         eprintln!("[Updater] Binary swap failed: {}", e);
         if let Ok(mut st) = global_ota_state().lock() {
             st.applying = false;
+            st.apply_immediately_when_ready = false;
+            if !staged.staged_path.is_file() {
+                st.staged = None;
+            }
             st.phase = OtaUiPhase::Error;
             st.status_text = e;
         }
@@ -6323,7 +6333,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let args: Vec<String> = std::env::args().collect();
-    sotto_desktop::updater::handle_post_update_startup(&args);
+    sotto_desktop::updater::wait_for_predecessor_if_updated(&args);
     let is_startup = args.iter().any(|arg| arg == "--startup");
     let is_check_update = args.iter().any(|arg| arg == "--check-update");
     let is_apply_update = args.iter().any(|arg| arg == "--apply-update");
@@ -7332,6 +7342,11 @@ fn load_or_create_ipc_token() -> String {
             }
         }
     };
+    // Only the winning primary instance may clean up leftover .old / .new update artifacts;
+    // short-lived --check-update / --apply-update / secondary launches exit before here.
+    if let Ok(exe) = std::env::current_exe() {
+        sotto_desktop::updater::cleanup_stale_update_files_near(&exe);
+    }
 
     println!("Starting Sotto Engine & Floating Pill (startup mode: {})...", is_startup);
     let _ = std::io::stdout().flush();
