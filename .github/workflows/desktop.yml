@@ -286,9 +286,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path preview-out | Out-Null
           $env:SOTTO_EXPORT_PREVIEW_DIR = "$PWD/preview-out"
           if (Test-Path src/telemetry/recorder.rs) {
-            cargo test --locked --no-fail-fast --features local-telemetry
+            cargo test --locked --no-fail-fast --lib --bins --tests --features local-telemetry
           } else {
-            cargo test --locked --no-fail-fast
+            cargo test --locked --no-fail-fast --lib --bins --tests
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
@@ -305,9 +305,9 @@ jobs:
         run: |
           mkdir -p preview-out
           if [ -f src/telemetry/recorder.rs ]; then
-            SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --locked --no-fail-fast --features local-telemetry
+            SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --locked --no-fail-fast --lib --bins --tests --features local-telemetry
           else
-            SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --locked --no-fail-fast
+            SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --locked --no-fail-fast --lib --bins --tests
           fi
           for f in preview-out/*.bmp; do
             ffmpeg -y -i "$f" "${f%.bmp}.png" -loglevel error || true
@@ -355,9 +355,9 @@ jobs:
           cp target/release/sotto-windows target/release/sotto-macos
           chmod +x target/release/sotto-macos
           if [ -f src/telemetry/recorder.rs ]; then
-            cargo test --locked --no-fail-fast --features local-telemetry
+            cargo test --locked --no-fail-fast --lib --bins --tests --features local-telemetry
           else
-            cargo test --locked --no-fail-fast
+            cargo test --locked --no-fail-fast --lib --bins --tests
           fi
         working-directory: desktop
 

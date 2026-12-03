@@ -61,8 +61,19 @@ runs:
         shared-key: ${{ inputs.rust-cache-key }}
         cache-on-failure: true
 
+    # Swatinem/rust-cache prunes `~/.cargo/registry/index` to shrink archives, which makes
+    # `cargo --offline` fail and forces a ~22s crates.io index sync on Windows. Caching the
+    # tiny sparse index (~2 MB) separately lets `--offline` pass in ~0.1s on cache hits.
+    - name: Cache Cargo Sparse Index
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/registry/index
+        key: cargo-index-v1-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock') }}
+        restore-keys: |
+          cargo-index-v1-${{ runner.os }}-
+
     # Enable `mold` on Linux (3-5x faster linking) and skip crates.io index updates
-    # (~25s saved on Windows) whenever `~/.cargo` already satisfies Cargo.lock offline.
+    # (~22s saved on Windows) whenever `~/.cargo` already satisfies Cargo.lock offline.
     - name: Configure Fast Linker & Cargo Offline Mode
       shell: bash
       run: |
