@@ -583,9 +583,15 @@ fn perf_08_telemetry_snapshot_and_trace() {
     );
     assert!(full.ram_ws_mb >= 0.0);
 
+    // With `local-telemetry` compiled in, each `mark()` samples live OS process counters (~700 syscalls across 100 traces).
+    let trace_budget_ms = if cfg!(feature = "local-telemetry") {
+        500.0
+    } else {
+        100.0
+    };
     let step_count = measure_step(
         "08c_step_trace_x100",
-        100.0,
+        trace_budget_ms,
         |&steps: &usize, ms| format!("recorded_steps={}, {:.2}us/trace", steps, ms * 10.0),
         || {
             let mut total = 0usize;

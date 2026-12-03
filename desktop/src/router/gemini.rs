@@ -376,26 +376,57 @@ impl GeminiClient {
             .clone()
             .unwrap_or_else(|| generate_endpoint(model));
 
-        let response = self
-            .client
-            .post(&endpoint)
-            .header("x-goog-api-key", key.as_str())
-            .json(&payload)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| format!("Gemini LLM HTTP request failed: {}", e))?;
+        // Retry transient 429/5xx capacity spikes (e.g. brief Gemini 503 overload) before failing.
+        let mut last_err = String::new();
+        let mut parsed: Option<GeminiGenerateResponse> = None;
+        for attempt in 0..3u64 {
+            let response = self
+                .client
+                .post(&endpoint)
+                .header("x-goog-api-key", key.as_str())
+                .json(&payload)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .map_err(|e| format!("Gemini LLM HTTP request failed: {}", e));
 
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_else(|_| "Unknown server error".to_string());
-            return Err(format!("Gemini LLM error (HTTP {}): {}", status, truncate(&body, 250)));
+            match response {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        let body = resp
+                            .json::<GeminiGenerateResponse>()
+                            .await
+                            .map_err(|e| format!("Failed to parse Gemini LLM response JSON: {}", e))?;
+                        parsed = Some(body);
+                        break;
+                    }
+                    let body = resp
+                        .text()
+                        .await
+                        .unwrap_or_else(|_| "Unknown server error".to_string());
+                    last_err = format!("Gemini LLM error (HTTP {}): {}", status, truncate(&body, 250));
+                    if !is_transient_http_status(status) || attempt == 2 {
+                        return Err(last_err);
+                    }
+                }
+                Err(e) => {
+                    last_err = e;
+                    if attempt == 2 {
+                        return Err(last_err);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1000 * (attempt + 1))).await;
         }
 
-        let parsed: GeminiGenerateResponse = response
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse Gemini LLM response JSON: {}", e))?;
+        let parsed = parsed.ok_or_else(|| {
+            if last_err.is_empty() {
+                "Gemini LLM request failed without response".to_string()
+            } else {
+                last_err
+            }
+        })?;
 
         let content = extract_transcript(&parsed);
         if content.trim().is_empty() {
@@ -510,6 +541,13 @@ fn extract_transcript(resp: &GeminiGenerateResponse) -> String {
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::BAD_GATEWAY
+        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        || status == reqwest::StatusCode::GATEWAY_TIMEOUT
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
