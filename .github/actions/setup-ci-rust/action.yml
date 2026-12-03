@@ -55,6 +55,7 @@ runs:
         fi
 
     - name: Rust Cache
+      id: rust_cache
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: desktop
@@ -63,8 +64,9 @@ runs:
 
     # Swatinem/rust-cache prunes `~/.cargo/registry/index` to shrink archives, which makes
     # `cargo --offline` fail and forces a ~22s crates.io index sync on Windows. Caching the
-    # tiny sparse index (~2 MB) separately lets `--offline` pass in ~0.1s on cache hits.
+    # tiny sparse index (~1.8 MB) separately lets `--offline` work instantly on cache hits.
     - name: Cache Cargo Sparse Index
+      id: cargo_index
       uses: actions/cache@v4
       with:
         path: ~/.cargo/registry/index
@@ -72,14 +74,19 @@ runs:
         restore-keys: |
           cargo-index-v1-${{ runner.os }}-
 
-    # Enable `mold` on Linux (3-5x faster linking) and skip crates.io index updates
-    # (~22s saved on Windows) whenever `~/.cargo` already satisfies Cargo.lock offline.
+    # Enable `mold` on Linux (3-5x faster linking) and check in <10ms whether both the
+    # sparse index for Cargo.lock AND cached crate tarballs are on disk (avoids spawning
+    # `cargo metadata --offline`, which alone takes 22-43s under Windows Defender/NTFS).
     - name: Configure Fast Linker & Cargo Offline Mode
       shell: bash
       run: |
         if [ "${RUNNER_OS}" = "Linux" ] && command -v mold >/dev/null 2>&1; then
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "${GITHUB_ENV}"
         fi
-        if cargo metadata --manifest-path desktop/Cargo.toml --locked --offline >/dev/null 2>&1; then
+        CARGO_ROOT="${CARGO_HOME:-$HOME/.cargo}"
+        if command -v cygpath >/dev/null 2>&1; then
+          CARGO_ROOT="$(cygpath -u "${CARGO_ROOT}")"
+        fi
+        if [ "${{ steps.cargo_index.outputs.cache-hit }}" = "true" ] && [ "${{ steps.rust_cache.outputs.cache-hit }}" = "true" ] && compgen -G "${CARGO_ROOT}/registry/cache/*/*.crate" >/dev/null; then
           echo "CARGO_NET_OFFLINE=true" >> "${GITHUB_ENV}"
         fi

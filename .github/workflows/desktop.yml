@@ -334,11 +334,11 @@ jobs:
         with:
           fetch-depth: 1
 
-      # Reuses existing `staging-macos` Cargo cache (~809 MB release + debug crates) on Apple Silicon.
+      # Dedicated `staging-v2-macos` cache stores Apple Silicon non-LTO release + `--features local-telemetry` test crates.
       - name: Setup Rust & Cached Dependencies (macOS)
         uses: ./.github/actions/setup-ci-rust
         with:
-          rust-cache-key: "staging-macos"
+          rust-cache-key: "staging-v2-macos"
 
       # Disable LTO + align test features (`local-telemetry`) so macOS skips ThinLTO and double rebuilds.
       - name: Build & Test macOS
