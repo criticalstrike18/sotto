@@ -274,15 +274,21 @@ fn should_anim_timer_run(
     studio_visible: bool,
     studio_tab: i32,
     studio_preview_state: i32,
+    studio_preview_opt_idle: i32,
     was_listening: bool,
     last_studio_preview_state: i32,
 ) -> bool {
     if engine_state != 0 || opt_idle != 0 || was_listening {
         return true;
     }
-    studio_visible
-        && studio_tab == 2
-        && (studio_preview_state == 1 || last_studio_preview_state != studio_preview_state)
+    if !studio_visible || studio_tab != 2 {
+        return false;
+    }
+    // Keep preview animating across Listening (1), Transcribe (2), Success (3),
+    // Error (4), animated Idle presets, plus 1 settle frame on state transitions.
+    studio_preview_state != 0
+        || studio_preview_opt_idle != 0
+        || last_studio_preview_state != studio_preview_state
 }
 
 /// Drops the Studio window and all UI-thread history/icon caches so closing frees RAM.
@@ -3264,6 +3270,7 @@ fn wire_studio_window(
                 4 => studio.set_opt_error(opt),
                 _ => {}
             }
+            wake_pill_anim_timer();
             println!("[Studio Panel] Preview variant for state {} set to: {}", cur_state, opt);
             let _ = std::io::stdout().flush();
         }
@@ -7770,33 +7777,15 @@ fn load_or_create_ipc_token() -> String {
             // Live Studio Customization Preview Pill Animation:
             // Only animates when Studio Customization preview is active, never fighting
             // active Studio scrolling or live Pill recording over shared OpenGL VSync.
-            let (studio_tab, studio_preview) = if studio_vis {
+            idle_tick_divider = (idle_tick_divider + 1) % 100;
+            let (studio_tab, studio_preview, studio_preview_opt_idle) = if studio_vis {
                 with_studio(|s| {
                     let tab = s.get_active_tab();
                     let preview_state = s.get_active_state();
+                    let preview_opt_idle = s.get_opt_idle();
                     if tab == 2 {
-                        if preview_state == 1 && !is_listening && !studio_scrolling && elapsed_nav_ms >= 220 {
-                            studio_anim_tick += dt_ratio;
-                            s.set_anim_tick(studio_anim_tick);
-                            // Organic waveform animation during Listening preview
-                            let t = studio_anim_tick * 0.14;
-                            let b3 = 3.5 + (t * 1.5).sin().abs() * 10.5;
-                            let b2 = 3.0 + ((t + 0.6) * 1.3).sin().abs() * 7.5;
-                            let b4 = 3.0 + ((t + 1.2) * 1.3).sin().abs() * 7.5;
-                            let b1 = 3.0 + ((t + 0.3) * 1.0).sin().abs() * 5.0;
-                            let b5 = 3.0 + ((t + 0.9) * 1.0).sin().abs() * 5.0;
-                            s.set_bar1_h(b1);
-                            s.set_bar2_h(b2);
-                            s.set_bar3_h(b3);
-                            s.set_bar4_h(b4);
-                            s.set_bar5_h(b5);
-                            let preview_sec = (studio_anim_tick as u64 / 50) % 60;
-                            if render_cache.should_update_studio_timer(preview_sec) {
-                                s.set_timer_text(format!("0:{:02}", preview_sec).into());
-                                s.set_timer_sec(preview_sec as i32);
-                            }
-                        } else if preview_state != 1 && last_studio_preview_state != preview_state {
-                            // Settle to static rest exactly ONCE on state change (prevents 50Hz layout churn)
+                        if preview_state != 1 && last_studio_preview_state != preview_state {
+                            // Settle bars/timer to static rest once when leaving Listening preview.
                             s.set_bar1_h(3.0);
                             s.set_bar2_h(3.0);
                             s.set_bar3_h(3.0);
@@ -7806,13 +7795,44 @@ fn load_or_create_ipc_token() -> String {
                             s.set_timer_sec(0);
                             render_cache.reset_studio_timer();
                         }
+                        if !is_listening && !studio_scrolling && elapsed_nav_ms >= 220 {
+                            if preview_state == 1 {
+                                studio_anim_tick += dt_ratio;
+                                s.set_anim_tick(studio_anim_tick);
+                                // Organic waveform animation during Listening preview
+                                let t = studio_anim_tick * 0.14;
+                                let b3 = 3.5 + (t * 1.5).sin().abs() * 10.5;
+                                let b2 = 3.0 + ((t + 0.6) * 1.3).sin().abs() * 7.5;
+                                let b4 = 3.0 + ((t + 1.2) * 1.3).sin().abs() * 7.5;
+                                let b1 = 3.0 + ((t + 0.3) * 1.0).sin().abs() * 5.0;
+                                let b5 = 3.0 + ((t + 0.9) * 1.0).sin().abs() * 5.0;
+                                s.set_bar1_h(b1);
+                                s.set_bar2_h(b2);
+                                s.set_bar3_h(b3);
+                                s.set_bar4_h(b4);
+                                s.set_bar5_h(b5);
+                                let preview_sec = (studio_anim_tick as u64 / 50) % 60;
+                                if render_cache.should_update_studio_timer(preview_sec) {
+                                    s.set_timer_text(format!("0:{:02}", preview_sec).into());
+                                    s.set_timer_sec(preview_sec as i32);
+                                }
+                            } else if preview_state != 0 {
+                                // Transcribe (2), Success (3), Error (4): advance anim-tick identically to real pill.
+                                studio_anim_tick += dt_ratio;
+                                s.set_anim_tick(studio_anim_tick);
+                            } else if preview_opt_idle != 0 && idle_tick_divider % 4 == 0 {
+                                // Animated Idle variants (Standby LED / Edge Accent) breathe at 1/4 cadence.
+                                studio_anim_tick += dt_ratio;
+                                s.set_anim_tick(studio_anim_tick);
+                            }
+                        }
                         last_studio_preview_state = preview_state;
                     }
-                    (tab, preview_state)
+                    (tab, preview_state, preview_opt_idle)
                 })
-                .unwrap_or((-1, -1))
+                .unwrap_or((-1, -1, 0))
             } else {
-                (-1, -1)
+                (-1, -1, 0)
             };
 
             let opt_idle = ACTIVE_OPT_IDLE.load(Ordering::Relaxed);
@@ -7929,7 +7949,6 @@ fn load_or_create_ipc_token() -> String {
                 }
 
                 if cur_state == 0 {
-                    idle_tick_divider = (idle_tick_divider + 1) % 100;
                     if opt_idle != 0 && idle_tick_divider % 4 == 0 && !throttle_pill_for_studio {
                         tick += dt_ratio;
                         if let Some(p) = &pill_opt {
@@ -7950,6 +7969,7 @@ fn load_or_create_ipc_token() -> String {
                 studio_vis,
                 studio_tab,
                 studio_preview,
+                studio_preview_opt_idle,
                 was_listening,
                 last_studio_preview_state,
             ) {
@@ -7967,6 +7987,7 @@ fn load_or_create_ipc_token() -> String {
         studio_visible.load(Ordering::Relaxed),
         -1,
         -1,
+        0,
         false,
         -1,
     ) {
@@ -8069,6 +8090,7 @@ fn load_or_create_ipc_token() -> String {
                             with_studio(|s| {
                                 s.set_active_tab(2);
                             });
+                            wake_pill_anim_timer();
                         });
                     } else if msg.contains("TRIGGER_RETRY") {
                         let p_weak = p_weak_ipc.clone();
@@ -8492,23 +8514,31 @@ mod tests {
     #[test]
     fn test_should_anim_timer_run_gates_idle_and_wakes_on_activity() {
         // Static Idle with Studio closed: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, false, 0, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 0, false, 0, 0, 0, false, -1));
         // Static Idle on Dictations or Providers tab: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, true, 0, 1, false, -1));
-        assert!(!should_anim_timer_run(0, 0, true, 1, 1, false, -1));
-        // Tab 2 Preview in non-listening settled state: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, true, 2, 0, false, 0));
-        // Tab 2 Preview switching from Listening(1) -> Idle(0): 1 settle frame runs.
-        assert!(should_anim_timer_run(0, 0, true, 2, 0, false, 1));
-        // Tab 2 Preview Listening(1): active.
-        assert!(should_anim_timer_run(0, 0, true, 2, 1, false, 1));
+        assert!(!should_anim_timer_run(0, 0, true, 0, 1, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 0, true, 1, 1, 0, false, -1));
+        // Tab 2 Preview in static Idle (opt 0) settled state: stopped (0 Hz).
+        assert!(!should_anim_timer_run(0, 0, true, 2, 0, 0, false, 0));
+        // Tab 2 Preview in animated Idle variants (opt 1 / 2): active.
+        assert!(should_anim_timer_run(0, 0, true, 2, 0, 1, false, 0));
+        assert!(should_anim_timer_run(0, 0, true, 2, 0, 2, false, 0));
+        // Tab 2 Preview switching from Listening(1) -> static Idle(0): 1 settle frame runs.
+        assert!(should_anim_timer_run(0, 0, true, 2, 0, 0, false, 1));
+        // Tab 2 Preview Listening(1), Transcribe(2), Success(3), Error(4): all active.
+        assert!(should_anim_timer_run(0, 0, true, 2, 1, 0, false, 1));
+        assert!(should_anim_timer_run(0, 0, true, 2, 2, 0, false, 2));
+        assert!(should_anim_timer_run(0, 0, true, 2, 3, 0, false, 3));
+        assert!(should_anim_timer_run(0, 0, true, 2, 4, 0, false, 4));
         // Animated pill idle option (opt_idle != 0): active.
-        assert!(should_anim_timer_run(0, 1, false, 0, 0, false, -1));
-        // Recording/transcribing/success/error: active.
-        assert!(should_anim_timer_run(1, 0, false, 0, 0, false, -1));
-        assert!(should_anim_timer_run(2, 0, false, 0, 0, false, -1));
+        assert!(should_anim_timer_run(0, 1, false, 0, 0, 0, false, -1));
+        // Recording/transcribing/success/error on live pill: active.
+        assert!(should_anim_timer_run(1, 0, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(2, 0, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(3, 0, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(4, 0, false, 0, 0, 0, false, -1));
         // Exiting listening: 1 settle frame runs (`was_listening`).
-        assert!(should_anim_timer_run(0, 0, false, 0, 0, true, -1));
+        assert!(should_anim_timer_run(0, 0, false, 0, 0, 0, true, -1));
     }
 
     #[test]

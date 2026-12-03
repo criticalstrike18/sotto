@@ -392,7 +392,7 @@ component VoicePill inherits Rectangle {
 
     // ==================== SUCCESS OPTIONS ====================\
     if root.active-state == 3 : Rectangle {
-        // Option A: Minimal Check (Centered 20px SVG)
+        // Option A: Minimal Check (Centered 20px SVG with gentle confirm pulse)
         if root.current-opt() == 0 : Image {
             source: @image-url("../assets/icons/check.svg");
             width: 20px;
@@ -400,16 +400,17 @@ component VoicePill inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             image-fit: contain;
+            opacity: 0.65 + 0.35 * abs(sin(root.anim-tick * 6.0deg));
         }
 
-        // Option B: Ring Check (Check enclosed in 22px Emerald Circle)
+        // Option B: Ring Check (Check enclosed in 22px Emerald Halo Pulse)
         if root.current-opt() == 1 : Rectangle {
             width: 22px;
             height: 22px;
             border-radius: 11px;
-            background: Theme.success-deep.with-alpha(0.18);
+            background: Theme.success-deep.with-alpha(0.12 + 0.16 * abs(sin(root.anim-tick * 6.0deg)));
             border-width: 1px;
-            border-color: Theme.success-deep.with-alpha(0.6);
+            border-color: Theme.success-deep.with-alpha(0.45 + 0.45 * abs(sin(root.anim-tick * 6.0deg)));
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
 
@@ -423,7 +424,7 @@ component VoicePill inherits Rectangle {
             }
         }
 
-        // Option C: Double Pip Confirmed
+        // Option C: Double Pip Confirmed (Sequential confirmation pulse)
         if root.current-opt() == 2 : HorizontalLayout {
             spacing: Theme.space-4;
             alignment: center;
@@ -431,8 +432,22 @@ component VoicePill inherits Rectangle {
             y: (parent.height - self.height) / 2;
             height: 20px;
 
-            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Theme.success-deep; y: 7.5px; }
-            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Theme.success-deep; y: 7.5px; }
+            Rectangle {
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.success-deep;
+                y: 7.5px;
+                opacity: 0.4 + 0.6 * abs(sin(root.anim-tick * 7.0deg));
+            }
+            Rectangle {
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.success-deep;
+                y: 7.5px;
+                opacity: 0.4 + 0.6 * abs(sin((root.anim-tick * 7.0 + 60.0) * 1deg));
+            }
         }
     }
 
@@ -449,14 +464,14 @@ component VoicePill inherits Rectangle {
             opacity: 0.6 + 0.4 * abs(sin(root.anim-tick * 8.0deg));
         }
 
-        // Option B: Retry Pulse (Red Aura Halo)
+        // Option B: Breath Loop (Red Aura Halo)
         if root.current-opt() == 1 : Rectangle {
             width: 22px;
             height: 22px;
             border-radius: 11px;
-            background: Theme.danger.with-alpha(0.2);
+            background: Theme.danger.with-alpha(0.12 + 0.18 * abs(sin(root.anim-tick * 5.0deg)));
             border-width: 1px;
-            border-color: Theme.danger.with-alpha(0.7);
+            border-color: Theme.danger.with-alpha(0.4 + 0.5 * abs(sin(root.anim-tick * 5.0deg)));
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
 
@@ -467,6 +482,7 @@ component VoicePill inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 image-fit: contain;
+                opacity: 0.65 + 0.35 * abs(sin(root.anim-tick * 5.0deg));
             }
         }
 
