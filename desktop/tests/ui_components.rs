@@ -169,7 +169,7 @@ fn test_section_header_roundtrip_and_stability() {
 fn test_tab_bar_defaults_and_routing() {
     ensure_testing_backend();
     let t = TabBar::new().expect("TabBar must instantiate");
-    assert_eq!(t.get_labels().row_count(), 3);
+    assert_eq!(t.get_labels().row_count(), 4);
     assert_eq!(t.get_active_tab(), 0);
     approx(t.get_bar_h(), 36.0, "bar-h");
 

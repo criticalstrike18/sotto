@@ -328,7 +328,7 @@ fn effective_studio_metrics(s: &StudioWindow) -> (u32, f32, f32, bool) {
 }
 
 /// Returns `(phys_w, visible_h, scale, realized)` calibrated per Studio tab
-/// (`156px` chrome on Tab 0 Dictations; `100px` chrome on Tab 1/Tab 2).
+/// (`156px` chrome on Tab 0 Dictations; `100px` chrome on Tab 1/Tab 2/Tab 3).
 fn effective_tab_visible_h(s: &StudioWindow, active_tab: i32) -> (u32, f32, f32, bool) {
     let (phys_w, logical_h, scale, realized) = effective_studio_metrics(s);
     let reserved = if active_tab == 0 {
@@ -340,6 +340,7 @@ fn effective_tab_visible_h(s: &StudioWindow, active_tab: i32) -> (u32, f32, f32,
         let prop_h = match active_tab {
             1 => s.get_providers_viewport_height(),
             2 => s.get_custom_viewport_height(),
+            3 => s.get_about_viewport_height(),
             _ => s.get_history_viewport_height(),
         };
         if prop_h > 50.0 {
@@ -675,6 +676,16 @@ fn sync_studio_dimensions(s: &StudioWindow, force_refill: bool) {
                 s.set_custom_scroll_progress(eng.progress());
             });
         }
+    } else if active_tab == 3 {
+        let about_content_h = s.get_about_content_height();
+        if about_content_h > 0.0 {
+            sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                let mut eng = scroller.borrow_mut();
+                eng.set_dimensions(about_content_h, visible_h);
+                s.set_about_can_scroll(about_content_h > visible_h);
+                s.set_about_scroll_progress(eng.progress());
+            });
+        }
     }
 
     if sotto_desktop::smooth_scroll::any_studio_scroller_animating()
@@ -735,6 +746,10 @@ fn handle_touch_pan_gesture(wparam: usize, lparam: isize, active_tab: i32, dpi_s
                 });
             } else if active_tab == 2 {
                 sotto_desktop::smooth_scroll::CUSTOM_SCROLLER.with(|scroller| {
+                    scroller.borrow_mut().scroll_by(dy);
+                });
+            } else if active_tab == 3 {
+                sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
                     scroller.borrow_mut().scroll_by(dy);
                 });
             }
@@ -895,6 +910,11 @@ unsafe extern "system" fn studio_subclass_wndproc(
                         let mut engine = scroller.borrow_mut();
                         engine.on_wheel_accelerated(delta);
                     });
+                } else if active_tab == 3 {
+                    sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                        let mut engine = scroller.borrow_mut();
+                        engine.on_wheel_accelerated(delta);
+                    });
                 }
                 wake_scroll_driver();
                 return 0;
@@ -1025,6 +1045,10 @@ unsafe extern "system" fn studio_subclass_wndproc(
                     });
                 } else if active_tab == 2 {
                     sotto_desktop::smooth_scroll::CUSTOM_SCROLLER.with(|scroller| {
+                        handled = dispatch_key(&mut scroller.borrow_mut());
+                    });
+                } else if active_tab == 3 {
+                    sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
                         handled = dispatch_key(&mut scroller.borrow_mut());
                     });
                 } else {
@@ -2420,6 +2444,364 @@ fn setup_floating_pill_window(pill: &FloatingPillWindow) -> bool {
     false
 }
 
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OtaUiPhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Ready,
+    Error,
+}
+
+impl OtaUiPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Checking => "checking",
+            Self::UpToDate => "up_to_date",
+            Self::Available => "available",
+            Self::Downloading => "downloading",
+            Self::Ready => "ready",
+            Self::Error => "error",
+        }
+    }
+}
+
+struct OtaRuntimeState {
+    phase: OtaUiPhase,
+    status_text: String,
+    latest_version: String,
+    release_notes: String,
+    release_url: String,
+    download_progress: f32,
+    available: Option<sotto_desktop::updater::AvailableUpdate>,
+    staged: Option<sotto_desktop::updater::StagedUpdate>,
+    in_flight: bool,
+    applying: bool,
+    auto_apply_attempted: bool,
+}
+
+static GLOBAL_OTA_STATE: std::sync::OnceLock<Mutex<OtaRuntimeState>> = std::sync::OnceLock::new();
+static CACHED_BACKEND_SUMMARY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn global_ota_state() -> &'static Mutex<OtaRuntimeState> {
+    GLOBAL_OTA_STATE.get_or_init(|| {
+        Mutex::new(OtaRuntimeState {
+            phase: OtaUiPhase::Idle,
+            status_text: "Updates follow your current release channel.".to_string(),
+            latest_version: String::new(),
+            release_notes: String::new(),
+            release_url: channel_release_page_url(
+                sotto_desktop::updater::BuildMetadata::current().channel,
+            )
+            .to_string(),
+            download_progress: 0.0,
+            available: None,
+            staged: None,
+            in_flight: false,
+            applying: false,
+            auto_apply_attempted: false,
+        })
+    })
+}
+
+fn channel_release_page_url(channel: sotto_desktop::updater::UpdateChannel) -> &'static str {
+    match channel {
+        sotto_desktop::updater::UpdateChannel::Staging => {
+            "https://github.com/criticalstrike18/sotto/releases/tag/staging-latest"
+        }
+        sotto_desktop::updater::UpdateChannel::Stable => {
+            "https://github.com/criticalstrike18/sotto/releases/latest"
+        }
+    }
+}
+
+fn cached_backend_summary() -> &'static str {
+    CACHED_BACKEND_SUMMARY
+        .get_or_init(|| router::hardware::detect_hardware_profile().capability_summary.clone())
+        .as_str()
+}
+
+fn notify_about_ui_refresh() {
+    let _ = slint::invoke_from_event_loop(|| {
+        with_studio(|s| sync_about_ui_from_ota(s));
+    });
+}
+
+fn sync_about_ui_from_ota(s: &StudioWindow) {
+    let meta = sotto_desktop::updater::BuildMetadata::current();
+    let cfg = config::AppConfig::load();
+    s.set_about_version(meta.display_version().into());
+    s.set_about_channel_badge(meta.channel_badge().into());
+    s.set_about_is_staging(meta.channel == sotto_desktop::updater::UpdateChannel::Staging);
+    s.set_about_git_sha(meta.git_sha.into());
+    s.set_about_build_utc(meta.build_utc.into());
+    s.set_about_backend(cached_backend_summary().into());
+    s.set_about_auto_update(cfg.auto_update_enabled);
+
+    if let Ok(st) = global_ota_state().lock() {
+        s.set_about_update_state(st.phase.as_str().into());
+        s.set_about_update_status_text(st.status_text.as_str().into());
+        s.set_about_latest_version(st.latest_version.as_str().into());
+        s.set_about_release_notes(st.release_notes.as_str().into());
+        s.set_about_download_progress(st.download_progress);
+        s.set_about_release_url(st.release_url.as_str().into());
+    }
+}
+
+fn take_ready_staged_update_for_idle_apply() -> Option<sotto_desktop::updater::StagedUpdate> {
+    let mut st = global_ota_state().lock().ok()?;
+    if st.applying || st.in_flight || st.auto_apply_attempted {
+        return None;
+    }
+    let staged = st.staged.clone()?;
+    st.auto_apply_attempted = true;
+    Some(staged)
+}
+
+async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
+    let mut last_pct: f32 = -1.0;
+    let res = sotto_desktop::updater::download_and_stage(&avail, |done, total| {
+        if total > 0 {
+            let pct = (done as f32 / total as f32).clamp(0.0, 1.0);
+            if pct - last_pct >= 0.02 || pct >= 0.999 {
+                last_pct = pct;
+                if let Ok(mut st) = global_ota_state().lock() {
+                    st.download_progress = pct;
+                    st.status_text = format!(
+                        "Downloading v{} ({:.0}%)...",
+                        avail.version,
+                        pct * 100.0
+                    );
+                }
+                notify_about_ui_refresh();
+            }
+        }
+    })
+    .await;
+
+    match res {
+        Ok(staged) => {
+            let ready_msg = format!(
+                "v{} downloaded and SHA-256 verified. Ready to restart.",
+                staged.version
+            );
+            telemetry::record_event(
+                "ota_update_staged",
+                serde_json::json!({
+                    "version": staged.version,
+                    "git_sha": staged.git_sha,
+                }),
+            );
+            if let Ok(mut st) = global_ota_state().lock() {
+                st.in_flight = false;
+                st.phase = OtaUiPhase::Ready;
+                st.download_progress = 1.0;
+                st.status_text = ready_msg;
+                st.staged = Some(staged);
+                st.auto_apply_attempted = false;
+            }
+        }
+        Err(e) => {
+            eprintln!("[Updater] Stage download failed: {}", e);
+            if let Ok(mut st) = global_ota_state().lock() {
+                st.in_flight = false;
+                st.phase = OtaUiPhase::Error;
+                st.download_progress = 0.0;
+                st.status_text = e;
+            }
+        }
+    }
+    notify_about_ui_refresh();
+}
+
+fn spawn_ota_check(auto_stage_if_enabled: bool) {
+    let local = sotto_desktop::updater::BuildMetadata::current();
+    {
+        let Ok(mut st) = global_ota_state().lock() else {
+            return;
+        };
+        if st.in_flight || st.applying {
+            return;
+        }
+        if auto_stage_if_enabled && st.staged.is_some() {
+            return;
+        }
+        st.in_flight = true;
+        st.phase = OtaUiPhase::Checking;
+        st.status_text = format!("Checking {} channel for updates...", local.channel.as_str());
+    }
+    notify_about_ui_refresh();
+
+    shared_tokio().spawn(async move {
+        match sotto_desktop::updater::check_for_updates(&local, None).await {
+            Ok(sotto_desktop::updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
+                if let Ok(mut st) = global_ota_state().lock() {
+                    st.in_flight = false;
+                    st.phase = OtaUiPhase::UpToDate;
+                    st.latest_version = latest_version;
+                    st.release_notes.clear();
+                    st.available = None;
+                    st.download_progress = 0.0;
+                    st.status_text = format!("You're up to date (v{}).", local.display_version());
+                }
+                notify_about_ui_refresh();
+            }
+            Ok(sotto_desktop::updater::UpdateCheckOutcome::Available(avail)) => {
+                let should_stage =
+                    auto_stage_if_enabled && config::AppConfig::load().auto_update_enabled;
+                if let Ok(mut st) = global_ota_state().lock() {
+                    st.latest_version = avail.version.clone();
+                    st.release_notes = avail.notes.clone();
+                    st.release_url = channel_release_page_url(avail.channel).to_string();
+                    st.available = Some(avail.clone());
+                    st.staged = None;
+                    st.download_progress = 0.0;
+                    if should_stage {
+                        st.phase = OtaUiPhase::Downloading;
+                        st.status_text = format!("Downloading v{} in background...", avail.version);
+                    } else {
+                        st.in_flight = false;
+                        st.phase = OtaUiPhase::Available;
+                        st.status_text = format!(
+                            "Update v{} is available on your {} channel.",
+                            avail.version,
+                            avail.channel.as_str()
+                        );
+                    }
+                }
+                notify_about_ui_refresh();
+                if should_stage {
+                    run_stage_download(avail).await;
+                }
+            }
+            Err(e) => {
+                if auto_stage_if_enabled {
+                    eprintln!("[Updater] Background update check deferred: {}", e);
+                    if let Ok(mut st) = global_ota_state().lock() {
+                        st.in_flight = false;
+                        if st.staged.is_some() {
+                            st.phase = OtaUiPhase::Ready;
+                        } else {
+                            st.phase = OtaUiPhase::Idle;
+                            st.status_text =
+                                "Updates follow your current release channel.".to_string();
+                        }
+                    }
+                } else {
+                    eprintln!("[Updater] Update check failed: {}", e);
+                    if let Ok(mut st) = global_ota_state().lock() {
+                        st.in_flight = false;
+                        st.phase = OtaUiPhase::Error;
+                        st.status_text = e;
+                    }
+                }
+                notify_about_ui_refresh();
+            }
+        }
+    });
+}
+
+fn spawn_ota_download(avail: sotto_desktop::updater::AvailableUpdate) {
+    {
+        let Ok(mut st) = global_ota_state().lock() else {
+            return;
+        };
+        if st.in_flight || st.applying {
+            return;
+        }
+        st.in_flight = true;
+        st.phase = OtaUiPhase::Downloading;
+        st.download_progress = 0.0;
+        st.status_text = format!("Downloading v{}...", avail.version);
+    }
+    notify_about_ui_refresh();
+    shared_tokio().spawn(async move {
+        run_stage_download(avail).await;
+    });
+}
+
+fn execute_ota_swap_and_restart(
+    staged: sotto_desktop::updater::StagedUpdate,
+    silent_background: bool,
+) {
+    {
+        let Ok(mut st) = global_ota_state().lock() else {
+            return;
+        };
+        if st.applying {
+            return;
+        }
+        st.applying = true;
+    }
+
+    if let Err(e) = sotto_desktop::updater::swap_staged_binary(&staged) {
+        eprintln!("[Updater] Binary swap failed: {}", e);
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.applying = false;
+            st.phase = OtaUiPhase::Error;
+            st.status_text = e;
+        }
+        notify_about_ui_refresh();
+        return;
+    }
+
+    telemetry::record_event(
+        "ota_update_applying",
+        serde_json::json!({
+            "version": staged.version,
+            "git_sha": staged.git_sha,
+            "silent_background": silent_background,
+        }),
+    );
+    telemetry::flush();
+
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    if send_audio_ctrl(AudioCtrlCmd::Shutdown {
+        drop_recorder: true,
+        ack: ack_tx,
+    }) {
+        let _ = ack_rx.recv_timeout(Duration::from_millis(600));
+    }
+    media::shutdown();
+
+    if let Err(e) = sotto_desktop::updater::spawn_updated_binary(&staged, silent_background) {
+        eprintln!("[Updater] Relaunch failed: {}", e);
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.applying = false;
+            st.phase = OtaUiPhase::Error;
+            st.status_text = e;
+        }
+        notify_about_ui_refresh();
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0,
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    std::process::exit(0);
+}
+
 /// Helper to wire callbacks to a newly instantiated StudioWindow
 fn wire_studio_window(
     studio: &StudioWindow,
@@ -2469,12 +2851,15 @@ fn wire_studio_window(
     let mut cached_dim_key: (i32, u32, u32, u64) = (-1, 0, 0, 0);
     let mut cached_prov_dim: (i32, i32) = (-1, -1);
     let mut cached_custom_dim: (i32, i32) = (-1, -1);
+    let mut cached_about_dim: (i32, i32) = (-1, -1);
     let mut last_tab: i32 = -1;
     let mut last_written_progress: f32 = -1.0;
     let mut last_written_providers_progress: f32 = -1.0;
     let mut last_providers_can_scroll: Option<bool> = None;
     let mut last_written_custom_progress: f32 = -1.0;
     let mut last_custom_can_scroll: Option<bool> = None;
+    let mut last_written_about_progress: f32 = -1.0;
+    let mut last_about_can_scroll: Option<bool> = None;
     #[cfg(target_os = "windows")]
     let mut is_subclassed: bool = false;
 
@@ -2512,6 +2897,7 @@ fn wire_studio_window(
                 cached_dim_key = (-1, 0, 0, 0);
                 cached_prov_dim = (-1, -1);
                 cached_custom_dim = (-1, -1);
+                cached_about_dim = (-1, -1);
             }
 
             let win_size = s.window().size();
@@ -2629,6 +3015,46 @@ fn wire_studio_window(
                         }
                     }
                 });
+            } else if active_tab == 3 {
+                let about_content_h = s.get_about_content_height();
+                let about_visible_h = visible_h;
+                let about_dim_key = (about_content_h.round() as i32, about_visible_h.round() as i32);
+                if about_content_h > 0.0 && about_dim_key != cached_about_dim {
+                    cached_about_dim = about_dim_key;
+                    sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                        let mut eng = scroller.borrow_mut();
+                        eng.set_dimensions(about_content_h, about_visible_h);
+                        let progress = eng.progress();
+                        last_written_about_progress = progress;
+                        s.set_about_scroll_progress(progress);
+                    });
+                    let about_can_scroll = about_content_h > about_visible_h;
+                    if last_about_can_scroll != Some(about_can_scroll) {
+                        last_about_can_scroll = Some(about_can_scroll);
+                        s.set_about_can_scroll(about_can_scroll);
+                    }
+                }
+
+                sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                    let mut engine = scroller.borrow_mut();
+                    if let Some(new_y) = engine.tick() {
+                        let snapped_y = (new_y * scale).round() / scale;
+                        s.set_about_viewport_y(snapped_y);
+                        s.set_about_is_scrolling(true);
+                        let progress = engine.progress();
+                        if (progress - last_written_about_progress).abs() >= 0.005 {
+                            last_written_about_progress = progress;
+                            s.set_about_scroll_progress(progress);
+                        }
+                    } else if !engine.is_animating() {
+                        s.set_about_is_scrolling(false);
+                        let progress = engine.progress();
+                        if (progress - last_written_about_progress).abs() >= 0.005 {
+                            last_written_about_progress = progress;
+                            s.set_about_scroll_progress(progress);
+                        }
+                    }
+                });
             }
 
             #[cfg(target_os = "windows")]
@@ -2697,6 +3123,21 @@ fn wire_studio_window(
         }
     });
 
+    let s_weak_about_drag = s_weak.clone();
+    studio.on_about_drag_scroll(move |norm_y| {
+        mark_studio_nav_activity();
+        if let Some(s) = s_weak_about_drag.upgrade() {
+            sync_studio_dimensions(&s, false);
+            sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                let mut engine = scroller.borrow_mut();
+                let max_s = engine.max_scroll_limit();
+                let target = -norm_y.clamp(0.0, 1.0) * max_s;
+                engine.scroll_to(target);
+            });
+            wake_scroll_driver();
+        }
+    });
+
     // Initialize studio stage preview with live pill's active options and config
     if let Some(p) = pill_weak.upgrade() {
         let cfg = config::AppConfig::load();
@@ -2717,6 +3158,57 @@ fn wire_studio_window(
         #[cfg(not(target_os = "windows"))]
         studio.set_launch_on_startup(cfg.launch_on_startup);
     }
+
+    sync_about_ui_from_ota(&studio);
+
+    studio.on_check_for_updates(move || {
+        spawn_ota_check(false);
+    });
+
+    studio.on_install_or_restart_update(move || {
+        let (staged_opt, avail_opt) = match global_ota_state().lock() {
+            Ok(st) => {
+                if st.applying {
+                    return;
+                }
+                (
+                    st.staged.clone(),
+                    if !st.in_flight {
+                        st.available.clone()
+                    } else {
+                        None
+                    },
+                )
+            }
+            Err(_) => return,
+        };
+        if let Some(staged) = staged_opt {
+            execute_ota_swap_and_restart(staged, false);
+        } else if let Some(avail) = avail_opt {
+            spawn_ota_download(avail);
+        }
+    });
+
+    let s_weak_auto_upd = s_weak.clone();
+    studio.on_toggle_auto_update(move || {
+        let mut cfg = config::AppConfig::load();
+        cfg.auto_update_enabled = !cfg.auto_update_enabled;
+        let _ = cfg.save();
+        if let Some(s) = s_weak_auto_upd.upgrade() {
+            s.set_about_auto_update(cfg.auto_update_enabled);
+        }
+    });
+
+    studio.on_open_release_page(move || {
+        let url = global_ota_state()
+            .lock()
+            .map(|st| st.release_url.clone())
+            .unwrap_or_else(|_| {
+                channel_release_page_url(sotto_desktop::updater::BuildMetadata::current().channel)
+                    .to_string()
+            });
+        open_external_url(&url);
+    });
 
     // 1. Cycle state (Preview Only in Studio Stage: does not mutate live pill or trigger recording)
     let s_weak_cycle = s_weak.clone();
@@ -3443,16 +3935,7 @@ fn wire_studio_window(
             "https://console.groq.com/keys"
         };
         println!("[Providers] Opening console: {}", url);
-        #[cfg(target_os = "windows")]
-        {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", url])
-                .spawn();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-        }
+        open_external_url(url);
     });
 
     // Local Model callbacks (Company selection, Precision variant selection, Download+Warmup, Cancel, Delete)
@@ -3938,6 +4421,7 @@ fn wire_studio_window(
         println!("[Studio Suite] Tab switched to: {}", match tab {
             0 => "Dictations",
             1 => "Providers",
+            3 => "About",
             _ => "Customization",
         });
         let _ = std::io::stdout().flush();
@@ -4065,6 +4549,7 @@ fn toggle_studio_window(
                 s.set_launch_on_startup(cfg.launch_on_startup);
             }
             s.set_purge_confirm_armed(false);
+            sync_about_ui_from_ota(s);
             let _ = s.show();
             bring_studio_to_front(s);
             hydrate_studio_history_nonblocking(s, history_queue.db(), 500);
@@ -5813,6 +6298,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    sotto_desktop::updater::handle_post_update_startup(&args);
     let is_startup = args.iter().any(|arg| arg == "--startup");
     let is_record_test = args.iter().any(|arg| arg == "--record-test");
     let is_transcribe_test = args.iter().any(|arg| arg == "--transcribe-test");
@@ -7750,6 +8236,7 @@ fn load_or_create_ipc_token() -> String {
     let safety_trim = Arc::clone(&safety_net);
     let hq_trim = Arc::clone(&history_queue);
     let transcriber_trim = Arc::clone(&transcriber);
+    let studio_visible_trim = Arc::clone(&studio_visible);
     let mut gpu_pressure_streak: u32 = 0;
     let mut pressure_evicted: bool = false;
     let mut pressure_clear_streak: u32 = 0;
@@ -7870,6 +8357,45 @@ fn load_or_create_ipc_token() -> String {
                     println!("[Memory Optimizer] Idle maintenance applied (working set trimmed)");
                     let _ = std::io::stdout().flush();
                 }
+
+                // Silent 5-minute deep-idle auto-apply when CPU/VRAM compaction window is quiet,
+                // zero retryable audio is buffered, and Studio is not actively open.
+                if !studio_visible_trim.load(Ordering::SeqCst)
+                    && !safety_trim.has_retryable_audio()
+                    && inactivity_timer.idle_elapsed() >= router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT
+                    && config::AppConfig::load().auto_update_enabled
+                {
+                    if let Some(staged) = take_ready_staged_update_for_idle_apply() {
+                        println!(
+                            "[Updater] 5m deep-idle window reached -> silently applying v{}",
+                            staged.version
+                        );
+                        let _ = std::io::stdout().flush();
+                        execute_ota_swap_and_restart(staged, true);
+                    }
+                }
+            }
+        },
+    );
+
+    // Initial background update check (~15s after boot) + periodic 6h channel poll when auto-update is enabled.
+    let ota_boot_timer = slint::Timer::default();
+    ota_boot_timer.start(
+        slint::TimerMode::SingleShot,
+        Duration::from_secs(15),
+        move || {
+            if config::AppConfig::load().auto_update_enabled {
+                spawn_ota_check(true);
+            }
+        },
+    );
+    let ota_periodic_timer = slint::Timer::default();
+    ota_periodic_timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(6 * 3600),
+        move || {
+            if config::AppConfig::load().auto_update_enabled {
+                spawn_ota_check(true);
             }
         },
     );

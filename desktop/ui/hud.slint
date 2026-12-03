@@ -671,6 +671,7 @@ export component StudioWindow inherits Window {
     out property <length> history-viewport-height: Math.max(100px, self.height - 156px);
     out property <length> providers-viewport-height: Math.max(100px, self.height - 100px);
     out property <length> custom-viewport-height: Math.max(100px, self.height - 100px);
+    out property <length> about-viewport-height: Math.max(100px, self.height - 100px);
 
     callback select-tab(int);
     callback copy-history-item(int, string);
@@ -786,6 +787,33 @@ export component StudioWindow inherits Window {
     in-out property <bool> providers-is-scrolling: false;
     in-out property <bool> providers-can-scroll: false;
     callback providers-drag-scroll(float);
+
+    // Tab 3: About & OTA Updates
+    in-out property <string> about-version: "0.1.3";
+    in-out property <string> about-channel-badge: "Local Build";
+    in-out property <bool> about-is-staging: false;
+    in-out property <string> about-git-sha: "local";
+    in-out property <string> about-build-utc: "dev";
+    in-out property <string> about-backend: "CPU";
+    in-out property <bool> about-auto-update: true;
+    in-out property <string> about-update-state: "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "ready" | "error"
+    in-out property <string> about-update-status-text: "Updates follow your current release channel.";
+    in-out property <string> about-latest-version: "";
+    in-out property <string> about-release-notes: "";
+    in-out property <float> about-download-progress: 0.0;
+    in-out property <string> about-release-url: "";
+    callback check-for-updates();
+    callback install-or-restart-update();
+    callback toggle-auto-update();
+    callback open-release-page();
+
+    // Tab 3 smooth scrolling
+    in-out property <length> about-viewport-y: 0px;
+    in-out property <length> about-content-height: about_content_layout.preferred-height;
+    in-out property <float> about-scroll-progress: 0.0;
+    in-out property <bool> about-is-scrolling: false;
+    in-out property <bool> about-can-scroll: false;
+    callback about-drag-scroll(float);
 
     in-out property <int> active-state: 0;
     in-out property <int> opt-idle: 0;
@@ -4276,6 +4304,453 @@ export component StudioWindow inherits Window {
                 }
             }
         }
+
+            // =====================================================================
+            // TAB 3: ABOUT, RELEASE CHANNEL & OTA UPDATES
+            // =====================================================================
+            about_container := Rectangle {
+                visible: root.active-tab == 3;
+                width: parent.width;
+                height: parent.height;
+                clip: true;
+
+                about_flick := Flickable {
+                    width: root.about-can-scroll ? (parent.width - Theme.space-16) : parent.width;
+                    height: parent.height;
+                    content-height: root.about-content-height;
+                    content-y: root.about-viewport-y;
+                    interactive: false;
+
+                    about_content_layout := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        spacing: Theme.space-24;
+                        padding-right: Theme.space-0;
+                        padding-bottom: Theme.space-32;
+
+                        // Section header
+                        SectionHeader {
+                            title: "ABOUT SOTTO";
+                            subtitle: "Version identity, release channel isolation, and background updates.";
+                        }
+
+                        // CARD 1: VERSION & CHANNEL IDENTITY
+                        about_version_card := Rectangle {
+                            background: Theme.card-bg;
+                            border-radius: Theme.radius-lg;
+                            border-width: 1px;
+                            border-color: Theme.line;
+
+                            // Specular Top Sheen
+                            Rectangle {
+                                y: 1px; x: 12px; width: parent.width - 24px; height: 1px;
+                                background: Theme.white; opacity: 0.08;
+                            }
+
+                            VerticalLayout {
+                                padding: Theme.space-24;
+                                spacing: Theme.space-16;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: Theme.space-16;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: Theme.space-4;
+
+                                        Text {
+                                            text: "Sotto Desktop";
+                                            font-size: Theme.type-label.size;
+                                            font-weight: Theme.type-label.weight;
+                                            color: Theme.ink-muted;
+                                        }
+
+                                        Text {
+                                            text: "v" + root.about-version;
+                                            font-size: Theme.type-hero.size;
+                                            font-weight: 700;
+                                            color: Theme.ink-primary;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: Theme.radius-pill;
+                                            background: Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: root.about-is-staging ? Theme.amber-dot : Theme.accent;
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: root.about-channel-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 600;
+                                                    color: root.about-is-staging ? Theme.amber-dot : Theme.accent;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Compact Build Metadata Strip
+                                Rectangle {
+                                    background: Theme.sunken-bg;
+                                    border-radius: Theme.radius-md;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    HorizontalLayout {
+                                        padding: Theme.space-16;
+                                        spacing: Theme.space-16;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Theme.space-4;
+                                            Text {
+                                                text: "UPDATE STREAM";
+                                                font-size: Theme.type-eyebrow.size;
+                                                font-weight: Theme.type-eyebrow.weight;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.ink-muted;
+                                            }
+                                            Text {
+                                                text: root.about-is-staging ? "Staging CI (staging-latest)" : "Stable Releases (latest)";
+                                                font-size: Theme.type-meta.size;
+                                                font-weight: 600;
+                                                color: Theme.ink-primary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Theme.space-4;
+                                            Text {
+                                                text: "COMMIT";
+                                                font-size: Theme.type-eyebrow.size;
+                                                font-weight: Theme.type-eyebrow.weight;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.ink-muted;
+                                            }
+                                            Text {
+                                                text: root.about-git-sha;
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.type-meta.size;
+                                                font-weight: 600;
+                                                color: Theme.ink-primary;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Theme.space-4;
+                                            Text {
+                                                text: "BUILT / BACKEND";
+                                                font-size: Theme.type-eyebrow.size;
+                                                font-weight: Theme.type-eyebrow.weight;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.ink-muted;
+                                            }
+                                            Text {
+                                                text: root.about-build-utc + " • " + root.about-backend;
+                                                font-size: Theme.type-meta.size;
+                                                font-weight: 500;
+                                                color: Theme.ink-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // CARD 2: OTA UPDATES & BACKGROUND AUTO-UPDATES
+                        about_updates_card := Rectangle {
+                            background: Theme.card-bg;
+                            border-radius: Theme.radius-lg;
+                            border-width: 1px;
+                            border-color: Theme.line;
+
+                            // Specular Top Sheen
+                            Rectangle {
+                                y: 1px; x: 12px; width: parent.width - 24px; height: 1px;
+                                background: Theme.white; opacity: 0.08;
+                            }
+
+                            VerticalLayout {
+                                padding: Theme.space-24;
+                                spacing: Theme.space-16;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: Theme.space-16;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: Theme.space-4;
+
+                                        Text {
+                                            text: "Software Updates";
+                                            font-size: Theme.type-title.size;
+                                            font-weight: Theme.type-title.weight;
+                                            color: Theme.ink-primary;
+                                        }
+
+                                        Text {
+                                            text: root.about-update-status-text;
+                                            font-size: Theme.type-label.size;
+                                            font-weight: Theme.type-label.weight;
+                                            color: (root.about-update-state == "up_to_date" || root.about-update-state == "ready") ? Theme.success : (root.about-update-state == "error" ? Theme.danger : Theme.ink-secondary);
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+
+                                            // Primary action when an update is available, downloading, or staged
+                                            if (root.about-update-state == "available" || root.about-update-state == "downloading" || root.about-update-state == "ready") : about_install_btn := Rectangle {
+                                                height: 34px;
+                                                min-width: 152px;
+                                                border-radius: Theme.radius-md;
+                                                background: root.about-update-state == "downloading" ? Theme.sunken-bg : (install_touch.pressed ? Theme.ink-alt : (install_touch.has-hover ? Theme.save-hover : Theme.ink-primary));
+                                                border-width: 1px;
+                                                border-color: root.about-update-state == "downloading" ? Theme.line : Theme.ink-alt;
+                                                animate background { duration: 120ms; }
+
+                                                HorizontalLayout {
+                                                    padding-left: Theme.space-16;
+                                                    padding-right: Theme.space-16;
+                                                    alignment: center;
+
+                                                    Text {
+                                                        text: root.about-update-state == "ready" ? "Restart to Update" : (root.about-update-state == "downloading" ? "Downloading..." : "Download & Update");
+                                                        font-size: Theme.type-label.size;
+                                                        font-weight: 600;
+                                                        color: root.about-update-state == "downloading" ? Theme.ink-muted : Theme.input-bg;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                install_touch := TouchArea {
+                                                    enabled: root.about-update-state != "downloading";
+                                                    mouse-cursor: root.about-update-state != "downloading" ? pointer : default;
+                                                    clicked => {
+                                                        root.install-or-restart-update();
+                                                    }
+                                                }
+                                            }
+
+                                            // Manual Check Button
+                                            about_check_btn := Rectangle {
+                                                height: 34px;
+                                                min-width: 136px;
+                                                border-radius: Theme.radius-md;
+                                                background: check_touch.pressed ? Theme.chrome-bg : (check_touch.has-hover ? Theme.row-hover-bg : Theme.sunken-bg);
+                                                border-width: 1px;
+                                                border-color: Theme.line-strong;
+                                                animate background { duration: 120ms; }
+
+                                                HorizontalLayout {
+                                                    padding-left: Theme.space-16;
+                                                    padding-right: Theme.space-16;
+                                                    alignment: center;
+
+                                                    Text {
+                                                        text: root.about-update-state == "checking" ? "Checking..." : "Check for Updates";
+                                                        font-size: Theme.type-label.size;
+                                                        font-weight: 600;
+                                                        color: root.about-update-state == "checking" || root.about-update-state == "downloading" ? Theme.ink-muted : Theme.ink-primary;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                check_touch := TouchArea {
+                                                    enabled: root.about-update-state != "checking" && root.about-update-state != "downloading";
+                                                    mouse-cursor: (root.about-update-state != "checking" && root.about-update-state != "downloading") ? pointer : default;
+                                                    clicked => {
+                                                        root.check-for-updates();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Download Progress Track
+                                if (root.about-update-state == "downloading") : Rectangle {
+                                    height: 6px;
+                                    border-radius: Theme.radius-pill;
+                                    background: Theme.sunken-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        height: parent.height;
+                                        width: parent.width * Math.max(0.02, Math.min(1.0, root.about-download-progress));
+                                        border-radius: Theme.radius-pill;
+                                        background: Theme.accent;
+                                        animate width { duration: 140ms; }
+                                    }
+                                }
+
+                                // Release Notes / Changelog Panel
+                                if (root.about-release-notes != "") : Rectangle {
+                                    background: Theme.sunken-bg;
+                                    border-radius: Theme.radius-md;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    VerticalLayout {
+                                        padding: Theme.space-16;
+                                        spacing: Theme.space-8;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text {
+                                                text: root.about-latest-version != "" ? ("WHAT'S NEW IN v" + root.about-latest-version) : "RELEASE NOTES";
+                                                font-size: Theme.type-eyebrow.size;
+                                                font-weight: Theme.type-eyebrow.weight;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.ink-muted;
+                                            }
+
+                                            if (root.about-release-url != "") : Text {
+                                                text: "View on GitHub";
+                                                font-size: Theme.type-caption.size;
+                                                font-weight: 600;
+                                                color: release_link_touch.has-hover ? Theme.ink-primary : Theme.accent;
+
+                                                release_link_touch := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.open-release-page();
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: root.about-release-notes;
+                                            font-size: Theme.type-meta.size;
+                                            font-weight: Theme.type-meta.weight;
+                                            color: Theme.ink-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Subtle Divider
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.line;
+                                }
+
+                                // Background Auto-Updates Switch
+                                StudioPreferenceRow {
+                                    title: "Background Auto-Updates";
+                                    description: "Download channel updates in the background and restart silently after 5 minutes of idle.";
+                                    row-hovered: auto_update_touch.has-hover;
+
+                                    auto_update_switch := SottoSwitch {
+                                        checked: root.about-auto-update;
+                                        external-touch: true;
+                                        controlled: true;
+                                        hovered: auto_update_touch.has-hover;
+                                        toggled => {
+                                            root.toggle-auto-update();
+                                        }
+
+                                        auto_update_touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.toggle-auto-update();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Top Vignette Edge Shadow
+                Rectangle {
+                    y: 0px;
+                    x: 0px;
+                    width: parent.width;
+                    height: 18px;
+                    background: @linear-gradient(180deg, Theme.vignette 0%, transparent 100%);
+                    opacity: (root.about-scroll-progress > 0.01) ? 1.0 : 0.0;
+                    animate opacity { duration: 180ms; easing: ease-out; }
+                }
+
+                // Bottom Vignette Edge Shadow
+                Rectangle {
+                    y: parent.height - 18px;
+                    x: 0px;
+                    width: parent.width;
+                    height: 18px;
+                    background: @linear-gradient(0deg, Theme.vignette 0%, transparent 100%);
+                    opacity: (root.about-can-scroll && root.about-scroll-progress < 0.99) ? 1.0 : 0.0;
+                    animate opacity { duration: 180ms; easing: ease-out; }
+                }
+
+                // Scrollbar Indicator (Syncs with ABOUT_SCROLLER)
+                if (root.about-can-scroll) : Rectangle {
+                    x: parent.width - 6px;
+                    y: 4px;
+                    width: 4px;
+                    height: parent.height - 8px;
+                    background: transparent;
+
+                    about_thumb := Rectangle {
+                        width: 4px;
+                        height: Math.max(28px, (parent.height) * (parent.height / Math.max(1px, root.about-content-height)));
+                        y: root.about-scroll-progress * (parent.height - self.height);
+                        border-radius: Theme.radius-pill;
+                        background: root.about-is-scrolling ? Theme.ink-muted : Theme.line-strong;
+                        opacity: root.about-is-scrolling ? 0.9 : 0.4;
+                        animate opacity { duration: 200ms; }
+                        animate background { duration: 200ms; }
+                    }
+
+                    TouchArea {
+                        width: 24px;
+                        x: -10px;
+                        height: parent.height;
+
+                        moved => {
+                            if (self.pressed) {
+                                let thumb-h = about_thumb.height;
+                                let avail = parent.height - thumb-h;
+                                let norm_y = avail > 0px ? Math.min(1.0, Math.max(0.0, (self.mouse-y - thumb-h * 0.5) / avail)) : 0.0;
+                                root.about-drag-scroll(norm_y);
+                            }
+                        }
+                        clicked => {
+                            let thumb-h = about_thumb.height;
+                            let avail = parent.height - thumb-h;
+                            let norm_y = avail > 0px ? Math.min(1.0, Math.max(0.0, (self.mouse-y - thumb-h * 0.5) / avail)) : 0.0;
+                            root.about-drag-scroll(norm_y);
+                        }
+                    }
+                }
+            }
         }
     }
 }

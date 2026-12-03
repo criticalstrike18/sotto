@@ -3,6 +3,7 @@
 
 use super::dictionary::{DictionaryEngine, DictionaryEntry};
 use super::formatter::{NumberAndSymbolFormatter, VenueCategory, VenueFormatter};
+use super::output_guard::guard_llm_output;
 use super::sanitizer::{is_hallucination, is_rate_hallucination, SottoSanitizer};
 use crate::router::gemini::GeminiClient;
 use crate::router::groq::GroqClient;
@@ -199,10 +200,7 @@ impl PostProcessor {
         // Strict 1.5s timeout for zero blocking / seamless fallback
         match tokio::time::timeout(Duration::from_millis(1500), llm_future).await {
             Ok(Ok(smart_result)) => {
-                let smart_trimmed = smart_result.trim();
-                if !smart_trimmed.is_empty() {
-                    return smart_trimmed.to_string();
-                }
+                return self.apply_llm_output_guard(&local_result, &smart_result, &provider);
             }
             Ok(Err(e)) => {
                 eprintln!("[PostProcessor] LLM post-processing failed, falling back to local: {}", e);
@@ -213,6 +211,34 @@ impl PostProcessor {
         }
 
         local_result
+    }
+
+    /// Validates and sanitizes an LLM post-processing reply against the deterministic local
+    /// transcript, falling back seamlessly to `local_result` if the LLM answered a question,
+    /// refused, emitted meta-chatter, over-expanded, or truncated content.
+    pub fn apply_llm_output_guard(
+        &self,
+        local_result: &str,
+        smart_result: &str,
+        provider: &str,
+    ) -> String {
+        match guard_llm_output(local_result, smart_result) {
+            Ok(cleaned) => cleaned,
+            Err(reason) => {
+                crate::telemetry::record_event(
+                    "llm_output_guarded",
+                    serde_json::json!({
+                        "reason": reason.code(),
+                        "provider": provider,
+                    }),
+                );
+                eprintln!(
+                    "[PostProcessor] LLM output rejected by guard ({}), falling back to local result",
+                    reason
+                );
+                local_result.to_string()
+            }
+        }
     }
 }
 
@@ -228,5 +254,26 @@ mod tests {
         assert!(!opts.llm_enabled);
         assert_eq!(opts.llm_provider, "groq");
         assert_eq!(opts.llm_model, "qwen/qwen3.8-27b");
+    }
+
+    #[test]
+    fn test_apply_llm_output_guard_cleans_and_falls_back() {
+        let processor = PostProcessor::default();
+
+        // Harmless Qwen <think> block + label wrapper gets sanitized cleanly.
+        let sanitized = processor.apply_llm_output_guard(
+            "Is telemetry working right now?",
+            "<think>Fix casing</think>\nCleaned text: \"Is telemetry working right now?\"",
+            "groq",
+        );
+        assert_eq!(sanitized, "Is telemetry working right now?");
+
+        // Answered question falls back seamlessly to local_result.
+        let fallback = processor.apply_llm_output_guard(
+            "Is telemetry working right now?",
+            "Telemetry is enabled only in staging builds.",
+            "groq",
+        );
+        assert_eq!(fallback, "Is telemetry working right now?");
     }
 }

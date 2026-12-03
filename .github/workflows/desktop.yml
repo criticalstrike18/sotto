@@ -1,11 +1,9 @@
 name: Sotto Desktop CI & Release
 
 # 3-Branch Workflow:
-#   - `dev`          : Regular features/WIP pushes (NO GitHub runners triggered)
-#   - `staging-test` : Cross-platform build, test & UI screenshot verification
-#                      across Windows, Ubuntu Linux (Xvfb), and macOS runners
-#   - `release-main` : Production release builds & tag-triggered GitHub Releases
-#                      (`desktop-v*` or `v*`)
+#   - `dev`          : Regular local workspace commits (NO GitHub runners triggered)
+#   - `staging-test` : Single consolidated CI + Test + Parakeet/API Eval + Rolling OTA Pre-Release (`staging-latest`)
+#   - `release-main` : Production release builds & tag-triggered GitHub Releases (`desktop-v*` / `v*`)
 
 on:
   push:
@@ -17,6 +15,12 @@ on:
       - "desktop/**"
       - ".github/workflows/desktop.yml"
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Also run macOS build & test job (adds queue time)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -31,7 +35,7 @@ env:
 
 jobs:
   build-desktop:
-    name: Build Sotto Desktop (${{ matrix.target-name }})
+    name: Build, Test & Eval (${{ matrix.target-name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -55,16 +59,18 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Linux GUI Dependencies
+      - name: Install Linux Dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y libasound2-dev libudev-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libwayland-dev xvfb ffmpeg
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+          shared-key: "${{ (github.ref_name == 'staging-test' || github.base_ref == 'staging-test') && 'staging' || 'release' }}-${{ matrix.target-name }}"
+          cache-on-failure: true
 
       - name: Verify Release Has No Telemetry Recorder
         if: startsWith(github.ref, 'refs/tags/') || github.ref_name == 'release-main' || github.base_ref == 'release-main'
@@ -80,14 +86,38 @@ jobs:
           fi
         working-directory: desktop
 
-      - name: Build Staging Binary (with local telemetry)
-        if: github.ref_name == 'staging-test' || github.base_ref == 'staging-test'
-        run: cargo build --release --features local-telemetry
+      - name: Build Staging Binaries (Windows, with local telemetry & Thin LTO)
+        if: runner.os == 'Windows' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test')
+        env:
+          SOTTO_UPDATE_CHANNEL: staging
+          SOTTO_IS_CI_BUILD: "1"
+          SOTTO_BUILD_NUMBER: ${{ github.run_number }}
+          SOTTO_GIT_SHA: ${{ github.sha }}
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+        run: cargo build --release --features local-telemetry --bin sotto-windows
+        working-directory: desktop
+
+      - name: Build Staging Binaries (Linux + Eval Runner, with local telemetry & Thin LTO)
+        if: runner.os == 'Linux' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test')
+        env:
+          SOTTO_UPDATE_CHANNEL: staging
+          SOTTO_IS_CI_BUILD: "1"
+          SOTTO_BUILD_NUMBER: ${{ github.run_number }}
+          SOTTO_GIT_SHA: ${{ github.sha }}
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+        run: cargo build --release --features local-telemetry --bin sotto-windows --bin sotto-eval
         working-directory: desktop
 
       - name: Build Release Binary (no telemetry)
         if: github.ref_name != 'staging-test' && github.base_ref != 'staging-test'
-        run: cargo build --release
+        env:
+          SOTTO_UPDATE_CHANNEL: stable
+          SOTTO_IS_CI_BUILD: "1"
+          SOTTO_BUILD_NUMBER: ${{ github.run_number }}
+          SOTTO_GIT_SHA: ${{ github.sha }}
+        run: cargo build --release --bin sotto-windows
         working-directory: desktop
 
       - name: Prepare Linux Binary
@@ -96,99 +126,8 @@ jobs:
           cp ${{ matrix.binary-path }} desktop/target/release/${{ matrix.artifact-name }}
           chmod +x desktop/target/release/${{ matrix.artifact-name }}
 
-      - name: Upload Desktop Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target-name }}
-          path: desktop/target/release/${{ matrix.artifact-name }}
-          if-no-files-found: error
-
-      - name: Publish GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: desktop/target/release/${{ matrix.artifact-name }}
-          generate_release_notes: true
-
-  build-macos-staging:
-    name: Build Sotto Desktop (sotto-macos staging)
-    runs-on: macos-latest
-    if: github.ref_name == 'staging-test' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop
-
-      - name: Build macOS Binary (with local telemetry on staging)
-        if: github.ref_name == 'staging-test' || github.base_ref == 'staging-test'
-        run: |
-          cargo build --release --features local-telemetry
-          cp target/release/sotto-windows target/release/sotto-macos
-          chmod +x target/release/sotto-macos
-        working-directory: desktop
-
-      - name: Build macOS Binary (no telemetry)
-        if: github.ref_name != 'staging-test' && github.base_ref != 'staging-test'
-        run: |
-          cargo build --release
-          cp target/release/sotto-windows target/release/sotto-macos
-          chmod +x target/release/sotto-macos
-        working-directory: desktop
-
-      - name: Upload macOS Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: sotto-macos
-          path: desktop/target/release/sotto-macos
-          if-no-files-found: error
-
-  test-and-preview:
-    name: Test & UI Preview (${{ matrix.target-name }})
-    runs-on: ${{ matrix.os }}
-    if: github.ref_name == 'staging-test' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target-name: windows
-          - os: ubuntu-latest
-            target-name: linux
-          - os: macos-latest
-            target-name: macos
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux Test & Display Dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libwayland-dev xvfb ffmpeg
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop
-
       - name: Fetch Private Eval Fixtures (staging-test when configured)
-        if: github.ref_name == 'staging-test' || github.base_ref == 'staging-test'
+        if: github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test')
         shell: bash
         env:
           EVALS_GIT_URL: ${{ secrets.EVALS_GIT_URL }}
@@ -217,20 +156,24 @@ jobs:
             fi
           fi
           if [ -f desktop/evals/golden_clips.jsonl ]; then
-            echo "[evals] Staging eval fixtures ready for tests"
+            echo "[evals] Staging eval fixtures ready"
           else
-            echo "[evals] Private eval secrets not set; tests will use self-contained synthetic fallback"
+            echo "[evals] Private eval secrets not set; synthetic smoke fallback will be used"
           fi
 
-      - name: Run Desktop Test Suite (Windows)
-        if: runner.os == 'Windows'
+      - name: Run Desktop Test Suite & UI Snapshots (Windows)
+        if: runner.os == 'Windows' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test' || github.event_name == 'workflow_dispatch')
         shell: pwsh
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           New-Item -ItemType Directory -Force -Path preview-out | Out-Null
           $env:SOTTO_EXPORT_PREVIEW_DIR = "$PWD/preview-out"
           cargo test --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path src/telemetry/recorder.rs) {
             cargo test --lib --features local-telemetry telemetry
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
             Get-ChildItem preview-out\*.bmp | ForEach-Object {
@@ -240,7 +183,9 @@ jobs:
         working-directory: desktop
 
       - name: Run Desktop Test Suite & UI Snapshots (Linux via Xvfb)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test' || github.event_name == 'workflow_dispatch')
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           mkdir -p preview-out
           SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --no-fail-fast
@@ -252,24 +197,264 @@ jobs:
           done
         working-directory: desktop
 
-      - name: Run Desktop Test Suite & UI Snapshots (macOS)
-        if: runner.os == 'macOS'
+      - name: Cache Parakeet CPU Runtime & INT8 Weights
+        if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch')
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sotto-data
+          key: parakeet-v2-int8-cpu-ort-1.23.2-v1
+
+      - name: Run Parakeet CPU & Cloud API Evals (Linux)
+        if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch')
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/sotto-data
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          mkdir -p preview-out
-          cargo test --no-fail-fast
-          if [ -f src/telemetry/recorder.rs ]; then
-            cargo test --lib --features local-telemetry telemetry
+          mkdir -p preview-out "${XDG_DATA_HOME}"
+          ./target/release/sotto-eval \
+            --download \
+            --synthetic-smoke \
+            --strict-api \
+            --model=parakeet-tdt-0.6b-v2 \
+            --precision=int8 \
+            --backend=cpu \
+            --limit=2 \
+            --tag=ci-parakeet-cpu \
+            --out=preview-out/eval-parakeet-cpu.json
+
+          if [ -n "${GROQ_API_KEY:-}" ]; then
+            ./target/release/sotto-eval \
+              --text-only \
+              --synthetic-smoke \
+              --smart-llm \
+              --strict-api \
+              --llm-provider=groq \
+              --limit=2 \
+              --tag=ci-groq-llm \
+              --out=preview-out/eval-groq-llm.json
+          else
+            echo "[evals] GROQ_API_KEY secret not set; skipping live Groq check"
           fi
-          SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" cargo run --bin sotto-windows -- --snapshot-studio
-          for f in preview-out/*.bmp; do
-            sips -s format png "$f" --out "${f%.bmp}.png" >/dev/null 2>&1 || true
-          done
+
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            ./target/release/sotto-eval \
+              --text-only \
+              --synthetic-smoke \
+              --smart-llm \
+              --strict-api \
+              --llm-provider=gemini \
+              --limit=2 \
+              --tag=ci-gemini-llm \
+              --out=preview-out/eval-gemini-llm.json
+          else
+            echo "[evals] GEMINI_API_KEY secret not set; skipping live Gemini check"
+          fi
         working-directory: desktop
 
-      - name: Upload UI Preview Screenshots
-        if: always()
+      - name: Upload Desktop Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ui-previews-${{ matrix.target-name }}
+          name: ${{ matrix.target-name }}
+          path: desktop/target/release/${{ matrix.artifact-name }}
+          if-no-files-found: error
+
+      - name: Upload UI Previews & Eval Reports
+        if: always() && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-reports-${{ matrix.target-name }}
           path: desktop/preview-out/*
           if-no-files-found: warn
+
+  build-macos-optional:
+    name: Build & Test macOS (On-Demand)
+    runs-on: macos-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          shared-key: "staging-macos"
+
+      - name: Build & Test macOS
+        env:
+          SOTTO_UPDATE_CHANNEL: staging
+          SOTTO_IS_CI_BUILD: "1"
+          SOTTO_BUILD_NUMBER: ${{ github.run_number }}
+          SOTTO_GIT_SHA: ${{ github.sha }}
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          cargo build --release --features local-telemetry --bin sotto-windows
+          cp target/release/sotto-windows target/release/sotto-macos
+          chmod +x target/release/sotto-macos
+          cargo test --no-fail-fast
+        working-directory: desktop
+
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sotto-macos
+          path: desktop/target/release/sotto-macos
+          if-no-files-found: error
+
+  publish-staging-ota:
+    name: Publish Rolling Staging OTA (staging-latest)
+    needs: [build-desktop]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_name == 'staging-test'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Download Windows & Linux Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sotto-*
+          path: ota-staging
+          merge-multiple: true
+
+      - name: Prepare Staging Binaries & Manifest
+        shell: bash
+        run: |
+          mkdir -p dist-ota
+          mv ota-staging/sotto-windows.exe dist-ota/sotto-windows-staging.exe
+          mv ota-staging/sotto-linux dist-ota/sotto-linux-staging
+          chmod +x dist-ota/sotto-linux-staging
+
+          BASE_VER=$(grep -m1 '^version\s*=' desktop/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          PUB_UTC=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          WIN_SHA=$(sha256sum dist-ota/sotto-windows-staging.exe | awk '{print $1}')
+          WIN_SIZE=$(stat -c%s dist-ota/sotto-windows-staging.exe)
+          LIN_SHA=$(sha256sum dist-ota/sotto-linux-staging | awk '{print $1}')
+          LIN_SIZE=$(stat -c%s dist-ota/sotto-linux-staging)
+          NOTES=$(git log -n 5 --pretty=format:"- %s (%h)" | python3 -c "import json,sys; print(json.dumps(sys.stdin.read().strip()))")
+
+          cat > dist-ota/staging-manifest.json <<EOF
+          {
+            "channel": "staging",
+            "version": "${BASE_VER}-staging.${GITHUB_RUN_NUMBER}",
+            "base_version": "${BASE_VER}",
+            "build_number": ${GITHUB_RUN_NUMBER},
+            "git_sha": "${SHORT_SHA}",
+            "published_at": "${PUB_UTC}",
+            "telemetry_enabled": true,
+            "notes": ${NOTES},
+            "targets": {
+              "windows-x86_64": {
+                "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/staging-latest/sotto-windows-staging.exe",
+                "sha256": "${WIN_SHA}",
+                "size": ${WIN_SIZE}
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/staging-latest/sotto-linux-staging",
+                "sha256": "${LIN_SHA}",
+                "size": ${LIN_SIZE}
+              }
+            }
+          }
+          EOF
+          cat dist-ota/staging-manifest.json
+
+      - name: Upload Rolling Staging Pre-Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BASE_VER=$(grep -m1 '^version\s*=' desktop/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          NOTES=$(git log -n 5 --pretty=format:"- %s (%h)")
+          BODY="Rolling Staging CI OTA build \`${BASE_VER}-staging.${GITHUB_RUN_NUMBER}\` (\`${SHORT_SHA}\`, local telemetry enabled).\n\n### Recent commits\n${NOTES}"
+          if gh release view staging-latest >/dev/null 2>&1; then
+            gh release upload staging-latest dist-ota/sotto-windows-staging.exe dist-ota/sotto-linux-staging dist-ota/staging-manifest.json --clobber
+            gh release edit staging-latest --target "${GITHUB_SHA}" --prerelease --title "Sotto Staging Latest (${BASE_VER}-staging.${GITHUB_RUN_NUMBER})" --notes "$(printf '%b' "$BODY")"
+          else
+            gh release create staging-latest dist-ota/sotto-windows-staging.exe dist-ota/sotto-linux-staging dist-ota/staging-manifest.json --target "${GITHUB_SHA}" --prerelease --title "Sotto Staging Latest (${BASE_VER}-staging.${GITHUB_RUN_NUMBER})" --notes "$(printf '%b' "$BODY")"
+          fi
+
+  publish-stable-release:
+    name: Publish Stable GitHub Release & OTA Manifest
+    needs: [build-desktop]
+    if: startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Download Windows & Linux Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sotto-*
+          path: ota-stable
+          merge-multiple: true
+
+      - name: Prepare Stable Manifest
+        shell: bash
+        run: |
+          mkdir -p dist-stable
+          cp ota-stable/sotto-windows.exe dist-stable/sotto-windows.exe
+          cp ota-stable/sotto-linux dist-stable/sotto-linux
+          chmod +x dist-stable/sotto-linux
+
+          BASE_VER=$(grep -m1 '^version\s*=' desktop/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG_VER="${GITHUB_REF_NAME#desktop-v}"
+          TAG_VER="${TAG_VER#v}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          PUB_UTC=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          WIN_SHA=$(sha256sum dist-stable/sotto-windows.exe | awk '{print $1}')
+          WIN_SIZE=$(stat -c%s dist-stable/sotto-windows.exe)
+          LIN_SHA=$(sha256sum dist-stable/sotto-linux | awk '{print $1}')
+          LIN_SIZE=$(stat -c%s dist-stable/sotto-linux)
+          NOTES=$(git log -n 8 --pretty=format:"- %s (%h)" | python3 -c "import json,sys; print(json.dumps(sys.stdin.read().strip()))")
+
+          cat > dist-stable/stable-manifest.json <<EOF
+          {
+            "channel": "stable",
+            "version": "${TAG_VER:-$BASE_VER}",
+            "base_version": "${BASE_VER}",
+            "build_number": ${GITHUB_RUN_NUMBER},
+            "git_sha": "${SHORT_SHA}",
+            "published_at": "${PUB_UTC}",
+            "telemetry_enabled": false,
+            "notes": ${NOTES},
+            "targets": {
+              "windows-x86_64": {
+                "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/sotto-windows.exe",
+                "sha256": "${WIN_SHA}",
+                "size": ${WIN_SIZE}
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/sotto-linux",
+                "sha256": "${LIN_SHA}",
+                "size": ${LIN_SIZE}
+              }
+            }
+          }
+          EOF
+          cat dist-stable/stable-manifest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist-stable/sotto-windows.exe
+            dist-stable/sotto-linux
+            dist-stable/stable-manifest.json

@@ -43,9 +43,62 @@ fn main() {
     println!("cargo:rerun-if-changed=src/main.rs");
     println!("cargo:rerun-if-changed=src/telemetry/mod.rs");
     println!("cargo:rerun-if-changed=src/telemetry/noop.rs");
-    if std::env::var_os("CARGO_FEATURE_LOCAL_TELEMETRY").is_some() {
+    for var in [
+        "SOTTO_UPDATE_CHANNEL",
+        "SOTTO_BUILD_NUMBER",
+        "SOTTO_GIT_SHA",
+        "SOTTO_IS_CI_BUILD",
+    ] {
+        println!("cargo:rerun-if-env-changed={}", var);
+    }
+
+    let is_local_telemetry = std::env::var_os("CARGO_FEATURE_LOCAL_TELEMETRY").is_some();
+    if is_local_telemetry {
         println!("cargo:rerun-if-changed=src/telemetry/recorder.rs");
     }
+
+    let channel = std::env::var("SOTTO_UPDATE_CHANNEL")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "staging" || s == "stable")
+        .unwrap_or_else(|| {
+            if is_local_telemetry {
+                "staging".to_string()
+            } else {
+                "stable".to_string()
+            }
+        });
+    let is_ci_build = std::env::var("SOTTO_IS_CI_BUILD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let build_number: u64 = std::env::var("SOTTO_BUILD_NUMBER")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let git_sha = std::env::var("SOTTO_GIT_SHA")
+        .ok()
+        .map(|s| s.trim().chars().take(7).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::process::Command::new("git")
+                .args(["rev-parse", "--short=7", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "local".to_string());
+
+    println!("cargo:rustc-env=SOTTO_UPDATE_CHANNEL={}", channel);
+    println!(
+        "cargo:rustc-env=SOTTO_IS_CI_BUILD={}",
+        if is_ci_build { "1" } else { "0" }
+    );
+    println!("cargo:rustc-env=SOTTO_BUILD_NUMBER={}", build_number);
+    println!("cargo:rustc-env=SOTTO_GIT_SHA={}", git_sha);
+
     let build_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

@@ -1,7 +1,7 @@
 // Interaction suite: REAL TouchArea clicks through the event loop
 // (ElementHandle::single_click), proving Slint-side wiring end to end across
 // isolated components, live StudioWindow tabs (Dictations, Providers,
-// Customization), and FloatingPillWindow (left + right clicks).
+// Customization, About), and FloatingPillWindow (left + right clicks).
 //
 // Slint's event-loop backend supports exactly ONE #[test] per process, so all
 // click phases run sequentially inside a single event-loop run. Headless, CI-safe.
@@ -74,6 +74,17 @@ async fn click_providers(studio: &StudioWindow, id: &str) {
     .await;
 }
 
+async fn click_about(studio: &StudioWindow, id: &str) {
+    click_in_flickable(
+        studio,
+        "StudioWindow::about_container",
+        studio.get_about_content_height(),
+        |s, y| s.set_about_viewport_y(y),
+        id,
+    )
+    .await;
+}
+
 async fn right_click(path_owner: &str, found: Option<ElementHandle>) {
     let el = found.unwrap_or_else(|| panic!("right-click target must exist: {path_owner}"));
     el.single_click(PointerEventButton::Right).await;
@@ -108,6 +119,10 @@ fn test_all_click_paths() {
     let reset_slots: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
     let stage_cycles: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
     let custom_saved: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let about_checked: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let about_installed: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let about_auto_toggled: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let about_release_opened: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
 
     let pill_left_clicks: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
     let pill_right_clicks: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
@@ -137,6 +152,10 @@ fn test_all_click_paths() {
     let reset_slots_c = Rc::clone(&reset_slots);
     let stage_cycles_c = Rc::clone(&stage_cycles);
     let custom_saved_c = Rc::clone(&custom_saved);
+    let about_checked_c = Rc::clone(&about_checked);
+    let about_installed_c = Rc::clone(&about_installed);
+    let about_auto_c = Rc::clone(&about_auto_toggled);
+    let about_rel_c = Rc::clone(&about_release_opened);
 
     let pill_left_c = Rc::clone(&pill_left_clicks);
     let pill_right_c = Rc::clone(&pill_right_clicks);
@@ -149,9 +168,10 @@ fn test_all_click_paths() {
         let touches: Vec<_> =
             ElementHandle::find_by_element_id(&bar, "TabBar::tab-touch").collect();
         tabs_c.borrow_mut().push(touches.len() as i32);
-        if touches.len() == 3 {
+        if touches.len() == 4 {
             touches[1].single_click(PointerEventButton::Left).await;
             touches[2].single_click(PointerEventButton::Left).await;
+            touches[3].single_click(PointerEventButton::Left).await;
         }
 
         // Phase 2: ModelRow click.
@@ -239,9 +259,10 @@ fn test_all_click_paths() {
         });
         let s_tab_touches: Vec<_> =
             ElementHandle::find_by_element_id(&studio, "TabBar::tab-touch").collect();
-        if s_tab_touches.len() == 3 {
+        if s_tab_touches.len() == 4 {
             s_tab_touches[1].single_click(PointerEventButton::Left).await;
             s_tab_touches[2].single_click(PointerEventButton::Left).await;
+            s_tab_touches[3].single_click(PointerEventButton::Left).await;
             s_tab_touches[0].single_click(PointerEventButton::Left).await;
         }
 
@@ -341,6 +362,26 @@ fn test_all_click_paths() {
         click_customization(&studio, "StudioWindow::clear_cs_touch").await;
         click_customization(&studio, "StudioWindow::save_touch").await;
 
+        // Phase 9B: StudioWindow About tab interactions (Check, Install/Restart, Auto-Update Switch, Release Link).
+        studio.set_active_tab(3);
+        studio.set_about_update_state("available".into());
+        studio.set_about_latest_version("0.1.3-staging.143".into());
+        studio.set_about_release_notes("OTA channel verification notes.".into());
+        studio.set_about_release_url("https://github.com/criticalstrike18/sotto/releases/tag/staging-latest".into());
+        let ac_c = Rc::clone(&about_checked_c);
+        studio.on_check_for_updates(move || *ac_c.borrow_mut() += 1);
+        let ai_c = Rc::clone(&about_installed_c);
+        studio.on_install_or_restart_update(move || *ai_c.borrow_mut() += 1);
+        let aa_c = Rc::clone(&about_auto_c);
+        studio.on_toggle_auto_update(move || *aa_c.borrow_mut() += 1);
+        let ar_c = Rc::clone(&about_rel_c);
+        studio.on_open_release_page(move || *ar_c.borrow_mut() += 1);
+
+        click_about(&studio, "StudioWindow::check_touch").await;
+        click_about(&studio, "StudioWindow::install_touch").await;
+        click_about(&studio, "StudioWindow::auto_update_touch").await;
+        click_about(&studio, "StudioWindow::release_link_touch").await;
+
         // Phase 10: FloatingPillWindow real pointer left & right click wiring.
         let pill = FloatingPillWindow::new().expect("FloatingPillWindow must instantiate");
         let pl_c = Rc::clone(&pill_left_c);
@@ -355,7 +396,7 @@ fn test_all_click_paths() {
     .unwrap();
     slint::run_event_loop().unwrap();
 
-    assert_eq!(*tabs.borrow(), vec![3, 1, 2], "isolated TabBar clicks route 1 then 2");
+    assert_eq!(*tabs.borrow(), vec![4, 1, 2, 3], "isolated TabBar clicks route 1, 2, 3");
     assert!(*row_fired.borrow(), "row click must fire clicked()");
     let (id, text) = copied.borrow().clone();
     assert_eq!(id, 42, "copy click must deliver id");
@@ -365,7 +406,7 @@ fn test_all_click_paths() {
     assert_eq!(*purge_states.borrow(), vec![true, false, true, false], "two-stage purge arm/cancel/confirm states");
     assert_eq!(*purge_count.borrow(), 1, "clear_all_history must fire only after second-stage confirm click");
 
-    assert_eq!(*studio_tabs.borrow(), vec![1, 2, 0], "StudioWindow live TabBar clicks must switch tabs 1->2->0");
+    assert_eq!(*studio_tabs.borrow(), vec![1, 2, 3, 0], "StudioWindow live TabBar clicks must switch tabs 1->2->3->0");
     assert_eq!(
         *studio_copied.borrow(),
         Some((102, "Second virtualized item".to_string())),
@@ -390,6 +431,10 @@ fn test_all_click_paths() {
     assert_eq!(*rec_slots.borrow(), vec![0, 1, 2, 3], "record buttons for slots 0..=3 must route exact slot indices");
     assert_eq!(*reset_slots.borrow(), vec![0, 1, 2, 3], "reset/clear buttons for slots 0..=3 must route exact slot indices");
     assert!(*custom_saved.borrow(), "Save Preset button must invoke save_customization()");
+    assert_eq!(*about_checked.borrow(), 1, "About Check for Updates click must fire check_for_updates()");
+    assert_eq!(*about_installed.borrow(), 1, "About Download & Update click must fire install_or_restart_update()");
+    assert_eq!(*about_auto_toggled.borrow(), 1, "About Background Auto-Updates switch must fire toggle_auto_update()");
+    assert_eq!(*about_release_opened.borrow(), 1, "About View on GitHub click must fire open_release_page()");
 
     assert_eq!(*pill_left_clicks.borrow(), 1, "FloatingPill left click must fire cycle_state");
     assert_eq!(*pill_right_clicks.borrow(), 1, "FloatingPill right click must fire toggle_suite");

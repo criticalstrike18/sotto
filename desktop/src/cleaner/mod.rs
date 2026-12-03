@@ -3,11 +3,13 @@
 
 pub mod dictionary;
 pub mod formatter;
+pub mod output_guard;
 pub mod pipeline;
 pub mod sanitizer;
 
 pub use dictionary::{DictionaryEngine, DictionaryEntry, BUILTIN_TECH_DICTIONARY};
 pub use formatter::{NumberAndSymbolFormatter, VenueCategory, VenueFormatter};
+pub use output_guard::{guard_llm_output, OutputGuardReason};
 pub use pipeline::{PostProcessMode, PostProcessOptions, PostProcessor};
 pub use sanitizer::{
     is_hallucination, is_rate_hallucination, sanitize_transcript, SottoSanitizer,

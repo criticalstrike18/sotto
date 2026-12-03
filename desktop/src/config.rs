@@ -206,6 +206,10 @@ pub struct AppConfig {
     // Local telemetry & validation dataset capture (staging opt-in via `local-telemetry` feature)
     #[serde(default = "default_telemetry_enabled")]
     pub telemetry_enabled: bool,
+
+    // Automatic background OTA updates (respecting compiled channel + 5-minute deep idle apply)
+    #[serde(default = "default_true")]
+    pub auto_update_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -249,6 +253,7 @@ impl Default for AppConfig {
             post_process_llm_model: default_llm_model(),
             post_process_style: 0,
             telemetry_enabled: default_telemetry_enabled(),
+            auto_update_enabled: true,
         }
     }
 }
@@ -501,6 +506,20 @@ mod tests {
         value.as_object_mut().unwrap().remove("telemetry_enabled");
         let cfg: AppConfig = serde_json::from_value(value).unwrap();
         assert_eq!(cfg.telemetry_enabled, cfg!(feature = "local-telemetry"));
+    }
+
+    #[test]
+    fn auto_update_enabled_defaults_true_for_legacy_configs_and_round_trips() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("auto_update_enabled");
+        let legacy: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(legacy.auto_update_enabled);
+
+        let mut cfg = AppConfig::default();
+        cfg.auto_update_enabled = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.auto_update_enabled);
     }
 
     #[test]

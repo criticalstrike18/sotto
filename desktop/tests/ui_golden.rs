@@ -336,7 +336,23 @@ fn test_golden_masters() {
     let (w, h, rgba) = snapshot_pixels(&studio);
     check_budget("customization", check_golden("customization", w, h, &rgba));
 
-    // Phase 5: narrow viewport dictations.
+    // Phase 5: about tab.
+    studio.set_active_tab(3);
+    studio.set_about_version("0.1.3-staging.142".into());
+    studio.set_about_channel_badge("Staging CI • Telemetry On".into());
+    studio.set_about_is_staging(true);
+    studio.set_about_git_sha("a1b2c3d".into());
+    studio.set_about_build_utc("2026-12-03T12:00Z".into());
+    studio.set_about_backend("RTX 3050 · TensorRT".into());
+    studio.set_about_update_state("available".into());
+    studio.set_about_update_status_text("Update v0.1.3-staging.143 is available on your staging channel.".into());
+    studio.set_about_latest_version("0.1.3-staging.143".into());
+    studio.set_about_release_notes("Channel OTA pipeline, background updates, and stability improvements.".into());
+    studio.set_about_release_url("https://github.com/criticalstrike18/sotto/releases/tag/staging-latest".into());
+    let (w, h, rgba) = snapshot_pixels(&studio);
+    check_budget("about", check_golden("about", w, h, &rgba));
+
+    // Phase 6: narrow viewport dictations.
     studio.set_active_tab(0);
     studio.window().set_size(slint::PhysicalSize::new(760, 600));
     let (w, h, rgba) = snapshot_pixels(&studio);

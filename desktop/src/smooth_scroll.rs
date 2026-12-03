@@ -377,6 +377,7 @@ thread_local! {
     pub static STUDIO_SCROLLER: RefCell<SmoothScrollEngine> = RefCell::new(SmoothScrollEngine::new());
     pub static PROVIDERS_SCROLLER: RefCell<SmoothScrollEngine> = RefCell::new(SmoothScrollEngine::new());
     pub static CUSTOM_SCROLLER: RefCell<SmoothScrollEngine> = RefCell::new(SmoothScrollEngine::new());
+    pub static ABOUT_SCROLLER: RefCell<SmoothScrollEngine> = RefCell::new(SmoothScrollEngine::new());
 }
 
 /// Default virtualization buffer rendered above and below the visible viewport.
@@ -530,6 +531,7 @@ pub fn any_studio_scroller_animating() -> bool {
     STUDIO_SCROLLER.with(|s| s.borrow().is_animating())
         || PROVIDERS_SCROLLER.with(|s| s.borrow().is_animating())
         || CUSTOM_SCROLLER.with(|s| s.borrow().is_animating())
+        || ABOUT_SCROLLER.with(|s| s.borrow().is_animating())
 }
 
 /// Resets all Studio tab scroll engines back to top (`0.0`) so tearing down
@@ -538,6 +540,7 @@ pub fn reset_all_studio_scrollers() {
     STUDIO_SCROLLER.with(|s| s.borrow_mut().jump_to(0.0));
     PROVIDERS_SCROLLER.with(|s| s.borrow_mut().jump_to(0.0));
     CUSTOM_SCROLLER.with(|s| s.borrow_mut().jump_to(0.0));
+    ABOUT_SCROLLER.with(|s| s.borrow_mut().jump_to(0.0));
 }
 
 #[cfg(test)]

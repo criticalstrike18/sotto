@@ -6,13 +6,22 @@ use serde::{Deserialize, Serialize};
 use sotto_desktop::audio::filter::apply_digital_gain_f32;
 use sotto_desktop::audio::resample::float_to_pcm16;
 use sotto_desktop::audio::wav::encode_pcm16_to_wav;
-use sotto_desktop::cleaner::{PostProcessOptions, PostProcessor};
+use sotto_desktop::cleaner::{PostProcessMode, PostProcessOptions, PostProcessor};
+use sotto_desktop::eval_fixtures::{synth_speech_mono, synthetic_fallback_clips};
 use sotto_desktop::router::hardware::detect_hardware_profile;
-use sotto_desktop::router::local_catalog::{ExecutionBackend, PrecisionTier};
+use sotto_desktop::router::local_catalog::{
+    find_model, find_precision, ExecutionBackend, PrecisionTier,
+};
+use sotto_desktop::router::local_downloader::{
+    download_runtime_and_model, is_model_and_runtime_ready, LocalSetupProgress,
+};
 use sotto_desktop::router::local_engine::{decode_wav_to_f32_16k_mono, LocalSttEngine};
+use sotto_desktop::router::{shared_runtime, GeminiClient, GroqClient};
 use sotto_desktop::{telemetry, trim_working_set};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +110,16 @@ struct CliArgs {
     reboost: bool,
     trim_between_clips: bool,
     baseline_only: bool,
+    text_only: bool,
+    smart_llm: bool,
+    llm_provider: String,
+    llm_model: String,
+    llm_style: i32,
+    llm_endpoint: Option<String>,
+    llm_key_file: Option<PathBuf>,
+    download: bool,
+    synthetic_smoke: bool,
+    strict_api: bool,
 }
 
 fn parse_backend(s: &str) -> Option<ExecutionBackend> {
@@ -138,6 +157,16 @@ fn parse_args() -> CliArgs {
         reboost: false,
         trim_between_clips: false,
         baseline_only: false,
+        text_only: false,
+        smart_llm: false,
+        llm_provider: "groq".to_string(),
+        llm_model: String::new(),
+        llm_style: 0,
+        llm_endpoint: None,
+        llm_key_file: None,
+        download: false,
+        synthetic_smoke: false,
+        strict_api: false,
     };
 
     let mut i = 0;
@@ -185,10 +214,90 @@ fn parse_args() -> CliArgs {
             out.trim_between_clips = true;
         } else if a == "--baseline-only" {
             out.baseline_only = true;
+        } else if a == "--text-only" {
+            out.text_only = true;
+        } else if a == "--smart-llm" {
+            out.smart_llm = true;
+        } else if let Some(v) = a.strip_prefix("--llm-provider=") {
+            out.llm_provider = v.to_string();
+        } else if let Some(v) = a.strip_prefix("--llm-model=") {
+            out.llm_model = v.to_string();
+        } else if let Some(v) = a.strip_prefix("--llm-style=") {
+            out.llm_style = v.parse::<i32>().unwrap_or(0);
+        } else if let Some(v) = a.strip_prefix("--llm-endpoint=") {
+            out.llm_endpoint = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--llm-key-file=") {
+            out.llm_key_file = Some(PathBuf::from(v));
+        } else if a == "--download" {
+            out.download = true;
+        } else if a == "--synthetic-smoke" {
+            out.synthetic_smoke = true;
+        } else if a == "--strict-api" {
+            out.strict_api = true;
         }
         i += 1;
     }
     out
+}
+
+fn load_or_synthetic_dataset(
+    path: &Path,
+    allow_synthetic_fallback: bool,
+    write_wavs: bool,
+) -> Result<(Vec<GoldenClip>, PathBuf, Option<PathBuf>), String> {
+    if path.is_file() {
+        let clips = load_dataset(path)?;
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        return Ok((clips, dir, None));
+    }
+
+    if !allow_synthetic_fallback {
+        return Err(format!(
+            "Failed reading dataset {:?}: not found (pass --synthetic-smoke to run built-in CI smoke fixtures)",
+            path
+        ));
+    }
+
+    let tmp_dir = if write_wavs {
+        let dir = std::env::temp_dir().join(format!("sotto_eval_smoke_{}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let mut clips = Vec::new();
+    for (idx, item) in synthetic_fallback_clips().into_iter().enumerate() {
+        let wav_relpath = format!("smoke_{}.wav", idx);
+        if let Some(dir) = tmp_dir.as_ref() {
+            let secs = (item.duration_ms as f32 / 1000.0).clamp(1.2, 5.0);
+            let samples = synth_speech_mono(16_000, secs, 0.25);
+            let pcm = float_to_pcm16(&samples);
+            let wav_bytes = encode_pcm16_to_wav(&pcm, 16_000);
+            fs::write(dir.join(&wav_relpath), wav_bytes).map_err(|e| e.to_string())?;
+        }
+        clips.push(GoldenClip {
+            id: item.id,
+            wav_relpath,
+            duration_ms: item.duration_ms,
+            kind: Some(item.kind),
+            target_app: Some(item.target_app),
+            baseline_raw: item.baseline_raw,
+            baseline_clean: String::new(),
+            reference_raw: item.reference_raw,
+            reference_clean: item.reference_clean,
+            error_notes: Vec::new(),
+        });
+    }
+    println!(
+        "[EVAL] Using {} built-in synthetic smoke fixtures",
+        clips.len(),
+    );
+    let dataset_dir = tmp_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    Ok((clips, dataset_dir, tmp_dir))
 }
 
 fn load_dataset(path: &Path) -> Result<Vec<GoldenClip>, String> {
@@ -351,12 +460,9 @@ fn main() -> Result<(), String> {
     // Never pollute user's %APPDATA%\Sotto\telemetry logs during offline eval runs.
     telemetry::init(false);
     let args = parse_args();
-    let dataset_dir = args
-        .dataset
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let mut clips = load_dataset(&args.dataset)?;
+    let write_wavs = !args.text_only && !args.baseline_only;
+    let (mut clips, dataset_dir, cleanup_tmp_dir) =
+        load_or_synthetic_dataset(&args.dataset, args.synthetic_smoke, write_wavs)?;
     if let Some(limit) = args.limit {
         clips.truncate(limit);
     }
@@ -364,7 +470,184 @@ fn main() -> Result<(), String> {
         return Err("Dataset contains zero clips".to_string());
     }
 
-    let processor = PostProcessor::new(PostProcessOptions::default());
+    let mut proc_opts = PostProcessOptions::default();
+    if args.smart_llm {
+        proc_opts.mode = PostProcessMode::SmartLLM;
+        proc_opts.llm_enabled = true;
+        proc_opts.llm_provider = args.llm_provider.clone();
+        if !args.llm_model.trim().is_empty() {
+            proc_opts.llm_model = args.llm_model.trim().to_string();
+        } else if args.llm_provider.eq_ignore_ascii_case("gemini") {
+            proc_opts.llm_model = sotto_desktop::router::gemini::DEFAULT_GEMINI_LLM_MODEL.to_string();
+        }
+        proc_opts.llm_style = args.llm_style;
+    }
+    let processor = PostProcessor::new(proc_opts);
+
+    let key_from_file = args
+        .llm_key_file
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (groq_client, gemini_client): (Option<GroqClient>, Option<GeminiClient>) = if args.smart_llm {
+        if args.llm_provider.eq_ignore_ascii_case("gemini") {
+            let api_key = key_from_file.or_else(|| std::env::var("GEMINI_API_KEY").ok());
+            let mut client = GeminiClient::new(api_key)?;
+            if let Some(ep) = args.llm_endpoint.as_deref() {
+                client = client.with_chat_endpoint(ep);
+            }
+            if args.strict_api {
+                let model_opt = (!args.llm_model.trim().is_empty()).then_some(args.llm_model.trim());
+                let rt = shared_runtime()?;
+                let count = rt.block_on(client.validate_key())?;
+                let rewritten = rt.block_on(client.rewrite_or_format(
+                    "um hello world how is the pipeline running today",
+                    Some("T3 Code (Alpha)"),
+                    model_opt,
+                    args.llm_style,
+                ))?;
+                if rewritten.trim().is_empty() {
+                    return Err("Gemini strict API probe returned empty rewrite".to_string());
+                }
+                println!(
+                    "[EVAL] Gemini live API probe OK ({} models reachable, sample={:?})",
+                    count, rewritten
+                );
+            }
+            (None, Some(client))
+        } else {
+            let keys = key_from_file
+                .or_else(|| std::env::var("GROQ_API_KEY").ok())
+                .map(|k| vec![k])
+                .unwrap_or_else(|| vec!["gsk_eval_placeholder".to_string()]);
+            let mut client = if let Some(ep) = args.llm_endpoint.as_deref() {
+                GroqClient::with_endpoint(keys, "http://127.0.0.1:0/unused")?.with_chat_endpoint(ep)
+            } else {
+                GroqClient::with_keys(keys)?
+            };
+            if args.strict_api {
+                let model_opt = (!args.llm_model.trim().is_empty()).then_some(args.llm_model.trim());
+                let count = client.validate_key()?;
+                let rewritten = shared_runtime()?.block_on(client.rewrite_or_format(
+                    "um hello world how is the pipeline running today",
+                    Some("T3 Code (Alpha)"),
+                    model_opt,
+                    args.llm_style,
+                ))?;
+                if rewritten.trim().is_empty() {
+                    return Err("Groq strict API probe returned empty rewrite".to_string());
+                }
+                println!(
+                    "[EVAL] Groq live API probe OK ({} models reachable, sample={:?})",
+                    count, rewritten
+                );
+            }
+            let _ = &mut client;
+            (Some(client), None)
+        }
+    } else {
+        (None, None)
+    };
+
+    if args.text_only {
+        let rt = shared_runtime()?;
+        let mut total_clean_err = 0usize;
+        let mut total_clean_words = 0usize;
+        let mut exact_clean_matches = 0usize;
+        let mut results = Vec::with_capacity(clips.len());
+
+        for c in &clips {
+            let app_name = c.target_app.as_deref().unwrap_or("Desktop");
+            let input_raw = if c.baseline_raw.is_empty() {
+                &c.reference_raw
+            } else {
+                &c.baseline_raw
+            };
+            let t0 = Instant::now();
+            let hyp_clean = if args.smart_llm {
+                rt.block_on(processor.process_async_with_duration(
+                    input_raw,
+                    Some(app_name),
+                    groq_client.as_ref(),
+                    gemini_client.as_ref(),
+                    Some(c.duration_ms),
+                ))
+            } else {
+                processor.process_local_with_duration(input_raw, Some(app_name), Some(c.duration_ms))
+            };
+            let pp_ms = t0.elapsed().as_millis() as u64;
+
+            let ref_c = normalize_semantic_tokens(&c.reference_clean);
+            let hyp_c = normalize_semantic_tokens(&hyp_clean);
+            let (ec, nc) = word_errors(&ref_c, &hyp_c);
+            total_clean_err += ec;
+            total_clean_words += nc;
+            if ec == 0 {
+                exact_clean_matches += 1;
+            }
+            println!(
+                "[{}] pp={}ms clean_wer={:5.2}% ({}/{}) | out={:?}",
+                c.id,
+                pp_ms,
+                pct(ec, nc),
+                ec,
+                nc,
+                hyp_clean
+            );
+            results.push(serde_json::json!({
+                "id": c.id,
+                "target_app": app_name,
+                "input_raw": input_raw,
+                "hypothesis_clean": hyp_clean,
+                "reference_clean": c.reference_clean,
+                "wer_clean_norm_pct": pct(ec, nc),
+                "post_process_ms": pp_ms,
+            }));
+        }
+        println!(
+            "\n=== TEXT-ONLY EVAL SUMMARY ({}) ===\nClips: {} | smart_llm={} | clean_norm={:.2}% ({}/{}) | exact={}/{}",
+            args.tag,
+            clips.len(),
+            args.smart_llm,
+            pct(total_clean_err, total_clean_words),
+            total_clean_err,
+            total_clean_words,
+            exact_clean_matches,
+            clips.len()
+        );
+        if let Some(tmp_dir) = cleanup_tmp_dir {
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    if args.strict_api {
+        if let Some(failed) = results.iter().find(|r| r.error.is_some()) {
+            return Err(format!(
+                "Local STT inference failed on clip '{}': {}",
+                failed.id,
+                failed.error.as_deref().unwrap_or("unknown error")
+            ));
+        }
+    }
+
+    if let Some(out_path) = args.out_path {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let report = serde_json::json!({
+                "tag": args.tag,
+                "smart_llm": args.smart_llm,
+                "clip_count": clips.len(),
+                "overall_wer_clean_norm_pct": pct(total_clean_err, total_clean_words),
+                "exact_clean_matches": exact_clean_matches,
+                "clips": results,
+            });
+            fs::write(&out_path, serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
 
     if args.baseline_only {
         let mut total_strict_err = 0usize;
@@ -437,6 +720,46 @@ fn main() -> Result<(), String> {
 
     let hw = detect_hardware_profile();
     let requested_backend = args.backend.unwrap_or(hw.preferred_backend);
+
+    if args.download {
+        let model_spec = find_model(&args.model_id)
+            .ok_or_else(|| format!("Unknown local model '{}'", args.model_id))?;
+        let prec_spec = find_precision(model_spec, args.precision).ok_or_else(|| {
+            format!(
+                "Precision '{}' is unavailable for '{}'",
+                args.precision.id(),
+                args.model_id
+            )
+        })?;
+        if !is_model_and_runtime_ready(model_spec, args.precision, requested_backend) {
+            println!(
+                "[EVAL] Downloading {} ({} / {}) for CI runner...",
+                args.model_id,
+                args.precision.label(),
+                requested_backend.short_label()
+            );
+            let cancel = Arc::new(AtomicBool::new(false));
+            let last_pct = Arc::new(AtomicU8::new(255));
+            let last_pct_cb = Arc::clone(&last_pct);
+            let progress = Arc::new(move |p: LocalSetupProgress| {
+                let bucket = (p.percent / 10) * 10;
+                if last_pct_cb.swap(bucket, Ordering::Relaxed) != bucket {
+                    println!(
+                        "[EVAL] Download {}% ({}): {}/{} bytes",
+                        p.percent, p.stage, p.bytes_downloaded, p.bytes_total
+                    );
+                }
+            });
+            shared_runtime()?.block_on(download_runtime_and_model(
+                model_spec,
+                prec_spec,
+                requested_backend,
+                cancel,
+                progress,
+            ))?;
+        }
+    }
+
     let eng = LocalSttEngine::new();
 
     let warm_started = Instant::now();
@@ -506,11 +829,21 @@ fn main() -> Result<(), String> {
         peak_ws = peak_ws.max(snap.ram_ws_mb);
         peak_priv = peak_priv.max(snap.ram_private_mb);
 
-        let hyp_clean = processor.process_local_with_duration(
-            &hyp_raw,
-            Some(app_name),
-            Some(clip.duration_ms),
-        );
+        let hyp_clean = if args.smart_llm {
+            shared_runtime()?.block_on(processor.process_async_with_duration(
+                &hyp_raw,
+                Some(app_name),
+                groq_client.as_ref(),
+                gemini_client.as_ref(),
+                Some(clip.duration_ms),
+            ))
+        } else {
+            processor.process_local_with_duration(
+                &hyp_raw,
+                Some(app_name),
+                Some(clip.duration_ms),
+            )
+        };
 
         let ref_s = normalize_strict_tokens(&clip.reference_raw);
         let hyp_s = normalize_strict_tokens(&hyp_raw);
@@ -652,6 +985,20 @@ fn main() -> Result<(), String> {
         summary.priv_growth_after_warmup_mb
     );
 
+    if let Some(tmp_dir) = cleanup_tmp_dir {
+        let _ = fs::remove_dir_all(tmp_dir);
+    }
+
+    let first_err = if args.strict_api {
+        results.iter().find_map(|r| {
+            r.error
+                .as_ref()
+                .map(|e| format!("Local STT inference failed on clip '{}': {}", r.id, e))
+        })
+    } else {
+        None
+    };
+
     if let Some(out_path) = args.out_path {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -663,6 +1010,10 @@ fn main() -> Result<(), String> {
         let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         fs::write(&out_path, json).map_err(|e| e.to_string())?;
         println!("[EVAL] Saved JSON report to {:?}", out_path);
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
     }
 
     Ok(())

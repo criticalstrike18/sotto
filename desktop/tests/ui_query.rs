@@ -761,6 +761,14 @@ fn test_tabs_viewport_heights_and_dynamic_providers_reflow() {
             s.get_custom_viewport_height(),
             &format!("custom-container matches custom-viewport-height at {w}x{h}"),
         );
+
+        s.set_active_tab(3);
+        let about_c = find_one(&s, "StudioWindow::about_container");
+        approx(
+            about_c.size().height,
+            s.get_about_viewport_height(),
+            &format!("about_container matches about-viewport-height at {w}x{h}"),
+        );
     }
 
     // Dynamic Tab 1 height changes (Smart Polish + Language dropdown + Key Pool) and scrollbar bounds
@@ -830,7 +838,8 @@ fn test_tabs_viewport_heights_and_dynamic_providers_reflow() {
 #[test]
 fn test_reopen_scroll_reset_and_unshown_viewport_recovery() {
     use sotto_desktop::smooth_scroll::{
-        reset_all_studio_scrollers, CUSTOM_SCROLLER, PROVIDERS_SCROLLER, STUDIO_SCROLLER,
+        reset_all_studio_scrollers, ABOUT_SCROLLER, CUSTOM_SCROLLER, PROVIDERS_SCROLLER,
+        STUDIO_SCROLLER,
     };
 
     // Testing backend starts at 800x600 (while winit pre-show starts at 0x0 and
@@ -867,12 +876,18 @@ fn test_reopen_scroll_reset_and_unshown_viewport_recovery() {
         eng.set_dimensions(1800.0, 740.0);
         eng.jump_to(-500.0);
     });
+    ABOUT_SCROLLER.with(|sc| {
+        let mut eng = sc.borrow_mut();
+        eng.set_dimensions(1400.0, 740.0);
+        eng.jump_to(-300.0);
+    });
 
     reset_all_studio_scrollers();
 
     STUDIO_SCROLLER.with(|sc| assert_eq!(sc.borrow().current_y(), 0.0));
     PROVIDERS_SCROLLER.with(|sc| assert_eq!(sc.borrow().current_y(), 0.0));
     CUSTOM_SCROLLER.with(|sc| assert_eq!(sc.borrow().current_y(), 0.0));
+    ABOUT_SCROLLER.with(|sc| assert_eq!(sc.borrow().current_y(), 0.0));
 }
 
 #[test]
@@ -1090,5 +1105,48 @@ fn test_local_panel_clean_alignment_and_bounds() {
             .next()
             .is_some_and(|el| el.size().width > 0.0 && el.size().height > 0.0);
         assert!(!smart_polish_visible, "{w}x{h}: Smart Polish must stay hidden in local provider mode");
+    }
+}
+
+#[test]
+fn test_about_tab_cards_and_ota_states_fit_cleanly() {
+    for &(w, h) in &[(760u32, 600u32), (1040u32, 840u32), (1440u32, 900u32)] {
+        let s = studio();
+        s.window().set_size(slint::PhysicalSize::new(w, h));
+        s.set_active_tab(3);
+        s.set_about_version("0.1.3-staging.42".into());
+        s.set_about_channel_badge("Staging CI • Telemetry On".into());
+        s.set_about_is_staging(true);
+        s.set_about_git_sha("abc1234".into());
+        s.set_about_build_utc("2026-12-03T12:00Z".into());
+        s.set_about_backend("RTX 3050 · TensorRT".into());
+        s.set_about_update_state("available".into());
+        s.set_about_latest_version("0.1.3-staging.43".into());
+        s.set_about_release_notes("Channel OTA support and whisper decoding fixes.".into());
+        s.set_about_release_url("https://github.com/criticalstrike18/sotto/releases/tag/staging-latest".into());
+
+        let container = find_one(&s, "StudioWindow::about_container");
+        let cx = container.absolute_position().x;
+        let cw = container.size().width;
+
+        for id in [
+            "StudioWindow::about_version_card",
+            "StudioWindow::about_updates_card",
+            "StudioWindow::about_check_btn",
+            "StudioWindow::about_install_btn",
+        ] {
+            let el = find_one(&s, id);
+            let pos = el.absolute_position();
+            let size = el.size();
+            assert!(size.width > 40.0 && size.height > 20.0, "{w}x{h} {id}: unexpected size {size:?}");
+            assert!(
+                pos.x >= cx && pos.x + size.width <= cx + cw + 1.0,
+                "{w}x{h} {id}: overflows about_container ({:.1}..{:.1} vs {:.1}..{:.1})",
+                pos.x,
+                pos.x + size.width,
+                cx,
+                cx + cw
+            );
+        }
     }
 }
