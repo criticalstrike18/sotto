@@ -572,11 +572,27 @@ fn wait_for_pid_exit(pid: u32, max_wait: Duration) {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
         let start = std::time::Instant::now();
         let proc_dir = PathBuf::from(format!("/proc/{}", pid));
         while proc_dir.exists() && start.elapsed() < max_wait {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let start = std::time::Instant::now();
+        let pid_str = pid.to_string();
+        while start.elapsed() < max_wait {
+            let alive = Command::new("kill")
+                .args(["-0", &pid_str])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     }

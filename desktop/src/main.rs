@@ -2451,7 +2451,11 @@ fn open_external_url(url: &str) {
             .args(["/C", "start", "", url])
             .spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
@@ -2494,6 +2498,7 @@ struct OtaRuntimeState {
     in_flight: bool,
     applying: bool,
     auto_apply_attempted: bool,
+    apply_immediately_when_ready: bool,
 }
 
 static GLOBAL_OTA_STATE: std::sync::OnceLock<Mutex<OtaRuntimeState>> = std::sync::OnceLock::new();
@@ -2516,6 +2521,7 @@ fn global_ota_state() -> &'static Mutex<OtaRuntimeState> {
             in_flight: false,
             applying: false,
             auto_apply_attempted: false,
+            apply_immediately_when_ready: false,
         })
     })
 }
@@ -2564,14 +2570,24 @@ fn sync_about_ui_from_ota(s: &StudioWindow) {
     }
 }
 
-fn take_ready_staged_update_for_idle_apply() -> Option<sotto_desktop::updater::StagedUpdate> {
+fn take_ready_staged_update_for_idle_apply(
+    deep_idle_ready: bool,
+) -> Option<(sotto_desktop::updater::StagedUpdate, bool)> {
     let mut st = global_ota_state().lock().ok()?;
-    if st.applying || st.in_flight || st.auto_apply_attempted {
+    if st.applying || st.in_flight {
         return None;
     }
     let staged = st.staged.clone()?;
-    st.auto_apply_attempted = true;
-    Some(staged)
+    if st.apply_immediately_when_ready {
+        st.apply_immediately_when_ready = false;
+        st.auto_apply_attempted = true;
+        return Some((staged, true));
+    }
+    if deep_idle_ready && !st.auto_apply_attempted {
+        st.auto_apply_attempted = true;
+        return Some((staged, false));
+    }
+    None
 }
 
 async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
@@ -2653,6 +2669,7 @@ fn spawn_ota_check(auto_stage_if_enabled: bool) {
             Ok(sotto_desktop::updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
                 if let Ok(mut st) = global_ota_state().lock() {
                     st.in_flight = false;
+                    st.apply_immediately_when_ready = false;
                     st.phase = OtaUiPhase::UpToDate;
                     st.latest_version = latest_version;
                     st.release_notes.clear();
@@ -2707,6 +2724,7 @@ fn spawn_ota_check(auto_stage_if_enabled: bool) {
                     eprintln!("[Updater] Update check failed: {}", e);
                     if let Ok(mut st) = global_ota_state().lock() {
                         st.in_flight = false;
+                        st.apply_immediately_when_ready = false;
                         st.phase = OtaUiPhase::Error;
                         st.status_text = e;
                     }
@@ -6300,6 +6318,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     sotto_desktop::updater::handle_post_update_startup(&args);
     let is_startup = args.iter().any(|arg| arg == "--startup");
+    let is_check_update = args.iter().any(|arg| arg == "--check-update");
+    let is_apply_update = args.iter().any(|arg| arg == "--apply-update");
     let is_record_test = args.iter().any(|arg| arg == "--record-test");
     let is_transcribe_test = args.iter().any(|arg| arg == "--transcribe-test");
     let is_inject_test = args.iter().any(|arg| arg == "--inject-test");
@@ -7264,6 +7284,23 @@ fn load_or_create_ipc_token() -> String {
 
     // 1. Single-Instance Check via Local Loopback IPC
     let ipc_token = load_or_create_ipc_token();
+    if is_check_update || is_apply_update {
+        let addr = IPC_ADDR.parse().unwrap();
+        let cmd = if is_apply_update {
+            "APPLY_UPDATE"
+        } else {
+            "CHECK_UPDATE"
+        };
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+            let payload = format!("{}:{}\n", ipc_token, cmd);
+            let _ = stream.write_all(payload.as_bytes());
+            let _ = stream.flush();
+            println!("[Updater] Sent {} signal to active Sotto instance.", cmd);
+        } else {
+            println!("[Updater] No active Sotto instance listening on {}.", IPC_ADDR);
+        }
+        return Ok(());
+    }
     let listener = match TcpListener::bind(IPC_ADDR) {
         Ok(l) => l,
         Err(_) => {
@@ -8059,6 +8096,19 @@ fn load_or_create_ipc_token() -> String {
                             println!("[IPC] Immediate check_and_trim executed via IPC.");
                         }
                         let _ = std::io::stdout().flush();
+                    } else if msg.contains("CHECK_UPDATE") {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            println!("[IPC] Immediate OTA update check triggered.");
+                            spawn_ota_check(true);
+                        });
+                    } else if msg.contains("APPLY_UPDATE") {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            println!("[IPC] Immediate OTA update check & apply triggered.");
+                            if let Ok(mut st) = global_ota_state().lock() {
+                                st.apply_immediately_when_ready = true;
+                            }
+                            spawn_ota_check(true);
+                        });
                     } else if msg.contains("EXIT") {
                         println!("[IPC] Clean exit requested via IPC -> terminating cleanly");
                         let _ = std::io::stdout().flush();
@@ -8358,16 +8408,16 @@ fn load_or_create_ipc_token() -> String {
                     let _ = std::io::stdout().flush();
                 }
 
-                // Silent 5-minute deep-idle auto-apply when CPU/VRAM compaction window is quiet,
-                // zero retryable audio is buffered, and Studio is not actively open.
-                if !studio_visible_trim.load(Ordering::SeqCst)
-                    && !safety_trim.has_retryable_audio()
+                // Silent 5-minute deep-idle auto-apply (or immediate IPC --apply-update)
+                // when engine is idle and zero retryable audio is buffered.
+                let deep_idle_ready = !studio_visible_trim.load(Ordering::SeqCst)
                     && inactivity_timer.idle_elapsed() >= router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT
-                    && config::AppConfig::load().auto_update_enabled
-                {
-                    if let Some(staged) = take_ready_staged_update_for_idle_apply() {
+                    && config::AppConfig::load().auto_update_enabled;
+                if !safety_trim.has_retryable_audio() {
+                    if let Some((staged, forced)) = take_ready_staged_update_for_idle_apply(deep_idle_ready) {
                         println!(
-                            "[Updater] 5m deep-idle window reached -> silently applying v{}",
+                            "[Updater] {} -> silently applying v{}",
+                            if forced { "Apply-update requested" } else { "5m deep-idle window reached" },
                             staged.version
                         );
                         let _ = std::io::stdout().flush();
@@ -8378,7 +8428,7 @@ fn load_or_create_ipc_token() -> String {
         },
     );
 
-    // Initial background update check (~15s after boot) + periodic 6h channel poll when auto-update is enabled.
+    // Initial background update check (~15s after boot) + periodic channel poll (3m Staging, 6h Stable).
     let ota_boot_timer = slint::Timer::default();
     ota_boot_timer.start(
         slint::TimerMode::SingleShot,
@@ -8389,10 +8439,18 @@ fn load_or_create_ipc_token() -> String {
             }
         },
     );
+    let periodic_poll_secs =
+        if sotto_desktop::updater::BuildMetadata::current().channel
+            == sotto_desktop::updater::UpdateChannel::Staging
+        {
+            180
+        } else {
+            6 * 3600
+        };
     let ota_periodic_timer = slint::Timer::default();
     ota_periodic_timer.start(
         slint::TimerMode::Repeated,
-        Duration::from_secs(6 * 3600),
+        Duration::from_secs(periodic_poll_secs),
         move || {
             if config::AppConfig::load().auto_update_enabled {
                 spawn_ota_check(true);
