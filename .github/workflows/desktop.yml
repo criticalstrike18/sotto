@@ -266,12 +266,11 @@ jobs:
         with:
           fetch-depth: 1
 
-      # Installs Rust, restores/caches Linux test `.deb` packages (`xvfb`, `ffmpeg`, `mold`),
-      # and uses a fresh `v2-test` Rust cache so Linux caches all 429 debug test crates cleanly.
+      # Test-only Cargo cache (`v3-test` includes `-O2` `build-override` for `slint-build` & proc-macros).
       - name: Setup Rust & Cached Test Dependencies
         uses: ./.github/actions/setup-ci-rust
         with:
-          rust-cache-key: "${{ (github.ref_name == 'staging-test' || github.base_ref == 'staging-test') && 'staging-v2-test' || 'release-v2-test' }}-${{ matrix.target-name }}"
+          rust-cache-key: "${{ (github.ref_name == 'staging-test' || github.base_ref == 'staging-test') && 'staging-v3-test' || 'release-v3-test' }}-${{ matrix.target-name }}"
           apt-cache-key: linux-apt-v1-test-xvfb-mold
           linux-packages: "libasound2-dev libudev-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libwayland-dev xvfb ffmpeg mold"
 

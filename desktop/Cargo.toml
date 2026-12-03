@@ -111,6 +111,12 @@ i-slint-backend-testing = "1.18"
 [profile.dev]
 debug = 1
 
+# Compile build-scripts (`slint-build`) and proc-macros (`slint-macros`, `serde_derive`,
+# `tokio-macros`) with optimizations in dev/test builds so `cargo test` executes
+# Slint UI codegen 3-4x faster while keeping test code compilation unoptimized.
+[profile.dev.build-override]
+opt-level = 2
+
 [profile.test]
 debug = 1
 
