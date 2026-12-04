@@ -731,7 +731,7 @@ fn main() -> Result<(), String> {
         let mut replacement_count = 0usize;
         for sid in queued_ids {
             if let Some(entry) = app_logic::accept_learned_suggestion(&mut cfg, &sid) {
-                if entry.from.trim().is_empty() {
+                if entry.is_vocabulary_term() {
                     vocab_count += 1;
                 } else {
                     replacement_count += 1;

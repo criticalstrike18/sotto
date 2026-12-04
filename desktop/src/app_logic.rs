@@ -159,7 +159,13 @@ pub fn add_dictionary_entry(
 
 /// Removes an entry from `custom_dictionary` by exact `(from, to)` or normalized key match.
 pub fn remove_dictionary_entry(cfg: &mut AppConfig, from: &str, to: &str) -> bool {
-    let probe = DictionaryEntry::new(from.trim(), to.trim());
+    let from_trimmed = from.trim();
+    let to_trimmed = to.trim();
+    let probe = if from_trimmed.is_empty() {
+        DictionaryEntry::vocab(to_trimmed)
+    } else {
+        DictionaryEntry::new(from_trimmed, to_trimmed)
+    };
     let key = dictionary_entry_key(&probe);
     let prev = cfg.custom_dictionary.len();
     cfg.custom_dictionary

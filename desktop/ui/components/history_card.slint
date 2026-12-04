@@ -30,7 +30,7 @@ export component HistoryCard inherits Rectangle {
     out property <length> badge-h: app-badge.height;
     out property <length> copy-y: copy-btn.y;
     out property <length> copy-h: copy-btn.height;
-    out property <length> copy-right: copy-btn.x + copy-btn.width;
+    out property <length> copy-right: actions-row.x + copy-btn.x + copy-btn.width;
     out property <length> card-w: self.width;
     out property <length> card-h: self.height;
     out property <length> content-h: body-col.height;
@@ -196,7 +196,7 @@ export component HistoryCard inherits Rectangle {
             }
 
             // Action Buttons (Edit revealed on hover + Copy Button)
-            HorizontalLayout {
+            actions-row := HorizontalLayout {
                 alignment: end;
 
                 if root.allow-inline-edit && root.editing-id != root.rec-id : edit-slot := Rectangle {
