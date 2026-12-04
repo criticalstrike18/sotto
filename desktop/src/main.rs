@@ -72,8 +72,7 @@ fn latest_window_context() -> Option<WindowContext> {
     ACTIVE_WINDOW_CTX
         .lock()
         .ok()
-        .filter(|(hwnd, _)| *hwnd != 0)
-        .map(|(_, ctx)| ctx.clone())
+        .and_then(|guard| (guard.0 != 0).then(|| guard.1.clone()))
 }
 
 fn resolve_window_context(hwnd: isize) -> WindowContext {

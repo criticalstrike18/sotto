@@ -665,10 +665,10 @@ mod tests {
 
         let (snap_terms, snap_label) = snapshot.groq_client().unwrap().debug_session_context();
         assert!(snap_terms.iter().any(|t| t == "filter.rs"));
-        assert!(snap_label.unwrap_or("").contains("Code.exe"));
+        assert!(snap_label.as_deref().unwrap_or("").contains("Code.exe"));
 
         let (gem_terms, gem_label) = snapshot.gemini_client().unwrap().debug_session_context();
         assert!(gem_terms.iter().any(|t| t == "whiper-mobile"));
-        assert!(gem_label.unwrap_or("").contains("filter.rs"));
+        assert!(gem_label.as_deref().unwrap_or("").contains("filter.rs"));
     }
 }

@@ -454,8 +454,8 @@ impl GroqClient {
     }
 
     #[cfg(test)]
-    pub(crate) fn debug_session_context(&self) -> (&[String], Option<&str>) {
-        (&self.session_terms, self.session_context_label.as_deref())
+    pub(crate) fn debug_session_context(&self) -> (Vec<String>, Option<String>) {
+        (self.session_terms.clone(), self.session_context_label.clone())
     }
 
     pub fn set_language(&mut self, language: String) {
