@@ -437,7 +437,10 @@ jobs:
           NOTES=$(git log -n 5 --pretty=format:"- %s (%h)")
           BODY="Rolling Staging CI OTA build \`${BASE_VER}-staging.${GITHUB_RUN_NUMBER}\` (\`${SHORT_SHA}\`, local telemetry enabled).\n\n### Recent commits\n${NOTES}"
           if gh release view staging-latest >/dev/null 2>&1; then
-            gh release upload staging-latest dist-ota/sotto-windows-staging.exe dist-ota/sotto-linux-staging dist-ota/staging-manifest.json --clobber
+            # Upload binaries before manifest so clients polling mid-upload do not see a
+            # manifest pointing at a SHA-256 whose upload has not finished yet.
+            gh release upload staging-latest dist-ota/sotto-windows-staging.exe dist-ota/sotto-linux-staging --clobber
+            gh release upload staging-latest dist-ota/staging-manifest.json --clobber
             gh release edit staging-latest --target "${GITHUB_SHA}" --prerelease --title "Sotto Staging Latest (${BASE_VER}-staging.${GITHUB_RUN_NUMBER})" --notes "$(printf '%b' "$BODY")"
           else
             gh release create staging-latest dist-ota/sotto-windows-staging.exe dist-ota/sotto-linux-staging dist-ota/staging-manifest.json --target "${GITHUB_SHA}" --prerelease --title "Sotto Staging Latest (${BASE_VER}-staging.${GITHUB_RUN_NUMBER})" --notes "$(printf '%b' "$BODY")"
@@ -472,6 +475,10 @@ jobs:
           BASE_VER=$(grep -m1 '^version\s*=' desktop/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           TAG_VER="${GITHUB_REF_NAME#desktop-v}"
           TAG_VER="${TAG_VER#v}"
+          if [ -n "${TAG_VER}" ] && [ "${TAG_VER}" != "${BASE_VER}" ]; then
+            echo "ERROR: release tag version '${TAG_VER}' does not match desktop/Cargo.toml version '${BASE_VER}' (would cause OTA version mismatch/loop)"
+            exit 1
+          fi
           SHORT_SHA="${GITHUB_SHA:0:7}"
           PUB_UTC=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           WIN_SHA=$(sha256sum dist-stable/sotto-windows.exe | awk '{print $1}')

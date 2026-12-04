@@ -2,9 +2,9 @@
 // System Tray implementation for Windows (Step 3.2)
 
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 #[cfg(target_os = "windows")]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 #[cfg(target_os = "windows")]
@@ -20,10 +20,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    TrackPopupMenu, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
-    SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_USER, WNDCLASSW,
+    GetSystemMetrics, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_USER, WNDCLASSW,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub enum TrayAction {
 
 #[cfg(target_os = "windows")]
 const WM_TRAY_CALLBACK: u32 = WM_USER + 101;
+#[cfg(target_os = "windows")]
+const WM_TRAY_QUIT: u32 = WM_USER + 102;
 #[cfg(target_os = "windows")]
 const ID_TRAY_ICON: u32 = 1001;
 
@@ -133,8 +135,9 @@ struct TrayWndState<F> {
 
 #[cfg(target_os = "windows")]
 pub struct SystemTray {
-    _thread_handle: Option<std::thread::JoinHandle<()>>,
+    thread_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     is_running: Arc<AtomicBool>,
+    hwnd_raw: Arc<AtomicIsize>,
 }
 
 #[cfg(target_os = "windows")]
@@ -145,24 +148,47 @@ impl SystemTray {
     {
         let is_running = Arc::new(AtomicBool::new(true));
         let running_clone = Arc::clone(&is_running);
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let hwnd_clone = Arc::clone(&hwnd_raw);
         let handler = Arc::new(action_handler);
 
         let thread_handle = std::thread::Builder::new()
             .name("sotto-tray-daemon".into())
             .spawn(move || {
                 unsafe {
-                    Self::run_tray_thread(running_clone, handler);
+                    Self::run_tray_thread(running_clone, hwnd_clone, handler);
                 }
             })
             .map_err(|e| format!("Failed to spawn tray thread: {}", e))?;
 
         Ok(Self {
-            _thread_handle: Some(thread_handle),
+            thread_handle: Mutex::new(Some(thread_handle)),
             is_running,
+            hwnd_raw,
         })
     }
 
-    unsafe fn run_tray_thread<F>(is_running: Arc<AtomicBool>, handler: Arc<F>)
+    /// Removes the notification icon and stops the tray message loop cleanly.
+    pub fn shutdown(&self) {
+        self.is_running.store(false, Ordering::SeqCst);
+        let raw = self.hwnd_raw.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(raw as HWND, WM_TRAY_QUIT, 0, 0);
+            }
+        }
+        if let Ok(mut guard) = self.thread_handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    unsafe fn run_tray_thread<F>(
+        is_running: Arc<AtomicBool>,
+        hwnd_slot: Arc<AtomicIsize>,
+        handler: Arc<F>,
+    )
     where
         F: Fn(TrayAction) + Send + Sync + 'static,
     {
@@ -203,6 +229,7 @@ impl SystemTray {
             eprintln!("[System Tray] Failed to create tray message window");
             return;
         }
+        hwnd_slot.store(hwnd as isize, Ordering::SeqCst);
 
         // 3. Register Notify Icon in Windows Taskbar Notification Area
         let is_light_taskbar = is_system_light_taskbar();
@@ -248,6 +275,7 @@ impl SystemTray {
         }
 
         // 5. Cleanup icon and GDI handle when thread exits
+        hwnd_slot.store(0, Ordering::SeqCst);
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyWindow(hwnd);
         let state = Box::from_raw(state_box);
@@ -260,7 +288,7 @@ impl SystemTray {
 #[cfg(target_os = "windows")]
 impl Drop for SystemTray {
     fn drop(&mut self) {
-        self.is_running.store(false, Ordering::SeqCst);
+        self.shutdown();
     }
 }
 
@@ -365,6 +393,10 @@ where
             }
             0
         }
+        WM_TRAY_QUIT => {
+            PostQuitMessage(0);
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -384,6 +416,8 @@ impl SystemTray {
     {
         Ok(Self)
     }
+
+    pub fn shutdown(&self) {}
 }
 
 #[cfg(test)]

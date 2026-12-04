@@ -44,6 +44,11 @@ const IPC_ADDR: &str = "127.0.0.1:49281";
 static LOCAL_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_PREWARM_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_SETUP_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static GLOBAL_ENGINE_STATE: std::sync::OnceLock<Arc<AtomicU8>> = std::sync::OnceLock::new();
+static GLOBAL_TRAY_HANDLE: Mutex<Option<Arc<tray::SystemTray>>> = Mutex::new(None);
+static IPC_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static IPC_BOUND_ADDR: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+static IPC_CLOSED_ACK: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
 
 fn estimated_model_vram_mb(precision: router::local_catalog::PrecisionTier) -> f64 {
     match precision {
@@ -808,6 +813,10 @@ enum AudioCtrlCmd {
         dictation_gen: Arc<std::sync::atomic::AtomicU64>,
     },
     SetCaptureMode(config::CaptureMode),
+    PauseForUpdate {
+        ack: std::sync::mpsc::Sender<()>,
+    },
+    ReinitAfterUpdateRollback,
     Shutdown {
         drop_recorder: bool,
         ack: std::sync::mpsc::Sender<()>,
@@ -2551,8 +2560,51 @@ fn cached_backend_summary() -> &'static str {
 
 fn notify_about_ui_refresh() {
     let _ = slint::invoke_from_event_loop(|| {
-        with_studio(|s| sync_about_ui_from_ota(s));
+        with_studio(|s| {
+            sync_about_ui_from_ota(s);
+            if s.get_active_tab() == 3 {
+                wake_scroll_driver();
+            }
+        });
     });
+}
+
+fn shutdown_tray_cleanly() {
+    if let Ok(mut guard) = GLOBAL_TRAY_HANDLE.lock() {
+        if let Some(tray) = guard.take() {
+            tray.shutdown();
+        }
+    }
+}
+
+fn shutdown_ipc_listener() {
+    IPC_SHUTDOWN.store(true, Ordering::SeqCst);
+    if let Some(addr) = IPC_BOUND_ADDR.get().copied() {
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(80));
+    }
+    if let Ok(mut guard) = IPC_CLOSED_ACK.lock() {
+        if let Some(rx) = guard.take() {
+            let _ = rx.recv_timeout(Duration::from_millis(250));
+        }
+    }
+}
+
+fn trigger_immediate_ota_apply_if_ready() {
+    let engine_idle = GLOBAL_ENGINE_STATE
+        .get()
+        .map(|s| s.load(Ordering::SeqCst) == 0)
+        .unwrap_or(true);
+    if !engine_idle || LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some((staged, _)) = take_ready_staged_update_for_idle_apply(false) {
+        println!(
+            "[Updater] Apply-update ready -> silently applying v{}",
+            staged.version
+        );
+        let _ = std::io::stdout().flush();
+        execute_ota_swap_and_restart(staged, true);
+    }
 }
 
 fn sync_about_ui_from_ota(s: &StudioWindow) {
@@ -2630,13 +2682,23 @@ async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
                     "git_sha": staged.git_sha,
                 }),
             );
-            if let Ok(mut st) = global_ota_state().lock() {
-                st.in_flight = false;
-                st.phase = OtaUiPhase::Ready;
-                st.download_progress = 1.0;
-                st.status_text = ready_msg;
-                st.staged = Some(staged);
-                st.auto_apply_attempted = false;
+            let should_apply_now = {
+                if let Ok(mut st) = global_ota_state().lock() {
+                    st.in_flight = false;
+                    st.phase = OtaUiPhase::Ready;
+                    st.download_progress = 1.0;
+                    st.status_text = ready_msg;
+                    st.staged = Some(staged);
+                    st.auto_apply_attempted = false;
+                    st.apply_immediately_when_ready
+                } else {
+                    false
+                }
+            };
+            if should_apply_now {
+                let _ = slint::invoke_from_event_loop(|| {
+                    trigger_immediate_ota_apply_if_ready();
+                });
             }
         }
         Err(e) => {
@@ -2654,7 +2716,12 @@ async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
 }
 
 fn spawn_ota_check(auto_stage_if_enabled: bool) {
+    spawn_ota_check_with_options(auto_stage_if_enabled, false);
+}
+
+fn spawn_ota_check_with_options(auto_stage_if_enabled: bool, force_stage: bool) {
     let local = sotto_desktop::updater::BuildMetadata::current();
+    let mut trigger_ready_apply = false;
     {
         let Ok(mut st) = global_ota_state().lock() else {
             return;
@@ -2665,68 +2732,131 @@ fn spawn_ota_check(auto_stage_if_enabled: bool) {
         if let Some(staged) = st.staged.as_ref() {
             if !staged.staged_path.is_file() {
                 st.staged = None;
-            } else if auto_stage_if_enabled {
+            } else if force_stage {
+                st.apply_immediately_when_ready = true;
+                st.phase = OtaUiPhase::Ready;
+                trigger_ready_apply = true;
+            } else if auto_stage_if_enabled && st.phase != OtaUiPhase::Error {
                 return;
             }
         }
-        st.in_flight = true;
-        st.phase = OtaUiPhase::Checking;
-        st.status_text = format!("Checking {} channel for updates...", local.channel.as_str());
+        if !trigger_ready_apply {
+            st.in_flight = true;
+            st.phase = OtaUiPhase::Checking;
+            st.status_text = format!("Checking {} channel for updates...", local.channel.as_str());
+        }
     }
     notify_about_ui_refresh();
+    if trigger_ready_apply {
+        let _ = slint::invoke_from_event_loop(|| {
+            trigger_immediate_ota_apply_if_ready();
+        });
+        return;
+    }
 
     shared_tokio().spawn(async move {
         match sotto_desktop::updater::check_for_updates(&local, None).await {
             Ok(sotto_desktop::updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
-                if let Ok(mut st) = global_ota_state().lock() {
-                    st.in_flight = false;
-                    st.apply_immediately_when_ready = false;
-                    st.phase = OtaUiPhase::UpToDate;
-                    st.latest_version = latest_version;
-                    st.release_notes.clear();
-                    st.available = None;
-                    st.download_progress = 0.0;
-                    st.status_text = format!("You're up to date (v{}).", local.display_version());
+                let old_staged = {
+                    if let Ok(mut st) = global_ota_state().lock() {
+                        st.in_flight = false;
+                        st.apply_immediately_when_ready = false;
+                        st.phase = OtaUiPhase::UpToDate;
+                        st.latest_version = latest_version;
+                        st.release_notes.clear();
+                        st.available = None;
+                        st.download_progress = 0.0;
+                        st.status_text = format!("You're up to date (v{}).", local.display_version());
+                        st.staged.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(s) = old_staged {
+                    let _ = std::fs::remove_file(&s.staged_path);
                 }
                 notify_about_ui_refresh();
             }
             Ok(sotto_desktop::updater::UpdateCheckOutcome::Available(avail)) => {
-                let should_stage =
-                    auto_stage_if_enabled && config::AppConfig::load().auto_update_enabled;
-                if let Ok(mut st) = global_ota_state().lock() {
-                    st.latest_version = avail.version.clone();
-                    st.release_notes = avail.notes.clone();
-                    st.release_url = channel_release_page_url(avail.channel).to_string();
-                    st.available = Some(avail.clone());
-                    st.staged = None;
-                    st.download_progress = 0.0;
-                    if should_stage {
-                        st.phase = OtaUiPhase::Downloading;
-                        st.status_text = format!("Downloading v{} in background...", avail.version);
-                    } else {
-                        st.in_flight = false;
-                        st.phase = OtaUiPhase::Available;
-                        st.status_text = format!(
-                            "Update v{} is available on your {} channel.",
-                            avail.version,
-                            avail.channel.as_str()
-                        );
-                    }
+                enum NextStep {
+                    None,
+                    Download,
+                    ApplyExisting,
                 }
+                let next_step = {
+                    if let Ok(mut st) = global_ota_state().lock() {
+                        st.latest_version = avail.version.clone();
+                        st.release_notes = avail.notes.clone();
+                        st.release_url = channel_release_page_url(avail.channel).to_string();
+                        st.available = Some(avail.clone());
+
+                        let already_staged_same = st
+                            .staged
+                            .as_ref()
+                            .is_some_and(|s| s.matches_available(&avail));
+                        if already_staged_same {
+                            st.in_flight = false;
+                            st.phase = OtaUiPhase::Ready;
+                            st.download_progress = 1.0;
+                            st.status_text = format!(
+                                "v{} downloaded and SHA-256 verified. Ready to restart.",
+                                avail.version
+                            );
+                            if st.apply_immediately_when_ready {
+                                NextStep::ApplyExisting
+                            } else {
+                                NextStep::None
+                            }
+                        } else {
+                            if let Some(old_staged) = st.staged.take() {
+                                let _ = std::fs::remove_file(&old_staged.staged_path);
+                            }
+                            st.download_progress = 0.0;
+                            let should_stage = force_stage
+                                || st.apply_immediately_when_ready
+                                || (auto_stage_if_enabled
+                                    && config::AppConfig::load().auto_update_enabled);
+                            if should_stage {
+                                st.phase = OtaUiPhase::Downloading;
+                                st.status_text =
+                                    format!("Downloading v{} in background...", avail.version);
+                                NextStep::Download
+                            } else {
+                                st.in_flight = false;
+                                st.phase = OtaUiPhase::Available;
+                                st.status_text = format!(
+                                    "Update v{} is available on your {} channel.",
+                                    avail.version,
+                                    avail.channel.as_str()
+                                );
+                                NextStep::None
+                            }
+                        }
+                    } else {
+                        NextStep::None
+                    }
+                };
                 notify_about_ui_refresh();
-                if should_stage {
-                    run_stage_download(avail).await;
+                match next_step {
+                    NextStep::Download => run_stage_download(avail).await,
+                    NextStep::ApplyExisting => {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            trigger_immediate_ota_apply_if_ready();
+                        });
+                    }
+                    NextStep::None => {}
                 }
             }
             Err(e) => {
-                if auto_stage_if_enabled {
+                if auto_stage_if_enabled && !force_stage {
                     eprintln!("[Updater] Background update check deferred: {}", e);
                     if let Ok(mut st) = global_ota_state().lock() {
                         st.in_flight = false;
                         st.apply_immediately_when_ready = false;
-                        if st.staged.is_some() {
+                        if st.staged.as_ref().is_some_and(|s| s.staged_path.is_file()) {
                             st.phase = OtaUiPhase::Ready;
                         } else {
+                            st.staged = None;
                             st.phase = OtaUiPhase::Idle;
                             st.status_text =
                                 "Updates follow your current release channel.".to_string();
@@ -2737,8 +2867,22 @@ fn spawn_ota_check(auto_stage_if_enabled: bool) {
                     if let Ok(mut st) = global_ota_state().lock() {
                         st.in_flight = false;
                         st.apply_immediately_when_ready = false;
-                        st.phase = OtaUiPhase::Error;
-                        st.status_text = e;
+                        if let Some(staged_ver) = st
+                            .staged
+                            .as_ref()
+                            .filter(|s| s.staged_path.is_file())
+                            .map(|s| s.version.clone())
+                        {
+                            st.phase = OtaUiPhase::Ready;
+                            st.status_text = format!(
+                                "Update check failed ({}); staged v{} is still ready to restart.",
+                                e, staged_ver
+                            );
+                        } else {
+                            st.staged = None;
+                            st.phase = OtaUiPhase::Error;
+                            st.status_text = e;
+                        }
                     }
                 }
                 notify_about_ui_refresh();
@@ -2770,6 +2914,22 @@ fn execute_ota_swap_and_restart(
     staged: sotto_desktop::updater::StagedUpdate,
     silent_background: bool,
 ) {
+    let engine_idle = GLOBAL_ENGINE_STATE
+        .get()
+        .map(|s| s.load(Ordering::SeqCst) == 0)
+        .unwrap_or(true);
+    if !engine_idle {
+        if let Ok(mut st) = global_ota_state().lock() {
+            if !silent_background {
+                st.status_text =
+                    "Finish or cancel the active dictation before restarting to update."
+                        .to_string();
+            }
+        }
+        notify_about_ui_refresh();
+        return;
+    }
+
     {
         let Ok(mut st) = global_ota_state().lock() else {
             return;
@@ -2780,8 +2940,48 @@ fn execute_ota_swap_and_restart(
         st.applying = true;
     }
 
-    if let Err(e) = sotto_desktop::updater::swap_staged_binary(&staged) {
-        eprintln!("[Updater] Binary swap failed: {}", e);
+    let backup_path = match sotto_desktop::updater::swap_staged_binary_with_backup(&staged) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[Updater] Binary swap failed: {}", e);
+            if let Ok(mut st) = global_ota_state().lock() {
+                st.applying = false;
+                st.apply_immediately_when_ready = false;
+                if !staged.staged_path.is_file() {
+                    st.staged = None;
+                }
+                st.phase = OtaUiPhase::Error;
+                st.status_text = e;
+            }
+            notify_about_ui_refresh();
+            return;
+        }
+    };
+
+    telemetry::record_event(
+        "ota_update_applying",
+        serde_json::json!({
+            "version": staged.version,
+            "git_sha": staged.git_sha,
+            "silent_background": silent_background,
+        }),
+    );
+    telemetry::flush();
+
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    if send_audio_ctrl(AudioCtrlCmd::PauseForUpdate { ack: ack_tx }) {
+        let _ = ack_rx.recv_timeout(Duration::from_millis(600));
+    }
+    media::resume_and_wait();
+
+    if let Err(e) = sotto_desktop::updater::spawn_updated_binary(&staged, silent_background) {
+        eprintln!("[Updater] Relaunch failed: {} — rolling back", e);
+        if let Err(rb_err) =
+            sotto_desktop::updater::rollback_swapped_binary(&staged, backup_path.as_deref())
+        {
+            eprintln!("[Updater] Binary rollback failed: {}", rb_err);
+        }
+        let _ = send_audio_ctrl(AudioCtrlCmd::ReinitAfterUpdateRollback);
         if let Ok(mut st) = global_ota_state().lock() {
             st.applying = false;
             st.apply_immediately_when_ready = false;
@@ -2795,35 +2995,14 @@ fn execute_ota_swap_and_restart(
         return;
     }
 
-    telemetry::record_event(
-        "ota_update_applying",
-        serde_json::json!({
-            "version": staged.version,
-            "git_sha": staged.git_sha,
-            "silent_background": silent_background,
-        }),
-    );
-    telemetry::flush();
-
-    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    if send_audio_ctrl(AudioCtrlCmd::Shutdown {
-        drop_recorder: true,
-        ack: ack_tx,
-    }) {
-        let _ = ack_rx.recv_timeout(Duration::from_millis(600));
+    // Release single-instance IPC socket, hotkeys, media worker, and tray icon
+    // cleanly before exit so the child binds IPC cleanly and leaves no ghost tray icon.
+    shutdown_ipc_listener();
+    if let Ok(mut guard) = GLOBAL_HOTKEY_MGR.lock() {
+        drop(guard.take());
     }
+    shutdown_tray_cleanly();
     media::shutdown();
-
-    if let Err(e) = sotto_desktop::updater::spawn_updated_binary(&staged, silent_background) {
-        eprintln!("[Updater] Relaunch failed: {}", e);
-        if let Ok(mut st) = global_ota_state().lock() {
-            st.applying = false;
-            st.phase = OtaUiPhase::Error;
-            st.status_text = e;
-        }
-        notify_about_ui_refresh();
-        return;
-    }
 
     #[cfg(target_os = "windows")]
     unsafe {
@@ -4884,6 +5063,36 @@ fn spawn_audio_ctrl_worker(
                                             e
                                         );
                                     }
+                                }
+                            }
+                        }
+                    }
+                    AudioCtrlCmd::PauseForUpdate { ack } => {
+                        if let Some(session) = active_session.take() {
+                            session.cancel();
+                        }
+                        if let Ok(mut rec_guard) = recorder.lock() {
+                            if active_capture {
+                                if let Some(rec) = rec_guard.as_mut() {
+                                    let _ = rec.stop();
+                                }
+                            }
+                            *rec_guard = None;
+                        }
+                        active_capture = false;
+                        let _ = ack.send(());
+                    }
+                    AudioCtrlCmd::ReinitAfterUpdateRollback => {
+                        if let Ok(mut rec_guard) = recorder.lock() {
+                            if rec_guard.is_none() {
+                                let cfg = config::AppConfig::load();
+                                match audio::recorder::AudioRecorder::new_with_mode(cfg.capture_mode)
+                                {
+                                    Ok(r) => *rec_guard = Some(r),
+                                    Err(e) => eprintln!(
+                                        "[Updater] Failed restoring audio recorder after rollback: {}",
+                                        e
+                                    ),
                                 }
                             }
                         }
@@ -7295,7 +7504,23 @@ fn load_or_create_ipc_token() -> String {
     std::time::Instant::now().hash(&mut hasher2);
     let h2 = hasher2.finish();
     let token = format!("{:016x}{:016x}", h1, h2);
-    let _ = std::fs::write(&token_path, &token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&token_path)
+        {
+            let _ = f.write_all(token.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(&token_path, &token);
+    }
     token
 }
 
@@ -7318,33 +7543,66 @@ fn load_or_create_ipc_token() -> String {
         }
         return Ok(());
     }
+    let is_post_update_launch = sotto_desktop::updater::parse_updated_from_pid(&args).is_some();
     let listener = match TcpListener::bind(IPC_ADDR) {
         Ok(l) => l,
         Err(_) => {
-            let addr = IPC_ADDR.parse().unwrap();
-            if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-                println!("[Sotto] Another instance is already running. Signaling it to restore app...");
-                let payload = format!("{}:RESTORE_APP\n", ipc_token);
-                let _ = stream.write_all(payload.as_bytes());
-                let _ = stream.flush();
-                return Ok(());
+            if is_post_update_launch {
+                // Retry binding across transient TIME_WAIT / predecessor socket release
+                // instead of accidentally sending RESTORE_APP to a dying predecessor.
+                let mut bound = None;
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if let Ok(l) = TcpListener::bind(IPC_ADDR) {
+                        bound = Some(l);
+                        break;
+                    }
+                }
+                if let Some(l) = bound {
+                    l
+                } else {
+                    let addr = IPC_ADDR.parse().unwrap();
+                    if let Ok(mut stream) =
+                        TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+                    {
+                        println!("[Sotto] Another instance is already running. Signaling it to restore app...");
+                        let payload = format!("{}:RESTORE_APP\n", ipc_token);
+                        let _ = stream.write_all(payload.as_bytes());
+                        let _ = stream.flush();
+                        return Ok(());
+                    }
+                    TcpListener::bind("127.0.0.1:0")
+                        .map_err(|e| slint::PlatformError::Other(e.to_string()))?
+                }
             } else {
-                // If connect failed, port may be in TIME_WAIT from a recently closed instance.
-                // Wait briefly and try binding again, or fallback to an ephemeral port.
-                std::thread::sleep(Duration::from_millis(600));
-                match TcpListener::bind(IPC_ADDR) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        eprintln!("[IPC Warning] Could not bind IPC port ({}), fallback to ephemeral listener", e);
-                        TcpListener::bind("127.0.0.1:0").map_err(|e| slint::PlatformError::Other(e.to_string()))?
+                let addr = IPC_ADDR.parse().unwrap();
+                if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+                    println!("[Sotto] Another instance is already running. Signaling it to restore app...");
+                    let payload = format!("{}:RESTORE_APP\n", ipc_token);
+                    let _ = stream.write_all(payload.as_bytes());
+                    let _ = stream.flush();
+                    return Ok(());
+                } else {
+                    // If connect failed, port may be in TIME_WAIT from a recently closed instance.
+                    // Wait briefly and try binding again, or fallback to an ephemeral port.
+                    std::thread::sleep(Duration::from_millis(600));
+                    match TcpListener::bind(IPC_ADDR) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("[IPC Warning] Could not bind IPC port ({}), fallback to ephemeral listener", e);
+                            TcpListener::bind("127.0.0.1:0").map_err(|e| slint::PlatformError::Other(e.to_string()))?
+                        }
                     }
                 }
             }
         }
     };
+    if let Ok(local_addr) = listener.local_addr() {
+        let _ = IPC_BOUND_ADDR.set(local_addr);
+    }
     // Only the winning primary instance may clean up leftover .old / .new update artifacts;
     // short-lived --check-update / --apply-update / secondary launches exit before here.
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = sotto_desktop::updater::current_live_exe_path() {
         sotto_desktop::updater::cleanup_stale_update_files_near(&exe);
     }
 
@@ -7468,6 +7726,7 @@ fn load_or_create_ipc_token() -> String {
 
     // Authoritative state machine: 0: Idle, 1: Listening, 2: Transcribing, 3: Success, 4: Error
     let engine_state = Arc::new(AtomicU8::new(0));
+    let _ = GLOBAL_ENGINE_STATE.set(Arc::clone(&engine_state));
     spawn_local_prewarm_if_needed(
         Arc::clone(&transcriber),
         Arc::clone(&engine_state),
@@ -8024,11 +8283,24 @@ fn load_or_create_ipc_token() -> String {
     let processor_ipc = Arc::clone(&post_processor);
     let ipc_auth_token = ipc_token.clone();
 
+    let (ipc_closed_tx, ipc_closed_rx) = std::sync::mpsc::channel();
+    if let Ok(mut g) = IPC_CLOSED_ACK.lock() {
+        *g = Some(ipc_closed_rx);
+    }
+
     std::thread::spawn(move || {
+        let mut exit_requested = false;
         for stream in listener.incoming() {
+            if IPC_SHUTDOWN.load(Ordering::SeqCst) {
+                break;
+            }
             if let Ok(mut stream) = stream {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut buf = [0u8; 256];
                 if let Ok(n) = stream.read(&mut buf) {
+                    if IPC_SHUTDOWN.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let raw = String::from_utf8_lossy(&buf[..n]);
                     let upper = raw.to_uppercase();
                     if upper.starts_with("GET ")
@@ -8057,7 +8329,7 @@ fn load_or_create_ipc_token() -> String {
                         continue;
                     }
                     let msg = parts[1].trim();
-                    if msg.contains("RESTORE_APP") || msg.contains("SHOW_SUITE") {
+                    if msg == "RESTORE_APP" || msg == "SHOW_SUITE" {
                         let vis = Arc::clone(&s_vis_ipc);
                         let p_weak = p_weak_ipc.clone();
                         let est = Arc::clone(&est_ipc);
@@ -8080,7 +8352,7 @@ fn load_or_create_ipc_token() -> String {
                             println!("[IPC] Secondary launch detected. Restored floating pill and opened Studio Suite.");
                             let _ = std::io::stdout().flush();
                         });
-                    } else if msg.contains("HIDE_SUITE") {
+                    } else if msg == "HIDE_SUITE" {
                         let vis = Arc::clone(&s_vis_ipc);
                         let p_weak = p_weak_ipc.clone();
                         let est = Arc::clone(&est_ipc);
@@ -8094,20 +8366,20 @@ fn load_or_create_ipc_token() -> String {
                                 let _ = std::io::stdout().flush();
                             }
                         });
-                    } else if msg.contains("SET_TAB_1") {
+                    } else if msg == "SET_TAB_1" {
                         let _ = slint::invoke_from_event_loop(move || {
                             with_studio(|s| {
                                 s.set_active_tab(1);
                             });
                         });
-                    } else if msg.contains("SET_TAB_2") {
+                    } else if msg == "SET_TAB_2" {
                         let _ = slint::invoke_from_event_loop(move || {
                             with_studio(|s| {
                                 s.set_active_tab(2);
                             });
                             wake_pill_anim_timer();
                         });
-                    } else if msg.contains("TRIGGER_RETRY") {
+                    } else if msg == "TRIGGER_RETRY" {
                         let p_weak = p_weak_ipc.clone();
                         let safety = Arc::clone(&safety_ipc);
                         let transcriber_r = Arc::clone(&transcriber_ipc);
@@ -8118,57 +8390,67 @@ fn load_or_create_ipc_token() -> String {
                         let _ = slint::invoke_from_event_loop(move || {
                             retry_dictation(&p_weak, &safety, &transcriber_r, &est, &inact, &hq, &proc);
                         });
-                    } else if msg.contains("SET_TAB_0") {
+                    } else if msg == "SET_TAB_0" {
                         let _ = slint::invoke_from_event_loop(move || {
                             with_studio(|s| {
                                 s.set_active_tab(0);
                             });
                         });
-                    } else if msg.contains("RECORD_ACTIVITY") {
+                    } else if msg == "RECORD_ACTIVITY" {
                         inactivity_ipc.record_activity();
                         println!("[IPC] User activity recorded via IPC.");
                         let _ = std::io::stdout().flush();
-                    } else if msg.contains("CHECK_TRIM") {
+                    } else if msg == "CHECK_TRIM" {
                         if inactivity_ipc.check_and_trim(Duration::ZERO) {
                             println!("[IPC] Immediate check_and_trim executed via IPC.");
                         }
                         let _ = std::io::stdout().flush();
-                    } else if msg.contains("CHECK_UPDATE") {
+                    } else if msg == "CHECK_UPDATE" {
                         let _ = slint::invoke_from_event_loop(|| {
                             println!("[IPC] Immediate OTA update check triggered.");
-                            spawn_ota_check(true);
+                            spawn_ota_check_with_options(true, false);
                         });
-                    } else if msg.contains("APPLY_UPDATE") {
+                    } else if msg == "APPLY_UPDATE" {
                         let _ = slint::invoke_from_event_loop(|| {
                             println!("[IPC] Immediate OTA update check & apply triggered.");
                             if let Ok(mut st) = global_ota_state().lock() {
                                 st.apply_immediately_when_ready = true;
                             }
-                            spawn_ota_check(true);
+                            spawn_ota_check_with_options(true, true);
                         });
-                    } else if msg.contains("EXIT") {
-                        println!("[IPC] Clean exit requested via IPC -> terminating cleanly");
-                        let _ = std::io::stdout().flush();
-                        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-                        if send_audio_ctrl(AudioCtrlCmd::Shutdown {
-                            drop_recorder: true,
-                            ack: ack_tx,
-                        }) {
-                            let _ = ack_rx.recv_timeout(Duration::from_millis(600));
-                        }
-                        media::shutdown();
-                        #[cfg(target_os = "windows")]
-                        unsafe {
-                            windows_sys::Win32::System::Threading::TerminateProcess(
-                                windows_sys::Win32::System::Threading::GetCurrentProcess(),
-                                0,
-                            );
-                        }
-                        #[cfg(not(target_os = "windows"))]
-                        std::process::exit(0);
+                    } else if msg == "EXIT" {
+                        exit_requested = true;
+                        break;
                     }
                 }
             }
+        }
+        drop(listener);
+        let _ = ipc_closed_tx.send(());
+        if exit_requested {
+            println!("[IPC] Clean exit requested via IPC -> terminating cleanly");
+            let _ = std::io::stdout().flush();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if send_audio_ctrl(AudioCtrlCmd::Shutdown {
+                drop_recorder: true,
+                ack: ack_tx,
+            }) {
+                let _ = ack_rx.recv_timeout(Duration::from_millis(600));
+            }
+            if let Ok(mut guard) = GLOBAL_HOTKEY_MGR.lock() {
+                drop(guard.take());
+            }
+            shutdown_tray_cleanly();
+            media::shutdown();
+            #[cfg(target_os = "windows")]
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    0,
+                );
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::process::exit(0);
         }
     });
 
@@ -8288,12 +8570,16 @@ fn load_or_create_ipc_token() -> String {
             tray::TrayAction::Exit => {
                 println!("[System Tray] Exit requested from tray menu -> terminating cleanly");
                 let _ = std::io::stdout().flush();
+                shutdown_ipc_listener();
                 let (ack_tx, ack_rx) = std::sync::mpsc::channel();
                 if send_audio_ctrl(AudioCtrlCmd::Shutdown {
                     drop_recorder: true,
                     ack: ack_tx,
                 }) {
                     let _ = ack_rx.recv_timeout(Duration::from_millis(600));
+                }
+                if let Ok(mut guard) = GLOBAL_HOTKEY_MGR.lock() {
+                    drop(guard.take());
                 }
                 media::shutdown();
                 #[cfg(target_os = "windows")]
@@ -8308,7 +8594,13 @@ fn load_or_create_ipc_token() -> String {
             }
         }
     }) {
-        Ok(t) => Some(t),
+        Ok(t) => {
+            let shared = Arc::new(t);
+            if let Ok(mut guard) = GLOBAL_TRAY_HANDLE.lock() {
+                *guard = Some(Arc::clone(&shared));
+            }
+            Some(shared)
+        }
         Err(e) => {
             eprintln!("[System Tray Notice] Failed to create tray icon: {}", e);
             None
@@ -8446,12 +8738,13 @@ fn load_or_create_ipc_token() -> String {
                 }
 
                 // Silent 5-minute deep-idle auto-apply (or immediate IPC --apply-update)
-                // when engine is idle and zero retryable audio is buffered.
+                // when engine is idle, no local model download is active, and zero retryable audio is buffered.
                 let deep_idle_ready = !studio_visible_trim.load(Ordering::SeqCst)
+                    && !LOCAL_SETUP_RUNNING.load(Ordering::Relaxed)
                     && inactivity_timer.idle_elapsed() >= router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT
                     && config::AppConfig::load().auto_update_enabled;
-                if !safety_trim.has_retryable_audio() {
-                    if let Some((staged, forced)) = take_ready_staged_update_for_idle_apply(deep_idle_ready) {
+                if let Some((staged, forced)) = take_ready_staged_update_for_idle_apply(deep_idle_ready) {
+                    if forced || !safety_trim.has_retryable_audio() {
                         println!(
                             "[Updater] {} -> silently applying v{}",
                             if forced { "Apply-update requested" } else { "5m deep-idle window reached" },
@@ -8459,6 +8752,9 @@ fn load_or_create_ipc_token() -> String {
                         );
                         let _ = std::io::stdout().flush();
                         execute_ota_swap_and_restart(staged, true);
+                    } else if let Ok(mut st) = global_ota_state().lock() {
+                        // Do not permanently consume the auto-apply flag while retryable audio holds it back.
+                        st.auto_apply_attempted = false;
                     }
                 }
             }
@@ -8750,5 +9046,61 @@ mod tests {
         assert!(!should_throttle_pill_for_studio_nav(true, true, 500, 3));
         assert!(should_throttle_pill_for_studio_nav(true, false, 120, 1));
         assert!(!should_throttle_pill_for_studio_nav(true, false, 300, 1));
+    }
+
+    #[test]
+    fn test_ota_idle_and_forced_apply_state_transitions() {
+        let dir = std::env::temp_dir().join(format!("sotto_ota_state_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged_file = dir.join("sotto-windows.exe.new");
+        std::fs::write(&staged_file, b"MZ").unwrap();
+
+        let staged = sotto_desktop::updater::StagedUpdate {
+            version: "0.1.3-staging.999".to_string(),
+            build_number: 999,
+            git_sha: "cafebabe".to_string(),
+            notes: String::new(),
+            staged_path: staged_file,
+            target_exe: dir.join("sotto-windows.exe"),
+        };
+
+        // Reset global OTA state cleanly for test isolation.
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.in_flight = false;
+            st.applying = false;
+            st.auto_apply_attempted = false;
+            st.apply_immediately_when_ready = false;
+            st.staged = Some(staged.clone());
+        }
+
+        // Not deep-idle and not forced -> None.
+        assert!(take_ready_staged_update_for_idle_apply(false).is_none());
+
+        // Forced (--apply-update) takes immediately even when deep_idle_ready=false.
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.apply_immediately_when_ready = true;
+        }
+        let forced = take_ready_staged_update_for_idle_apply(false).expect("forced apply must fire");
+        assert!(forced.1);
+        assert_eq!(forced.0.version, staged.version);
+
+        // Once auto_apply_attempted is set, passive deep-idle does not re-trigger.
+        assert!(take_ready_staged_update_for_idle_apply(true).is_none());
+
+        // Fresh staged build clears auto_apply_attempted and fires once on deep_idle_ready.
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.auto_apply_attempted = false;
+        }
+        let passive = take_ready_staged_update_for_idle_apply(true).expect("passive deep-idle must fire once");
+        assert!(!passive.1);
+        assert!(take_ready_staged_update_for_idle_apply(true).is_none());
+
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.staged = None;
+            st.auto_apply_attempted = false;
+            st.apply_immediately_when_ready = false;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

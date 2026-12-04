@@ -16,8 +16,14 @@ pub const STAGING_MANIFEST_URL: &str =
 pub const STABLE_MANIFEST_URL: &str =
     "https://github.com/criticalstrike18/sotto/releases/latest/download/stable-manifest.json";
 const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/criticalstrike18/sotto/releases/";
+const ALLOWED_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/criticalstrike18/sotto/releases/download/";
+const ALLOWED_RELEASE_LATEST_DOWNLOAD_PREFIX: &str =
+    "https://github.com/criticalstrike18/sotto/releases/latest/download/";
 const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_MAX_ATTEMPTS: usize = 3;
 
 /// Compile-time isolated update track (`staging` with telemetry vs `stable` telemetry-free).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,10 +181,22 @@ pub enum UpdateCheckOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedUpdate {
     pub version: String,
+    pub build_number: u64,
     pub git_sha: String,
     pub notes: String,
     pub staged_path: PathBuf,
     pub target_exe: PathBuf,
+}
+
+impl StagedUpdate {
+    /// Returns true when this already-staged binary represents the exact same build
+    /// advertised by `avail`, avoiding redundant re-downloads on manual re-checks.
+    pub fn matches_available(&self, avail: &AvailableUpdate) -> bool {
+        self.staged_path.is_file()
+            && self.version == avail.version
+            && self.build_number == avail.build_number
+            && same_git_sha(&self.git_sha, &avail.git_sha)
+    }
 }
 
 pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
@@ -188,7 +206,34 @@ pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
     let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
+}
+
+fn same_git_sha(local_sha: &str, remote_sha: &str) -> bool {
+    let l = local_sha.trim();
+    let r = remote_sha.trim();
+    if l.is_empty()
+        || r.is_empty()
+        || l.eq_ignore_ascii_case("local")
+        || r.eq_ignore_ascii_case("local")
+    {
+        return false;
+    }
+    if l.eq_ignore_ascii_case(r) {
+        return true;
+    }
+    // `git rev-parse --short=7` can expand to 8+ chars while CI uses 7 chars; compare
+    // case-insensitively on prefix when both are >= 7 hex characters.
+    let l_low = l.to_ascii_lowercase();
+    let r_low = r.to_ascii_lowercase();
+    l_low.len() >= 7
+        && r_low.len() >= 7
+        && l_low.chars().all(|c| c.is_ascii_hexdigit())
+        && r_low.chars().all(|c| c.is_ascii_hexdigit())
+        && (l_low.starts_with(&r_low) || r_low.starts_with(&l_low))
 }
 
 /// Evaluates whether `remote` is strictly newer than `local`, while rejecting any
@@ -204,25 +249,29 @@ pub fn is_manifest_newer(local: &BuildMetadata, remote: &OtaManifest) -> Result<
 
     let local_ver = parse_semver_triple(local.package_version)
         .ok_or_else(|| format!("Invalid local package version '{}'", local.package_version))?;
-    let remote_base = parse_semver_triple(&remote.base_version)
-        .or_else(|| parse_semver_triple(&remote.version))
-        .ok_or_else(|| format!("Invalid remote version '{}'", remote.version))?;
+    let remote_ver = match local.channel {
+        // Stable releases are keyed by the release tag version first so a tag bump
+        // is honored even if `base_version` lagged, then fall back to `base_version`.
+        UpdateChannel::Stable => parse_semver_triple(&remote.version)
+            .or_else(|| parse_semver_triple(&remote.base_version)),
+        UpdateChannel::Staging => parse_semver_triple(&remote.base_version)
+            .or_else(|| parse_semver_triple(&remote.version)),
+    }
+    .ok_or_else(|| format!("Invalid remote version '{}'", remote.version))?;
 
     match local.channel {
-        UpdateChannel::Stable => Ok(remote_base > local_ver),
+        UpdateChannel::Stable => Ok(remote_ver > local_ver),
         UpdateChannel::Staging => {
-            if remote_base > local_ver {
+            if remote_ver > local_ver {
                 return Ok(true);
             }
-            if remote_base < local_ver {
+            if remote_ver < local_ver {
                 return Ok(false);
             }
             if remote.build_number == 0 {
                 return Ok(false);
             }
-            let same_sha = !local.git_sha.is_empty()
-                && !remote.git_sha.is_empty()
-                && remote.git_sha.eq_ignore_ascii_case(local.git_sha);
+            let same_sha = same_git_sha(local.git_sha, &remote.git_sha);
             if local.build_number == 0 {
                 // Local manually built staging binary adopting CI OTA feed.
                 return Ok(!same_sha);
@@ -234,7 +283,20 @@ pub fn is_manifest_newer(local: &BuildMetadata, remote: &OtaManifest) -> Result<
 
 pub fn validate_release_url(url: &str, allow_loopback: bool) -> Result<(), String> {
     let trimmed = url.trim();
-    if trimmed.starts_with(ALLOWED_RELEASE_URL_PREFIX) {
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+    {
+        return Err(format!(
+            "Blocked malformed OTA download URL '{}'",
+            trimmed
+        ));
+    }
+    if (trimmed.starts_with(ALLOWED_RELEASE_DOWNLOAD_PREFIX)
+        || trimmed.starts_with(ALLOWED_RELEASE_LATEST_DOWNLOAD_PREFIX))
+        && trimmed.starts_with(ALLOWED_RELEASE_URL_PREFIX)
+    {
         return Ok(());
     }
     if allow_loopback
@@ -246,6 +308,17 @@ pub fn validate_release_url(url: &str, allow_loopback: bool) -> Result<(), Strin
         "Blocked untrusted OTA download URL '{}': must target official GitHub Releases",
         trimmed
     ))
+}
+
+fn validate_sha256_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Update manifest has invalid SHA-256 digest '{}'",
+            trimmed
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 pub fn validate_executable_magic(header: &[u8]) -> bool {
@@ -282,6 +355,8 @@ pub async fn check_for_updates(
         .get(url)
         .header("User-Agent", format!("Sotto/{}", local.display_version()))
         .header("Accept", "application/json")
+        .header("Cache-Control", "no-cache")
+        .header("Pragma", "no-cache")
         .timeout(UPDATE_HTTP_TIMEOUT)
         .send()
         .await
@@ -310,6 +385,7 @@ pub async fn check_for_updates(
         .ok_or_else(|| format!("Release manifest lacks binary for '{}'", platform_key))?;
 
     validate_release_url(&target.url, manifest_url_override.is_some())?;
+    let _ = validate_sha256_hex(&target.sha256)?;
 
     Ok(UpdateCheckOutcome::Available(AvailableUpdate {
         channel: local.channel,
@@ -354,6 +430,51 @@ pub fn backup_old_path_for(target_exe: &Path) -> PathBuf {
     target_exe.with_file_name(format!("{}.old", name))
 }
 
+/// Resolves the live executable path, stripping Linux `/proc/self/exe`'s
+/// ` (deleted)` kernel suffix if the binary was externally unlinked/replaced.
+pub fn resolve_live_exe_path(exe_path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(name) = exe_path.file_name().and_then(|s| s.to_str()) {
+            if let Some(stripped) = name.strip_suffix(" (deleted)") {
+                if !stripped.is_empty() {
+                    return exe_path.with_file_name(stripped);
+                }
+            }
+        }
+    }
+    exe_path
+}
+
+pub fn current_live_exe_path() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map(resolve_live_exe_path)
+        .map_err(|e| format!("Failed locating current exe: {}", e))
+}
+
+struct StagedFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Downloads `update` next to the active executable, verifying byte size, SHA-256, and
 /// OS executable magic bytes before returning a `StagedUpdate` ready for swap.
 pub async fn download_and_stage<F>(
@@ -363,8 +484,7 @@ pub async fn download_and_stage<F>(
 where
     F: FnMut(u64, u64),
 {
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("Failed locating current exe: {}", e))?;
+    let current_exe = current_live_exe_path()?;
     download_and_stage_for_exe(&current_exe, update, false, on_progress).await
 }
 
@@ -378,6 +498,7 @@ where
     F: FnMut(u64, u64),
 {
     validate_release_url(&update.target.url, allow_loopback)?;
+    let expected_sha = validate_sha256_hex(&update.target.sha256)?;
     let exe_dir = target_exe
         .parent()
         .ok_or_else(|| "Target executable path has no parent directory".to_string())?;
@@ -385,106 +506,195 @@ where
 
     let staged_path = staged_new_path_for(target_exe);
     let _ = fs::remove_file(&staged_path);
-
     let client = shared_http_client()?;
-    let mut resp = client
-        .get(&update.target.url)
-        .header("User-Agent", "Sotto-Updater")
-        .timeout(DOWNLOAD_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| format!("Failed downloading update: {}", e))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("Update download returned HTTP {}", resp.status()));
-    }
-
-    let expected_total = update
-        .target
-        .size
-        .max(resp.content_length().unwrap_or(0));
-
-    let mut file = File::create(&staged_path)
-        .map_err(|e| format!("Failed creating staged binary {:?}: {}", staged_path, e))?;
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut header_buf = [0u8; 8];
-    let mut header_len = 0usize;
-
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Download stream interrupted: {}", e))?
-    {
-        if header_len < header_buf.len() {
-            let take = (header_buf.len() - header_len).min(chunk.len());
-            header_buf[header_len..header_len + take].copy_from_slice(&chunk[..take]);
-            header_len += take;
-        }
-        file.write_all(&chunk)
-            .map_err(|e| format!("Disk write error staging update: {}", e))?;
-        hasher.update(&chunk);
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        on_progress(downloaded, expected_total);
-    }
-
-    let _ = file.sync_all();
-    drop(file);
-
-    let cleanup_fail = |msg: String| {
+    let mut last_err = String::new();
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
         let _ = fs::remove_file(&staged_path);
-        Err(msg)
-    };
+        let mut staged_guard = StagedFileGuard::new(staged_path.clone());
 
-    if downloaded == 0 || (update.target.size > 0 && downloaded != update.target.size) {
-        return cleanup_fail(format!(
-            "Update size mismatch: got {} bytes, expected {} bytes",
-            downloaded, update.target.size
-        ));
+        let resp = match tokio::time::timeout(
+            DOWNLOAD_CONNECT_TIMEOUT,
+            client
+                .get(&update.target.url)
+                .header("User-Agent", "Sotto-Updater")
+                .header("Cache-Control", "no-cache")
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                last_err = format!("Failed downloading update: {}", e);
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(_) => {
+                last_err = "Timed out waiting for update download headers".to_string();
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let msg = format!("Update download returned HTTP {}", status);
+            let retryable = status.is_server_error()
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT;
+            if retryable && attempt < DOWNLOAD_MAX_ATTEMPTS {
+                last_err = msg;
+                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                continue;
+            }
+            return Err(msg);
+        }
+
+        let expected_total = update
+            .target
+            .size
+            .max(resp.content_length().unwrap_or(0));
+
+        let mut file = File::create(&staged_path)
+            .map_err(|e| format!("Failed creating staged binary {:?}: {}", staged_path, e))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut header_buf = [0u8; 8];
+        let mut header_len = 0usize;
+        let mut resp = resp;
+        let mut retry_stream_err: Option<String> = None;
+
+        loop {
+            match tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    downloaded = downloaded.saturating_add(chunk.len() as u64);
+                    if update.target.size > 0 && downloaded > update.target.size {
+                        return Err(format!(
+                            "Update size mismatch: stream exceeded expected {} bytes",
+                            update.target.size
+                        ));
+                    }
+                    if header_len < header_buf.len() {
+                        let take = (header_buf.len() - header_len).min(chunk.len());
+                        header_buf[header_len..header_len + take].copy_from_slice(&chunk[..take]);
+                        header_len += take;
+                    }
+                    file.write_all(&chunk)
+                        .map_err(|e| format!("Disk write error staging update: {}", e))?;
+                    hasher.update(&chunk);
+                    on_progress(downloaded, expected_total);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    retry_stream_err = Some(format!("Download stream interrupted: {}", e));
+                    break;
+                }
+                Err(_) => {
+                    retry_stream_err =
+                        Some("Update download stalled (no data received for 30s)".to_string());
+                    break;
+                }
+            }
+        }
+
+        let _ = file.sync_all();
+        drop(file);
+
+        if let Some(msg) = retry_stream_err {
+            last_err = msg;
+            drop(staged_guard);
+            if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                continue;
+            }
+            return Err(last_err);
+        }
+
+        if downloaded == 0 || (update.target.size > 0 && downloaded != update.target.size) {
+            return Err(format!(
+                "Update size mismatch: got {} bytes, expected {} bytes",
+                downloaded, update.target.size
+            ));
+        }
+
+        if !validate_executable_magic(&header_buf[..header_len]) {
+            return Err("Downloaded file is not a valid executable binary".to_string());
+        }
+
+        let digest = hasher.finalize();
+        let actual_sha = to_lower_hex(digest.as_ref());
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "SHA-256 verification failed: got {}, expected {}",
+                actual_sha, expected_sha
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(&staged_path, perms)
+                .map_err(|e| format!("Failed marking update executable: {}", e))?;
+        }
+
+        staged_guard.disarm();
+        return Ok(StagedUpdate {
+            version: update.version.clone(),
+            build_number: update.build_number,
+            git_sha: update.git_sha.clone(),
+            notes: update.notes.clone(),
+            staged_path,
+            target_exe: target_exe.to_path_buf(),
+        });
     }
 
-    if !validate_executable_magic(&header_buf[..header_len]) {
-        return cleanup_fail("Downloaded file is not a valid executable binary".to_string());
-    }
-
-    let digest = hasher.finalize();
-    let actual_sha = to_lower_hex(digest.as_ref());
-    if !actual_sha.eq_ignore_ascii_case(update.target.sha256.trim()) {
-        return cleanup_fail(format!(
-            "SHA-256 verification failed: got {}, expected {}",
-            actual_sha, update.target.sha256
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(&staged_path, perms)
-            .map_err(|e| format!("Failed marking update executable: {}", e))?;
-    }
-
-    Ok(StagedUpdate {
-        version: update.version.clone(),
-        git_sha: update.git_sha.clone(),
-        notes: update.notes.clone(),
-        staged_path,
-        target_exe: target_exe.to_path_buf(),
+    Err(if last_err.is_empty() {
+        "Failed downloading update".to_string()
+    } else {
+        last_err
     })
 }
 
-/// Atomically swaps `staged.staged_path` into `staged.target_exe`.
-/// On Windows, renames the running `.exe` to `.old` first on the same NTFS volume, then
-/// moves `.new` into place (automatically rolling back `.old` on rename failure).
-pub fn swap_staged_binary(staged: &StagedUpdate) -> Result<(), String> {
+fn select_available_backup_path(target_exe: &Path) -> PathBuf {
+    let default_old = backup_old_path_for(target_exe);
+    if !default_old.exists() || fs::remove_file(&default_old).is_ok() {
+        return default_old;
+    }
+    let pid = std::process::id();
+    let base_name = target_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sotto");
+    for suffix in 0..16u32 {
+        let candidate = if suffix == 0 {
+            target_exe.with_file_name(format!("{}.old.{}", base_name, pid))
+        } else {
+            target_exe.with_file_name(format!("{}.old.{}.{}", base_name, pid, suffix))
+        };
+        if !candidate.exists() || fs::remove_file(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    default_old
+}
+
+/// Atomically swaps `staged.staged_path` into `staged.target_exe`, returning the backup path
+/// (when created) so a subsequent launch failure can roll back cleanly.
+pub fn swap_staged_binary_with_backup(staged: &StagedUpdate) -> Result<Option<PathBuf>, String> {
     if !staged.staged_path.is_file() {
         return Err("Staged update file missing on disk".to_string());
     }
 
     #[cfg(target_os = "windows")]
     {
-        let old_path = backup_old_path_for(&staged.target_exe);
-        let _ = fs::remove_file(&old_path);
+        let old_path = select_available_backup_path(&staged.target_exe);
         fs::rename(&staged.target_exe, &old_path)
             .map_err(|e| format!("Failed moving active executable aside: {}", e))?;
 
@@ -492,14 +702,54 @@ pub fn swap_staged_binary(staged: &StagedUpdate) -> Result<(), String> {
             let _ = fs::rename(&old_path, &staged.target_exe);
             return Err(format!("Failed activating updated executable: {}", e));
         }
-        Ok(())
+        Ok(Some(old_path))
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        fs::rename(&staged.staged_path, &staged.target_exe)
-            .map_err(|e| format!("Failed replacing executable: {}", e))
+        let old_path = select_available_backup_path(&staged.target_exe);
+        let backup = if staged.target_exe.exists() && fs::hard_link(&staged.target_exe, &old_path).is_ok()
+        {
+            Some(old_path)
+        } else {
+            None
+        };
+        if let Err(e) = fs::rename(&staged.staged_path, &staged.target_exe) {
+            if let Some(ref b) = backup {
+                let _ = fs::remove_file(b);
+            }
+            return Err(format!("Failed replacing executable: {}", e));
+        }
+        Ok(backup)
     }
+}
+
+/// Atomically swaps `staged.staged_path` into `staged.target_exe`.
+/// On Windows, renames the running `.exe` to `.old` first on the same NTFS volume, then
+/// moves `.new` into place (automatically rolling back `.old` on rename failure).
+pub fn swap_staged_binary(staged: &StagedUpdate) -> Result<(), String> {
+    swap_staged_binary_with_backup(staged).map(|_| ())
+}
+
+/// Restores the backup executable after a post-swap spawn failure so disk never stays
+/// pointing at an unlaunchable binary.
+pub fn rollback_swapped_binary(
+    staged: &StagedUpdate,
+    backup_path: Option<&Path>,
+) -> Result<(), String> {
+    let Some(backup) = backup_path else {
+        return Err("No backup binary available to roll back".to_string());
+    };
+    if !backup.is_file() {
+        return Err(format!("Backup binary {:?} is missing", backup));
+    }
+    if staged.target_exe.exists() && !staged.staged_path.exists() {
+        let _ = fs::rename(&staged.target_exe, &staged.staged_path);
+    } else if staged.target_exe.exists() {
+        let _ = fs::remove_file(&staged.target_exe);
+    }
+    fs::rename(backup, &staged.target_exe)
+        .map_err(|e| format!("Failed restoring backup binary {:?}: {}", backup, e))
 }
 
 /// Spawns the newly swapped binary after releasing locks, optionally keeping it silent in
@@ -518,15 +768,15 @@ pub fn spawn_updated_binary(staged: &StagedUpdate, silent_background: bool) -> R
 /// Waits briefly for a replaced predecessor process to exit when `--updated-from=<pid>` is passed.
 pub fn wait_for_predecessor_if_updated(args: &[String]) {
     if let Some(pid) = parse_updated_from_pid(args) {
-        wait_for_pid_exit(pid, Duration::from_millis(3000));
+        wait_for_pid_exit(pid, Duration::from_millis(5000));
     }
 }
 
 /// Waits briefly for a replaced predecessor process to exit (if `--updated-from=<pid>` was
-/// passed) and cleans up leftover `*.old` / `*.new` artifacts next to `current_exe`.
+/// passed) and cleans up leftover `*.old*` / `*.new` artifacts next to `current_exe`.
 pub fn handle_post_update_startup(args: &[String]) {
     wait_for_predecessor_if_updated(args);
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = current_live_exe_path() {
         cleanup_stale_update_files_near(&exe);
     }
 }
@@ -541,13 +791,29 @@ pub fn cleanup_stale_update_files_near(exe_path: &Path) {
             std::thread::sleep(Duration::from_millis(120));
         }
     }
+    if let (Some(parent), Some(exe_name)) = (
+        exe_path.parent(),
+        exe_path.file_name().and_then(|s| s.to_str()),
+    ) {
+        let old_prefix = format!("{}.old.", exe_name);
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(s) = name.to_str() {
+                    if s.starts_with(&old_prefix) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
     let staged = staged_new_path_for(exe_path);
     if staged.exists() {
         let _ = fs::remove_file(&staged);
     }
 }
 
-fn parse_updated_from_pid(args: &[String]) -> Option<u32> {
+pub fn parse_updated_from_pid(args: &[String]) -> Option<u32> {
     for arg in args {
         if let Some(v) = arg.strip_prefix("--updated-from=") {
             if let Ok(pid) = v.trim().parse::<u32>() {
@@ -695,8 +961,157 @@ mod tests {
             false
         )
         .is_ok());
+        assert!(validate_release_url(
+            "https://github.com/criticalstrike18/sotto/releases/latest/download/stable-manifest.json",
+            false
+        )
+        .is_ok());
+        assert!(validate_release_url(
+            "https://github.com/criticalstrike18/sotto/releases/download/../../evil/payload.exe",
+            false
+        )
+        .is_err());
         assert!(validate_release_url("http://github.com/criticalstrike18/sotto/releases/latest", false).is_err());
         assert!(validate_release_url("https://evil.example.com/payload.exe", false).is_err());
+    }
+
+    #[test]
+    fn semver_parser_rejects_extra_segments_and_sha_prefix_matches_short_expansion() {
+        assert_eq!(parse_semver_triple("v0.1.3-staging.42"), Some((0, 1, 3)));
+        assert_eq!(parse_semver_triple("0.1.3.4"), None);
+        assert!(same_git_sha("abc1234f", "ABC1234"));
+        assert!(!same_git_sha("local", "local"));
+
+        // StagedUpdate::matches_available requires file existence plus exact version/build/sha match.
+        let dir = std::env::temp_dir().join(format!("sotto_match_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let staged_file = dir.join("sotto.exe.new");
+        fs::write(&staged_file, b"MZ").unwrap();
+        let staged = StagedUpdate {
+            version: "0.1.3-staging.50".to_string(),
+            build_number: 50,
+            git_sha: "abc1234".to_string(),
+            notes: String::new(),
+            staged_path: staged_file.clone(),
+            target_exe: dir.join("sotto.exe"),
+        };
+        let same_avail = AvailableUpdate {
+            channel: UpdateChannel::Staging,
+            version: "0.1.3-staging.50".to_string(),
+            build_number: 50,
+            git_sha: "abc1234f".to_string(),
+            published_at: String::new(),
+            notes: String::new(),
+            target: OtaTarget {
+                url: "https://github.com/criticalstrike18/sotto/releases/download/staging-latest/sotto-windows-staging.exe".to_string(),
+                sha256: "a".repeat(64),
+                size: 2,
+            },
+        };
+        assert!(staged.matches_available(&same_avail));
+        let mut newer_avail = same_avail.clone();
+        newer_avail.build_number = 51;
+        newer_avail.version = "0.1.3-staging.51".to_string();
+        assert!(!staged.matches_available(&newer_avail));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Stable release prefers tag `version` over lagging `base_version`.
+        let local_stable = meta(UpdateChannel::Stable, "0.1.3", 10, "111aaaa");
+        let tagged_bump = manifest("stable", "0.1.4", "0.1.3", 20, "222bbbb");
+        assert_eq!(is_manifest_newer(&local_stable, &tagged_bump), Ok(true));
+    }
+
+    #[test]
+    fn cleans_up_partial_staged_file_on_stream_drop_and_rolls_back_swap() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sotto_ota_edge_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target_exe = dir.join("sotto-windows.exe");
+        #[cfg(target_os = "windows")]
+        let old_bytes = b"MZ_OLD_V1".to_vec();
+        #[cfg(not(target_os = "windows"))]
+        let old_bytes = b"\x7FELF_OLD_V1".to_vec();
+        fs::write(&target_exe, &old_bytes).unwrap();
+
+        // 1. Stream sends more bytes than declared `size`: must abort early and leave zero `.new` on disk.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let body = b"MZ_OVERSIZED_PAYLOAD_LONGER_THAN_EXPECTED";
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        });
+
+        let avail = AvailableUpdate {
+            channel: UpdateChannel::Staging,
+            version: "0.1.3-staging.250".to_string(),
+            build_number: 250,
+            git_sha: "deadbee".to_string(),
+            published_at: String::new(),
+            notes: String::new(),
+            target: OtaTarget {
+                url: format!("http://{}/sotto.exe", addr),
+                sha256: "0".repeat(64),
+                size: 8,
+            },
+        };
+
+        let rt = crate::router::shared_runtime().unwrap();
+        let err = rt
+            .block_on(download_and_stage_for_exe(&target_exe, &avail, true, |_, _| {}))
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("exceeded expected"), "unexpected err: {err}");
+        assert!(
+            !staged_new_path_for(&target_exe).exists(),
+            "partial .new file must be deleted on error"
+        );
+
+        // 2. Swap + rollback restores original binary & staged file cleanly.
+        #[cfg(target_os = "windows")]
+        let new_bytes = b"MZ_NEW_V2".to_vec();
+        #[cfg(not(target_os = "windows"))]
+        let new_bytes = b"\x7FELF_NEW_V2".to_vec();
+        let staged_path = staged_new_path_for(&target_exe);
+        fs::write(&staged_path, &new_bytes).unwrap();
+        let staged = StagedUpdate {
+            version: "0.1.3-staging.250".to_string(),
+            build_number: 250,
+            git_sha: "deadbee".to_string(),
+            notes: String::new(),
+            staged_path: staged_path.clone(),
+            target_exe: target_exe.clone(),
+        };
+        let backup = swap_staged_binary_with_backup(&staged).unwrap();
+        assert_eq!(fs::read(&target_exe).unwrap(), new_bytes);
+        rollback_swapped_binary(&staged, backup.as_deref()).unwrap();
+        assert_eq!(fs::read(&target_exe).unwrap(), old_bytes);
+        assert!(staged_path.is_file());
+
+        // 3. Cleanup removes `.old.*` pid backups as well as `.old` and `.new`.
+        let pid_old = dir.join("sotto-windows.exe.old.99999");
+        fs::write(&pid_old, b"old").unwrap();
+        cleanup_stale_update_files_near(&target_exe);
+        assert!(!pid_old.exists());
+        assert!(!staged_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

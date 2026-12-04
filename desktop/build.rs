@@ -51,6 +51,18 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={}", var);
     }
+    let git_head = std::path::Path::new("../.git/HEAD");
+    if git_head.exists() {
+        println!("cargo:rerun-if-changed=../.git/HEAD");
+        if let Ok(head_contents) = std::fs::read_to_string(git_head) {
+            if let Some(ref_rel) = head_contents.trim().strip_prefix("ref: ") {
+                let ref_path = std::path::Path::new("../.git").join(ref_rel.trim());
+                if ref_path.exists() {
+                    println!("cargo:rerun-if-changed={}", ref_path.display());
+                }
+            }
+        }
+    }
 
     let is_local_telemetry = std::env::var_os("CARGO_FEATURE_LOCAL_TELEMETRY").is_some();
     if is_local_telemetry {

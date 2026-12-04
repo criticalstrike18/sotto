@@ -24,6 +24,7 @@ static COMMANDS: OnceLock<Sender<Command>> = OnceLock::new();
 enum Command {
     Pause,
     Resume(Duration),
+    FlushResume(Sender<()>),
     Shutdown(Sender<()>),
 }
 
@@ -73,6 +74,18 @@ pub fn resume_immediately() {
     }
 }
 
+/// Resumes any paused track synchronously while keeping the media worker alive
+/// (safe for update rollbacks).
+pub fn resume_and_wait() {
+    let Some(tx) = sender_ref() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if tx.send(Command::FlushResume(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(Duration::from_millis(700));
+    }
+}
+
 /// Ask the worker to resume and exit. Called before the process terminates.
 /// Waits briefly for the worker to acknowledge so a paused track is not left
 /// silent when the process exits immediately afterwards.
@@ -110,7 +123,18 @@ fn run_worker(rx: mpsc::Receiver<Command>) {
 
 #[cfg(not(target_os = "windows"))]
 fn run_worker(rx: mpsc::Receiver<Command>) {
-    for _ in rx {}
+    while let Ok(command) = rx.recv() {
+        match command {
+            Command::FlushResume(ack) => {
+                let _ = ack.send(());
+            }
+            Command::Shutdown(ack) => {
+                let _ = ack.send(());
+                break;
+            }
+            Command::Pause | Command::Resume(_) => {}
+        }
+    }
 }
 
 /// Conservative policy used before touching a session.
@@ -245,6 +269,10 @@ mod platform {
                         thread::sleep(delay);
                     }
                     resume_paused(&mut paused, &mut manager);
+                }
+                Command::FlushResume(ack) => {
+                    resume_paused(&mut paused, &mut manager);
+                    let _ = ack.send(());
                 }
                 Command::Shutdown(ack) => {
                     resume_paused(&mut paused, &mut manager);
