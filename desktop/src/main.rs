@@ -6,7 +6,9 @@ use sotto_desktop::{
     app_icon, app_logic, audio, config, db, hotkey, inject, media, router, startup, telemetry,
     tray, ApiKeyItem, FloatingPillWindow, HistoryItem, LanguageItem, LocalModelItem, StudioWindow,
 };
-use sotto_desktop::db::{AsyncHistoryQueue, get_process_info_for_hwnd};
+use sotto_desktop::db::{
+    get_process_info_for_hwnd, get_window_context_for_hwnd, AsyncHistoryQueue, WindowContext,
+};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::rc::Rc;
@@ -49,6 +51,41 @@ static GLOBAL_TRAY_HANDLE: Mutex<Option<Arc<tray::SystemTray>>> = Mutex::new(Non
 static IPC_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static IPC_BOUND_ADDR: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
 static IPC_CLOSED_ACK: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+static ACTIVE_WINDOW_CTX: Mutex<(isize, WindowContext)> = Mutex::new((
+    0,
+    WindowContext {
+        app_name: String::new(),
+        exe_path: None,
+        window_title: None,
+    },
+));
+
+fn capture_window_context(hwnd: isize) -> WindowContext {
+    let ctx = get_window_context_for_hwnd(hwnd);
+    if let Ok(mut guard) = ACTIVE_WINDOW_CTX.lock() {
+        *guard = (hwnd, ctx.clone());
+    }
+    ctx
+}
+
+fn latest_window_context() -> Option<WindowContext> {
+    ACTIVE_WINDOW_CTX
+        .lock()
+        .ok()
+        .filter(|(hwnd, _)| *hwnd != 0)
+        .map(|(_, ctx)| ctx.clone())
+}
+
+fn resolve_window_context(hwnd: isize) -> WindowContext {
+    if hwnd != 0 {
+        if let Ok(guard) = ACTIVE_WINDOW_CTX.lock() {
+            if guard.0 == hwnd && !guard.1.app_name.is_empty() {
+                return guard.1.clone();
+            }
+        }
+    }
+    get_window_context_for_hwnd(hwnd)
+}
 
 fn estimated_model_vram_mb(precision: router::local_catalog::PrecisionTier) -> f64 {
     match precision {
@@ -4870,11 +4907,16 @@ fn spawn_audio_ctrl_worker(
                             continue;
                         }
 
+                        let app_ctx_opt =
+                            latest_window_context().map(|c| c.to_app_window_context());
                         let transcriber_snapshot =
                             SHARED_TRANSCRIBER.lock().ok().and_then(|guard| {
-                                guard
-                                    .as_ref()
-                                    .and_then(|shared| shared.lock().ok().map(|t| t.clone()))
+                                guard.as_ref().and_then(|shared| {
+                                    shared
+                                        .lock()
+                                        .ok()
+                                        .map(|t| t.clone().with_window_context(app_ctx_opt.as_ref()))
+                                })
                             });
                         if let Some(transcriber_snapshot) = transcriber_snapshot {
                             if let Some(stale) = active_session.take() {
@@ -5147,9 +5189,11 @@ fn dispatch_single_upload(
 
             safety_net.save(payload.wav_bytes.clone(), payload.duration_ms, target_hwnd);
 
+            let win_ctx = resolve_window_context(target_hwnd);
+            let app_win_ctx = win_ctx.to_app_window_context();
             let transcriber_snapshot = match transcriber.lock() {
-                Ok(guard) => guard.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
+                Ok(guard) => guard.clone().with_window_context(Some(&app_win_ctx)),
+                Err(poisoned) => poisoned.into_inner().clone().with_window_context(Some(&app_win_ctx)),
             };
             let groq_for_llm = transcriber_snapshot.groq_client();
             let gemini_for_llm = transcriber_snapshot.gemini_client();
@@ -5215,23 +5259,24 @@ fn dispatch_single_upload(
                         );
                         safety_async.clear();
 
-                        let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+                        let app_name = win_ctx.app_name;
+                        let exe_path = win_ctx.exe_path;
                         let pp_opts = processor_async.get_options();
                         let pp_started = Instant::now();
                         let cleaned_text = if pp_opts.llm_enabled
                             || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
                         {
-                            shared_tokio().block_on(processor_async.process_async_with_duration(
+                            shared_tokio().block_on(processor_async.process_async_with_window_context(
                                 &res.text,
-                                Some(&app_name),
+                                Some(&app_win_ctx),
                                 groq_for_llm.as_ref(),
                                 gemini_for_llm.as_ref(),
                                 Some(duration_ms),
                             ))
                         } else {
-                            processor_async.process_local_with_duration(
+                            processor_async.process_local_with_window_context(
                                 &res.text,
-                                Some(&app_name),
+                                Some(&app_win_ctx),
                                 Some(duration_ms),
                             )
                         };
@@ -5539,7 +5584,7 @@ fn start_dictation(
 
     let my_gen = dictation_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
-    // 1. Capture current foreground window before dictation starts
+    // 1. Capture current foreground window + lightweight sanitized title once before dictation starts
     #[cfg(target_os = "windows")]
     {
         let fg = unsafe { GetForegroundWindow() } as isize;
@@ -5547,6 +5592,7 @@ fn start_dictation(
             target_hwnd.store(fg, Ordering::SeqCst);
         }
     }
+    let start_win_ctx = capture_window_context(target_hwnd.load(Ordering::SeqCst));
 
     // 2. Mark start time & sync trigger state immediately
     LAST_RECORDING_START_EPOCH_MS.store(telemetry::now_unix_ms() as u64, Ordering::Relaxed);
@@ -5585,7 +5631,7 @@ fn start_dictation(
     }
 
     let (provider, model, precision, backend, language) = snapshot_provider_metadata();
-    let (target_app, _) = get_process_info_for_hwnd(target_hwnd.load(Ordering::SeqCst));
+    let target_app = start_win_ctx.app_name;
     telemetry::record_event(
         "dictation_started",
         serde_json::json!({
@@ -5888,23 +5934,26 @@ fn spawn_long_form_resolution(
 
         let groq_for_llm = transcriber_snapshot.groq_client();
         let gemini_for_llm = transcriber_snapshot.gemini_client();
-        let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+        let win_ctx = resolve_window_context(target_hwnd);
+        let app_win_ctx = win_ctx.to_app_window_context();
+        let app_name = win_ctx.app_name;
+        let exe_path = win_ctx.exe_path;
         let pp_opts = post_processor.get_options();
         let pp_started = Instant::now();
         let cleaned_text = if pp_opts.llm_enabled
             || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
         {
-            shared_tokio().block_on(post_processor.process_async_with_duration(
+            shared_tokio().block_on(post_processor.process_async_with_window_context(
                 &raw_text,
-                Some(&app_name),
+                Some(&app_win_ctx),
                 groq_for_llm.as_ref(),
                 gemini_for_llm.as_ref(),
                 Some(duration_ms),
             ))
         } else {
-            post_processor.process_local_with_duration(
+            post_processor.process_local_with_window_context(
                 &raw_text,
-                Some(&app_name),
+                Some(&app_win_ctx),
                 Some(duration_ms),
             )
         };
@@ -6174,9 +6223,12 @@ fn retry_dictation(
         let _ = std::io::stdout().flush();
 
         {
+            let target_hwnd = cached.target_hwnd;
+            let win_ctx = resolve_window_context(target_hwnd);
+            let app_win_ctx = win_ctx.to_app_window_context();
             let transcriber_snapshot = match transcriber.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
+                    Ok(guard) => guard.clone().with_window_context(Some(&app_win_ctx)),
+                    Err(poisoned) => poisoned.into_inner().clone().with_window_context(Some(&app_win_ctx)),
                 };
             let groq_for_llm = transcriber_snapshot.groq_client();
             let gemini_for_llm = transcriber_snapshot.gemini_client();
@@ -6184,7 +6236,6 @@ fn retry_dictation(
             let engine_async = Arc::clone(engine_state);
             let safety_async = Arc::clone(safety_net);
             let history_async = Arc::clone(history_queue);
-            let target_hwnd = cached.target_hwnd;
             let duration_ms = cached.duration_ms;
             let chunk_count = cached.segments.len();
             let wav_for_telemetry = if telemetry::is_enabled() {
@@ -6227,19 +6278,20 @@ fn retry_dictation(
                         println!("[Safety Net] Retry succeeded! Raw Transcript: \"{}\" in {}ms", raw_text, latency_ms);
                         safety_async.clear(); // Successfully transcribed, purge audio buffer from RAM
 
-                        let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+                        let app_name = win_ctx.app_name;
+                        let exe_path = win_ctx.exe_path;
                         let pp_opts = processor_async.get_options();
                         let pp_started = Instant::now();
                         let cleaned_text = if pp_opts.llm_enabled || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM {
-                            shared_tokio().block_on(processor_async.process_async_with_duration(
+                            shared_tokio().block_on(processor_async.process_async_with_window_context(
                                 &raw_text,
-                                Some(&app_name),
+                                Some(&app_win_ctx),
                                 groq_for_llm.as_ref(),
                                 gemini_for_llm.as_ref(),
                                 Some(duration_ms),
                             ))
                         } else {
-                            processor_async.process_local_with_duration(&raw_text, Some(&app_name), Some(duration_ms))
+                            processor_async.process_local_with_window_context(&raw_text, Some(&app_win_ctx), Some(duration_ms))
                         };
                         let post_process_ms = pp_started.elapsed().as_millis() as u64;
                         trace.mark(

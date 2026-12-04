@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use sotto_desktop::audio::filter::apply_digital_gain_f32;
 use sotto_desktop::audio::resample::float_to_pcm16;
 use sotto_desktop::audio::wav::encode_pcm16_to_wav;
-use sotto_desktop::cleaner::{DictionaryEntry, PostProcessMode, PostProcessOptions, PostProcessor};
+use sotto_desktop::cleaner::{
+    AppWindowContext, DictionaryEntry, PostProcessMode, PostProcessOptions, PostProcessor,
+};
 use sotto_desktop::eval_fixtures::{synth_speech_mono, synthetic_fallback_clips};
 use sotto_desktop::router::hardware::detect_hardware_profile;
 use sotto_desktop::router::local_catalog::{
@@ -31,6 +33,8 @@ struct GoldenClip {
     duration_ms: u32,
     kind: Option<String>,
     target_app: Option<String>,
+    #[serde(default)]
+    window_title: Option<String>,
     baseline_raw: String,
     baseline_clean: String,
     reference_raw: String,
@@ -121,6 +125,7 @@ struct CliArgs {
     synthetic_smoke: bool,
     strict_api: bool,
     vocab_terms: Vec<String>,
+    use_window_context: bool,
 }
 
 fn parse_backend(s: &str) -> Option<ExecutionBackend> {
@@ -169,6 +174,7 @@ fn parse_args() -> CliArgs {
         synthetic_smoke: false,
         strict_api: false,
         vocab_terms: Vec::new(),
+        use_window_context: true,
     };
 
     let mut i = 0;
@@ -250,6 +256,8 @@ fn parse_args() -> CliArgs {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
+        } else if a == "--no-window-context" {
+            out.use_window_context = false;
         }
         i += 1;
     }
@@ -301,6 +309,7 @@ fn load_or_synthetic_dataset(
             duration_ms: item.duration_ms,
             kind: Some(item.kind),
             target_app: Some(item.target_app),
+            window_title: item.window_title,
             baseline_raw: item.baseline_raw,
             baseline_clean: String::new(),
             reference_raw: item.reference_raw,
@@ -581,10 +590,16 @@ fn main() -> Result<(), String> {
         let mut total_clean_err = 0usize;
         let mut total_clean_words = 0usize;
         let mut exact_clean_matches = 0usize;
+        let mut exact_surface_matches = 0usize;
         let mut results = Vec::with_capacity(clips.len());
 
         for c in &clips {
             let app_name = c.target_app.as_deref().unwrap_or("Desktop");
+            let win_ctx = if args.use_window_context {
+                AppWindowContext::new(app_name, c.window_title.as_deref())
+            } else {
+                AppWindowContext::from_app(app_name)
+            };
             let input_raw = if c.baseline_raw.is_empty() {
                 &c.reference_raw
             } else {
@@ -592,15 +607,19 @@ fn main() -> Result<(), String> {
             };
             let t0 = Instant::now();
             let hyp_clean = if args.smart_llm {
-                rt.block_on(processor.process_async_with_duration(
+                rt.block_on(processor.process_async_with_window_context(
                     input_raw,
-                    Some(app_name),
+                    Some(&win_ctx),
                     groq_client.as_ref(),
                     gemini_client.as_ref(),
                     Some(c.duration_ms),
                 ))
             } else {
-                processor.process_local_with_duration(input_raw, Some(app_name), Some(c.duration_ms))
+                processor.process_local_with_window_context(
+                    input_raw,
+                    Some(&win_ctx),
+                    Some(c.duration_ms),
+                )
             };
             let pp_ms = t0.elapsed().as_millis() as u64;
 
@@ -617,38 +636,48 @@ fn main() -> Result<(), String> {
             if ec == 0 {
                 exact_clean_matches += 1;
             }
+            let surface_match = hyp_clean.trim() == c.reference_clean.trim();
+            if surface_match {
+                exact_surface_matches += 1;
+            }
             println!(
-                "[{}] pp={}ms raw_wer={:5.2}% -> clean_wer={:5.2}% ({}/{}) | out={:?}",
+                "[{}] pp={}ms raw_wer={:5.2}% -> clean_wer={:5.2}% ({}/{}) surface={} | out={:?}",
                 c.id,
                 pp_ms,
                 pct(er, nr),
                 pct(ec, nc),
                 ec,
                 nc,
+                surface_match,
                 hyp_clean
             );
             results.push(serde_json::json!({
                 "id": c.id,
                 "target_app": app_name,
+                "window_title": win_ctx.window_title,
                 "input_raw": input_raw,
                 "hypothesis_clean": hyp_clean,
                 "reference_clean": c.reference_clean,
                 "wer_raw_norm_pct": pct(er, nr),
                 "wer_clean_norm_pct": pct(ec, nc),
+                "exact_surface_match": surface_match,
                 "post_process_ms": pp_ms,
             }));
         }
         println!(
-            "\n=== TEXT-ONLY EVAL SUMMARY ({}) ===\nClips: {} | smart_llm={} | vocab={} | raw_norm={:.2}% -> clean_norm={:.2}% ({}/{}) | exact={}/{}",
+            "\n=== TEXT-ONLY EVAL SUMMARY ({}) ===\nClips: {} | smart_llm={} | window_ctx={} | vocab={} | raw_norm={:.2}% -> clean_norm={:.2}% ({}/{}) | exact_norm={}/{} | exact_surface={}/{}",
             args.tag,
             clips.len(),
             args.smart_llm,
+            args.use_window_context,
             args.vocab_terms.len(),
             pct(total_raw_err, total_raw_words),
             pct(total_clean_err, total_clean_words),
             total_clean_err,
             total_clean_words,
             exact_clean_matches,
+            clips.len(),
+            exact_surface_matches,
             clips.len()
         );
         if let Some(out_path) = args.out_path {
@@ -658,11 +687,13 @@ fn main() -> Result<(), String> {
             let report = serde_json::json!({
                 "tag": args.tag,
                 "smart_llm": args.smart_llm,
+                "window_context": args.use_window_context,
                 "vocab_terms": args.vocab_terms,
                 "clip_count": clips.len(),
                 "overall_wer_raw_norm_pct": pct(total_raw_err, total_raw_words),
                 "overall_wer_clean_norm_pct": pct(total_clean_err, total_clean_words),
                 "exact_clean_matches": exact_clean_matches,
+                "exact_surface_matches": exact_surface_matches,
                 "clips": results,
             });
             fs::write(&out_path, serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
@@ -851,18 +882,23 @@ fn main() -> Result<(), String> {
         peak_ws = peak_ws.max(snap.ram_ws_mb);
         peak_priv = peak_priv.max(snap.ram_private_mb);
 
+        let win_ctx = if args.use_window_context {
+            AppWindowContext::new(app_name, clip.window_title.as_deref())
+        } else {
+            AppWindowContext::from_app(app_name)
+        };
         let hyp_clean = if args.smart_llm {
-            shared_runtime()?.block_on(processor.process_async_with_duration(
+            shared_runtime()?.block_on(processor.process_async_with_window_context(
                 &hyp_raw,
-                Some(app_name),
+                Some(&win_ctx),
                 groq_client.as_ref(),
                 gemini_client.as_ref(),
                 Some(clip.duration_ms),
             ))
         } else {
-            processor.process_local_with_duration(
+            processor.process_local_with_window_context(
                 &hyp_raw,
-                Some(app_name),
+                Some(&win_ctx),
                 Some(clip.duration_ms),
             )
         };

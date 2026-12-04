@@ -1,12 +1,14 @@
 // Copyright (c) 2026 Sotto
 // Post-Processing Layer: Modular Execution Pipeline & Zero-Latency Local Sanitizer
 
+pub mod context;
 pub mod dictionary;
 pub mod formatter;
 pub mod output_guard;
 pub mod pipeline;
 pub mod sanitizer;
 
+pub use context::{sanitize_window_title, AppWindowContext, ContextSubVenue};
 pub use dictionary::{
     extract_vocabulary_terms, DictionaryEngine, DictionaryEntry, BUILTIN_PHONETIC_VOCAB,
     BUILTIN_TECH_DICTIONARY,

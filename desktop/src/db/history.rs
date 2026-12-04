@@ -329,28 +329,77 @@ impl AsyncHistoryQueue {
     }
 }
 
-/// Resolves active process friendly brand name (Sentence Case, without .exe) and executable path from Win32 HWND
-pub fn get_process_info_for_hwnd(hwnd: isize) -> (String, Option<String>) {
+/// Lightweight per-dictation foreground metadata resolved from a Win32 HWND.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowContext {
+    pub app_name: String,
+    pub exe_path: Option<String>,
+    pub window_title: Option<String>,
+}
+
+impl Default for WindowContext {
+    fn default() -> Self {
+        Self {
+            app_name: "Desktop".to_string(),
+            exe_path: None,
+            window_title: None,
+        }
+    }
+}
+
+impl WindowContext {
+    /// Converts captured OS window metadata into a sanitized cleaner/ASR context.
+    pub fn to_app_window_context(&self) -> crate::cleaner::AppWindowContext {
+        crate::cleaner::AppWindowContext::new(
+            self.app_name.clone(),
+            self.window_title.as_deref(),
+        )
+    }
+}
+
+/// Resolves active process friendly name, executable path, and sanitized window title
+/// in a single Win32 pass (zero background polling or hooks).
+pub fn get_window_context_for_hwnd(hwnd: isize) -> WindowContext {
     if hwnd == 0 {
-        return ("Desktop".to_string(), None);
+        return WindowContext::default();
     }
 
     #[cfg(target_os = "windows")]
     unsafe {
         use windows_sys::Win32::Foundation::*;
         use windows_sys::Win32::System::Threading::*;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowTextW, GetWindowThreadProcessId,
+        };
+
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd as HWND, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let raw_title = if title_len > 0 {
+            crate::cleaner::sanitize_window_title(&String::from_utf16_lossy(
+                &title_buf[..title_len as usize],
+            ))
+        } else {
+            None
+        };
 
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd as HWND, &mut pid);
 
         if pid == 0 {
-            return ("Desktop".to_string(), None);
+            return WindowContext {
+                app_name: "Desktop".to_string(),
+                exe_path: None,
+                window_title: raw_title,
+            };
         }
 
         let process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process_handle.is_null() {
-            return ("Desktop".to_string(), None);
+            return WindowContext {
+                app_name: "Desktop".to_string(),
+                exe_path: None,
+                window_title: raw_title,
+            };
         }
 
         let mut buffer = [0u16; 1024];
@@ -362,12 +411,30 @@ pub fn get_process_info_for_hwnd(hwnd: isize) -> (String, Option<String>) {
             let path_str = String::from_utf16_lossy(&buffer[..size as usize]);
             if let Some(file_name) = Path::new(&path_str).file_name() {
                 let formatted = crate::app_icon::format_app_name(&file_name.to_string_lossy());
-                return (formatted, Some(path_str));
+                let filtered_title = raw_title.filter(|t| !t.eq_ignore_ascii_case(&formatted));
+                return WindowContext {
+                    app_name: formatted,
+                    exe_path: Some(path_str),
+                    window_title: filtered_title,
+                };
             }
         }
+
+        return WindowContext {
+            app_name: "Desktop".to_string(),
+            exe_path: None,
+            window_title: raw_title,
+        };
     }
 
-    ("Desktop".to_string(), None)
+    #[cfg(not(target_os = "windows"))]
+    WindowContext::default()
+}
+
+/// Resolves active process friendly brand name (Sentence Case, without .exe) and executable path from Win32 HWND
+pub fn get_process_info_for_hwnd(hwnd: isize) -> (String, Option<String>) {
+    let ctx = get_window_context_for_hwnd(hwnd);
+    (ctx.app_name, ctx.exe_path)
 }
 
 #[cfg(test)]
@@ -501,5 +568,22 @@ pub mod tests {
         }
 
         assert_eq!(queue.db().get_count().unwrap(), 25);
+    }
+
+    #[test]
+    fn test_window_context_zero_hwnd_and_conversion() {
+        let zero_ctx = get_window_context_for_hwnd(0);
+        assert_eq!(zero_ctx.app_name, "Desktop");
+        assert!(zero_ctx.exe_path.is_none());
+        assert!(zero_ctx.window_title.is_none());
+
+        let ctx = WindowContext {
+            app_name: "chrome.exe".to_string(),
+            exe_path: Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe".to_string()),
+            window_title: Some("(4) #eng - Slack - Google Chrome?token=secret123".to_string()),
+        };
+        let app_ctx = ctx.to_app_window_context();
+        assert_eq!(app_ctx.app_name, "chrome.exe");
+        assert_eq!(app_ctx.window_title.as_deref(), Some("#eng - Slack - Google Chrome"));
     }
 }

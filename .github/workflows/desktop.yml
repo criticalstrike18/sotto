@@ -203,8 +203,14 @@ jobs:
           ./target/release/sotto-eval \
             --text-only \
             --synthetic-smoke \
-            --tag=ci-local-cleaner \
-            --out=preview-out/eval-local-cleaner.json
+            --no-window-context \
+            --tag=ci-step1-app-only \
+            --out=preview-out/eval-context-off.json
+          ./target/release/sotto-eval \
+            --text-only \
+            --synthetic-smoke \
+            --tag=ci-step2-window-ctx \
+            --out=preview-out/eval-context-on.json
           ./target/release/sotto-eval \
             --text-only \
             --synthetic-smoke \

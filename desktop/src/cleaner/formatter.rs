@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Sotto
 // Post-Processing Layer: Number, Symbol, Punctuation & App-Venue Formatter
 
+use super::context::{AppWindowContext, ContextSubVenue};
 use regex::{Regex, RegexBuilder};
 use std::sync::LazyLock;
 
@@ -18,29 +19,18 @@ pub enum VenueCategory {
 impl VenueCategory {
     /// Detects category from executable or friendly application name
     pub fn from_app_name(name: &str) -> Self {
-        let lower = name.to_lowercase();
+        Self::from_context(&AppWindowContext::from_app(name))
+    }
 
-        if lower.contains("code")
-            || lower.contains("terminal")
-            || lower.contains("powershell")
-            || lower.contains("pwsh")
-            || lower.contains("cmd")
-            || lower.contains("cursor")
-            || lower.contains("windsurf")
-            || lower.contains("zed")
-            || lower.contains("studio")
-            || lower.contains("git")
-        {
-            VenueCategory::DeveloperVenue
-        } else if lower.contains("slack")
-            || lower.contains("discord")
-            || lower.contains("whatsapp")
-            || lower.contains("telegram")
-            || lower.contains("teams")
-        {
-            VenueCategory::ChatVenue
-        } else {
-            VenueCategory::GeneralVenue
+    /// Detects category using both executable name and sanitized active window title
+    /// (for example routing Slack or GitHub browser tabs to `ChatVenue` / `DeveloperVenue`).
+    pub fn from_context(ctx: &AppWindowContext) -> Self {
+        match ctx.classify_sub_venue() {
+            ContextSubVenue::Developer => VenueCategory::DeveloperVenue,
+            ContextSubVenue::Chat => VenueCategory::ChatVenue,
+            ContextSubVenue::Email | ContextSubVenue::SystemMonitor | ContextSubVenue::General => {
+                VenueCategory::GeneralVenue
+            }
         }
     }
 }
@@ -272,6 +262,10 @@ pub struct NumberAndSymbolFormatter;
 
 impl NumberAndSymbolFormatter {
     pub fn format(text: &str) -> String {
+        Self::format_with_context(text, false)
+    }
+
+    pub fn format_with_context(text: &str, memory_compute_context: bool) -> String {
         if text.trim().is_empty() {
             return text.to_string();
         }
@@ -321,7 +315,9 @@ impl NumberAndSymbolFormatter {
         }).into_owned();
 
         // 2c. Context-guarded ASR unit typo repair (650 MD -> 650 MB, 1.5 GP -> 1.5 GB, 25 MP -> 25 MB)
-        if RE_MEMORY_CONTEXT.is_match(&res) && !RE_CAMERA_SPORTS_CONTEXT.is_match(&res) {
+        if (memory_compute_context || RE_MEMORY_CONTEXT.is_match(&res))
+            && !RE_CAMERA_SPORTS_CONTEXT.is_match(&res)
+        {
             res = RE_STORAGE_TYPO.replace_all(&res, |caps: &regex::Captures| {
                 let num_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                 let unit_raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -505,5 +501,19 @@ mod tests {
         assert_eq!(NumberAndSymbolFormatter::format(camera), camera);
         let doctor = "Dr. Lee, MD works in memory care";
         assert_eq!(NumberAndSymbolFormatter::format(doctor), doctor);
+
+        // Foreground compute/monitor context enables short-utterance unit repair without touching camera terms.
+        assert_eq!(
+            NumberAndSymbolFormatter::format_with_context("Allocation is 650 MD and 1.5 GP.", false),
+            "Allocation is 650 MD and 1.5 GP."
+        );
+        assert_eq!(
+            NumberAndSymbolFormatter::format_with_context("Allocation is 650 MD and 1.5 GP.", true),
+            "Allocation is 650 MB and 1.5 GB."
+        );
+        assert_eq!(
+            NumberAndSymbolFormatter::format_with_context("Shot on a 12 MP camera sensor.", true),
+            "Shot on a 12 MP camera sensor."
+        );
     }
 }

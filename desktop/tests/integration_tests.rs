@@ -742,6 +742,184 @@ fn test_groq_client_multipart_includes_vocabulary_prompt() {
 }
 
 #[test]
+fn test_window_context_session_vocab_browser_venue_and_units() {
+    let processor = PostProcessor::new(PostProcessOptions::default());
+
+    // 1. Chrome Slack tab -> ChatVenue strips trailing period on short reply
+    let slack_chrome = AppWindowContext::new("chrome.exe", Some("(2) #backend - Slack - Google Chrome"));
+    assert_eq!(
+        processor.process_local_with_window_context("Sounds good.", Some(&slack_chrome), Some(1200)),
+        "Sounds good"
+    );
+
+    // 2. Chrome GitHub tab -> DeveloperVenue strips trailing period on CLI command
+    let github_chrome = AppWindowContext::new("chrome.exe", Some("Pull Request #42 - GitHub - Chrome"));
+    assert_eq!(
+        processor.process_local_with_window_context("kubectl get pods.", Some(&github_chrome), Some(1500)),
+        "kubectl get pods"
+    );
+
+    // 3. Session vocabulary extracted dynamically from window title with ZERO persistent custom_dictionary
+    let tab_vocab = AppWindowContext::new("chrome.exe", Some("Sotto evals & Cloudflare Workers - Google Chrome"));
+    assert_eq!(
+        processor.process_local_with_window_context(
+            "Deploy the updated Sato e-valves worker build to cloud flare tonight.",
+            Some(&tab_vocab),
+            Some(4200),
+        ),
+        "Deploy the updated Sotto evals worker build to Cloudflare tonight."
+    );
+
+    // 4. System monitor app repairs short-utterance MD/GP typos without explicit "memory" keyword
+    let taskmgr = AppWindowContext::new("Taskmgr", Some("Task Manager"));
+    assert_eq!(
+        processor.process_local_with_window_context(
+            "The current active allocation is 650 MD and 1.5 GP.",
+            Some(&taskmgr),
+            Some(3600),
+        ),
+        "The current active allocation is 650 MB and 1.5 GB."
+    );
+
+    // 5. Audio DSP window context disambiguates ADC -> AGC while electronics voltage pins stay ADC
+    let audio_code = AppWindowContext::new("Code.exe", Some("filter.rs - whiper-mobile - Visual Studio Code"));
+    assert_eq!(
+        processor.process_local_with_window_context(
+            "Tune the ADC threshold before normalization runs.",
+            Some(&audio_code),
+            Some(3200),
+        ),
+        "Tune the AGC threshold before normalization runs."
+    );
+    assert_eq!(
+        processor.process_local_with_window_context(
+            "Read the 12-bit ADC voltage on pin 3.",
+            Some(&audio_code),
+            Some(3200),
+        ),
+        "Read the 12-bit ADC voltage on pin 3."
+    );
+
+    // 6. Outside that tab context, nothing leaks into Notepad
+    let notepad = AppWindowContext::new("Notepad.exe", Some("Untitled - Notepad"));
+    assert_eq!(
+        processor.process_local_with_window_context("Say to Sato check 650 MD.", Some(&notepad), Some(2500)),
+        "Say to Sato check 650 MD."
+    );
+}
+
+#[test]
+fn test_window_context_asr_prompt_and_smart_llm_loopback() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback HTTP server");
+    let addr = listener.local_addr().unwrap();
+
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let raw = String::from_utf8_lossy(&buf);
+                if let Some(hdr_end) = raw.find("\r\n\r\n") {
+                    let hdr_lower = raw[..hdr_end].to_ascii_lowercase();
+                    if hdr_lower.contains("transfer-encoding: chunked") {
+                        let body_part = &raw[hdr_end + 4..];
+                        if body_part.starts_with("0\r\n\r\n") || body_part.contains("\r\n0\r\n\r\n") {
+                            break;
+                        }
+                    } else {
+                        let content_len = hdr_lower
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+            }
+            let captured = String::from_utf8_lossy(&buf).into_owned();
+            requests.push(captured);
+
+            let body = if idx == 0 {
+                serde_json::json!({ "text": "Sotto Cloudflare build complete." }).to_string()
+            } else {
+                serde_json::json!({
+                    "choices": [
+                        { "message": { "role": "assistant", "content": "Sotto Cloudflare build complete." } }
+                    ]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+        requests
+    });
+
+    let win_ctx = AppWindowContext::new(
+        "chrome.exe",
+        Some("(3) Inbox - Gmail https://mail.google.com/mail?token=secret123 Cloudflare - Google Chrome"),
+    );
+
+    let mut client = GroqClient::with_endpoint(
+        vec!["gsk_ctx_test".to_string()],
+        format!("http://{}/transcribe", addr),
+    )
+    .expect("GroqClient builds")
+    .with_chat_endpoint(format!("http://{}/chat/completions", addr));
+    client.set_session_context(Some(&win_ctx));
+
+    let wav = encode_pcm16_to_wav(&[0i16; 160], 16_000);
+    let stt_res = client.transcribe_blocking(wav).expect("STT request succeeds");
+    assert_eq!(stt_res.text, "Sotto Cloudflare build complete.");
+
+    let mut opts = PostProcessOptions::default();
+    opts.llm_enabled = true;
+    opts.mode = PostProcessMode::SmartLLM;
+    opts.llm_style = 1;
+    let processor = PostProcessor::new(opts);
+    let rt = shared_runtime().expect("shared runtime builds");
+    let cleaned = rt.block_on(processor.process_async_with_window_context(
+        &stt_res.text,
+        Some(&win_ctx),
+        Some(&client),
+        None,
+        Some(2500),
+    ));
+    assert_eq!(cleaned, "Sotto Cloudflare build complete.");
+
+    let captured = server.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured[0].contains("Cloudflare") && !captured[0].contains("secret123"),
+        "STT multipart prompt must carry sanitized session term without URL secrets: {}",
+        captured[0]
+    );
+    assert!(
+        captured[1].contains("Email composition context") && !captured[1].contains("secret123"),
+        "SmartLLM system prompt must carry sanitized email venue + title context: {}",
+        captured[1]
+    );
+}
+
+#[test]
 fn test_smart_llm_output_guard_end_to_end_http_and_corpus_eval() {
     use std::collections::VecDeque;
     use std::io::{Read, Write};

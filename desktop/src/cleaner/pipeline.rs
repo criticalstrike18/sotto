@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Sotto
 // Post-Processing Layer: Modular Execution Pipeline
 
+use super::context::AppWindowContext;
 use super::dictionary::{DictionaryEngine, DictionaryEntry};
 use super::formatter::{NumberAndSymbolFormatter, VenueCategory, VenueFormatter};
 use super::output_guard::guard_llm_output;
@@ -109,6 +110,18 @@ impl PostProcessor {
         app_venue_name: Option<&str>,
         duration_ms: Option<u32>,
     ) -> String {
+        let ctx = app_venue_name.map(AppWindowContext::from_app);
+        self.process_local_with_window_context(raw_transcript, ctx.as_ref(), duration_ms)
+    }
+
+    /// Context-aware zero-latency local post-processing pipeline consuming both
+    /// foreground app name and sanitized active window title (`AppWindowContext`).
+    pub fn process_local_with_window_context(
+        &self,
+        raw_transcript: &str,
+        window_ctx: Option<&AppWindowContext>,
+        duration_ms: Option<u32>,
+    ) -> String {
         let trimmed = raw_transcript.trim();
         if trimmed.is_empty() || is_hallucination(trimmed) {
             return String::new();
@@ -135,20 +148,30 @@ impl PostProcessor {
             return String::new();
         }
 
-        // Stage 2: Spoken Numbers, Currency & Symbols Normalization
+        // Stage 2: Spoken Numbers, Currency & Symbols Normalization (assisted by app/window compute context)
+        let mem_ctx = window_ctx.is_some_and(AppWindowContext::is_memory_compute_context);
         let mut working = if opts.number_symbol_normalization {
-            NumberAndSymbolFormatter::format(&cleaned)
+            NumberAndSymbolFormatter::format_with_context(&cleaned, mem_ctx)
         } else {
             cleaned.into_owned()
         };
 
-        // Stage 3: Dictionary & Casing Rules (Tech Vocabulary + Custom Entries)
-        working = self.dictionary.apply(&working);
+        // Stage 3: Dictionary, Session Title Vocabulary & Audio-DSP Acronym Rules
+        let session_terms = window_ctx
+            .map(AppWindowContext::extract_session_terms)
+            .unwrap_or_default();
+        let audio_dsp = window_ctx
+            .map(|c| c.is_audio_dsp_context(&working))
+            .unwrap_or_else(|| AppWindowContext::from_app("").is_audio_dsp_context(&working));
+        working = self
+            .dictionary
+            .apply_with_context(&working, &session_terms, audio_dsp);
 
-        // Stage 4: Venue & Application Context Formatting
+        // Stage 4: Venue & Browser-Tab Context Formatting
         if opts.venue_formatting_enabled {
-            let app_name = app_venue_name.unwrap_or("Desktop");
-            let venue = VenueCategory::from_app_name(app_name);
+            let venue = window_ctx
+                .map(VenueCategory::from_context)
+                .unwrap_or(VenueCategory::GeneralVenue);
             working = VenueFormatter::format(&working, venue);
         }
 
@@ -166,7 +189,29 @@ impl PostProcessor {
         gemini_client: Option<&GeminiClient>,
         duration_ms: Option<u32>,
     ) -> String {
-        let local_result = self.process_local_with_duration(raw_transcript, app_venue_name, duration_ms);
+        let ctx = app_venue_name.map(AppWindowContext::from_app);
+        self.process_async_with_window_context(
+            raw_transcript,
+            ctx.as_ref(),
+            groq_client,
+            gemini_client,
+            duration_ms,
+        )
+        .await
+    }
+
+    /// Asynchronous SmartLLM post-processing pipeline enriched with foreground
+    /// app and sanitized active window title context.
+    pub async fn process_async_with_window_context(
+        &self,
+        raw_transcript: &str,
+        window_ctx: Option<&AppWindowContext>,
+        groq_client: Option<&GroqClient>,
+        gemini_client: Option<&GeminiClient>,
+        duration_ms: Option<u32>,
+    ) -> String {
+        let local_result =
+            self.process_local_with_window_context(raw_transcript, window_ctx, duration_ms);
         if local_result.is_empty() {
             return String::new();
         }
@@ -186,17 +231,20 @@ impl PostProcessor {
         let provider = opts.llm_provider.to_lowercase();
         let model = opts.llm_model.trim();
         let style = opts.llm_style;
+        let llm_venue = window_ctx
+            .filter(|c| !c.app_name.trim().is_empty())
+            .map(AppWindowContext::llm_venue_hint);
 
         let llm_future = async {
             if provider == "gemini" {
                 if let Some(client) = gemini_client {
                     let m = if model.is_empty() { crate::router::gemini::DEFAULT_GEMINI_LLM_MODEL } else { model };
-                    return client.rewrite_or_format(&local_result, app_venue_name, Some(m), style).await;
+                    return client.rewrite_or_format(&local_result, llm_venue.as_deref(), Some(m), style).await;
                 }
             } else {
                 if let Some(client) = groq_client {
                     let m = if model.is_empty() { crate::router::groq::DEFAULT_GROQ_LLM_MODEL } else { model };
-                    return client.rewrite_or_format(&local_result, app_venue_name, Some(m), style).await;
+                    return client.rewrite_or_format(&local_result, llm_venue.as_deref(), Some(m), style).await;
                 }
             }
             Err("Requested LLM post-processing provider/client not configured or available".to_string())

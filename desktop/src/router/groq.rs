@@ -62,6 +62,8 @@ pub struct GroqClient {
     prompt: String,
     language: String,
     vocabulary_terms: Vec<String>,
+    session_terms: Vec<String>,
+    session_context_label: Option<String>,
     endpoint_override: Option<String>,
     chat_endpoint_override: Option<String>,
 }
@@ -87,6 +89,8 @@ impl GroqClient {
             prompt: DEFAULT_PROMPT.to_string(),
             language: "en".to_string(),
             vocabulary_terms: Vec::new(),
+            session_terms: Vec::new(),
+            session_context_label: None,
             endpoint_override: None,
             chat_endpoint_override: None,
         };
@@ -109,6 +113,8 @@ impl GroqClient {
             prompt: DEFAULT_PROMPT.to_string(),
             language: "en".to_string(),
             vocabulary_terms: Vec::new(),
+            session_terms: Vec::new(),
+            session_context_label: None,
             endpoint_override: Some(endpoint.into()),
             chat_endpoint_override: None,
         })
@@ -228,7 +234,13 @@ impl GroqClient {
         let wav_len = wav_bytes.len();
         let is_en_only = self.model.ends_with(".en");
         let lang = if is_en_only { "en" } else { self.language.as_str() };
-        let prompt_text = build_whisper_prompt(self.prompt.as_str(), &self.vocabulary_terms, prompt);
+        let merged_vocab = merge_vocab_and_session(&self.vocabulary_terms, &self.session_terms);
+        let prompt_text = build_whisper_prompt_with_context(
+            self.prompt.as_str(),
+            &merged_vocab,
+            self.session_context_label.as_deref(),
+            prompt,
+        );
 
         let max_attempts = std::cmp::max(1, self.key_pool.len());
         let mut last_err = String::new();
@@ -441,6 +453,11 @@ impl GroqClient {
         &self.language
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_session_context(&self) -> (&[String], Option<&str>) {
+        (&self.session_terms, self.session_context_label.as_deref())
+    }
+
     pub fn set_language(&mut self, language: String) {
         self.language = language;
     }
@@ -452,6 +469,30 @@ impl GroqClient {
             .filter(|t| !t.is_empty())
             .take(24)
             .collect();
+    }
+
+    pub fn set_session_context(
+        &mut self,
+        ctx: Option<&crate::cleaner::AppWindowContext>,
+    ) {
+        match ctx {
+            Some(c) => {
+                self.session_terms = c.extract_session_terms();
+                let app = c.app_name.trim();
+                self.session_context_label = match c.window_title.as_deref() {
+                    Some(t) if !t.is_empty() && !app.is_empty() => Some(format!("{} - {}", app, t)),
+                    Some(t) if !t.is_empty() => Some(t.to_string()),
+                    _ if !app.is_empty() && !app.eq_ignore_ascii_case("Desktop") => {
+                        Some(app.to_string())
+                    }
+                    _ => None,
+                };
+            }
+            None => {
+                self.session_terms.clear();
+                self.session_context_label = None;
+            }
+        }
     }
 
     /// Validates the API key synchronously with a lightweight models check.
@@ -481,6 +522,23 @@ pub(crate) fn format_vocab_hint(terms: &[String], max_chars: usize) -> String {
     out
 }
 
+pub(crate) fn merge_vocab_and_session(
+    vocab_terms: &[String],
+    session_terms: &[String],
+) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::with_capacity(vocab_terms.len() + session_terms.len());
+    for term in vocab_terms.iter().chain(session_terms.iter()) {
+        let t = term.trim();
+        if !t.is_empty() && !merged.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            merged.push(t.to_string());
+            if merged.len() >= 24 {
+                break;
+            }
+        }
+    }
+    merged
+}
+
 /// Builds a Whisper prompt staying well inside its ~224-token budget while combining
 /// optional custom vocabulary biasing and any chunk-continuation tail.
 pub(crate) fn build_whisper_prompt(
@@ -488,12 +546,38 @@ pub(crate) fn build_whisper_prompt(
     vocab_terms: &[String],
     continuation: Option<&str>,
 ) -> String {
+    build_whisper_prompt_with_context(base_prompt, vocab_terms, None, continuation)
+}
+
+/// Extends [`build_whisper_prompt`] with a compact sanitized active app/window label
+/// when no continuation chunk tail is saturating the budget.
+pub(crate) fn build_whisper_prompt_with_context(
+    base_prompt: &str,
+    vocab_terms: &[String],
+    context_label: Option<&str>,
+    continuation: Option<&str>,
+) -> String {
     let vocab_hint = format_vocab_hint(vocab_terms, 140);
+    let ctx_clean = context_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.chars().count() <= 64 {
+                s.to_string()
+            } else {
+                s.chars().take(64).collect()
+            }
+        });
     if let Some(tail) = continuation.map(str::trim).filter(|p| !p.is_empty()) {
-        if vocab_hint.is_empty() {
+        if vocab_hint.is_empty() && ctx_clean.is_none() {
             return tail.to_string();
         }
-        let prefix = format!("Vocabulary: {}. ", vocab_hint);
+        let prefix = match (!vocab_hint.is_empty(), ctx_clean.as_deref()) {
+            (true, Some(c)) => format!("App: {}. Vocabulary: {}. ", c, vocab_hint),
+            (true, None) => format!("Vocabulary: {}. ", vocab_hint),
+            (false, Some(c)) => format!("App: {}. ", c),
+            (false, None) => String::new(),
+        };
         let max_tail_chars = 320usize.saturating_sub(prefix.chars().count());
         let tail_slice: String = if tail.chars().count() <= max_tail_chars {
             tail.to_string()
@@ -508,10 +592,11 @@ pub(crate) fn build_whisper_prompt(
         };
         return format!("{}{}", prefix, tail_slice);
     }
-    if vocab_hint.is_empty() {
-        base_prompt.to_string()
-    } else {
-        format!("Vocabulary: {}. {}", vocab_hint, base_prompt)
+    match (!vocab_hint.is_empty(), ctx_clean.as_deref()) {
+        (true, Some(c)) => format!("App: {}. Vocabulary: {}. {}", c, vocab_hint, base_prompt),
+        (true, None) => format!("Vocabulary: {}. {}", vocab_hint, base_prompt),
+        (false, Some(c)) => format!("App: {}. {}", c, base_prompt),
+        (false, None) => base_prompt.to_string(),
     }
 }
 
@@ -557,5 +642,13 @@ mod tests {
         assert!(cont.starts_with("Vocabulary: Sotto, TensorRT, evals."));
         assert!(cont.chars().count() <= 320);
         assert!(cont.ends_with("word"));
+
+        let ctx_prompt = build_whisper_prompt_with_context(
+            DEFAULT_PROMPT,
+            &terms,
+            Some("Code - filter.rs - whiper-mobile"),
+            None,
+        );
+        assert!(ctx_prompt.starts_with("App: Code - filter.rs - whiper-mobile. Vocabulary: Sotto, TensorRT, evals."));
     }
 }

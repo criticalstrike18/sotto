@@ -178,8 +178,8 @@ static COMMON_ENGLISH_PROTECTED_WORDS: &[&str] = &[
     "upload", "usage", "user", "users", "using", "usual", "value", "values", "valve", "valves",
     "verify", "version", "very", "view", "voice", "wait", "waiting", "want", "watch", "water",
     "ways", "week", "well", "were", "what", "when", "where", "which", "while", "white", "whole",
-    "whose", "window", "windows", "with", "within", "without", "word", "words", "work", "working",
-    "works", "world", "would", "write", "wrong", "year", "years", "your",
+    "whose", "window", "windows", "with", "within", "without", "word", "words", "work", "worker",
+    "workers", "working", "works", "world", "would", "write", "wrong", "year", "years", "your",
 ];
 
 fn canonical_alnum_lower(s: &str) -> String {
@@ -189,7 +189,7 @@ fn canonical_alnum_lower(s: &str) -> String {
         .collect()
 }
 
-fn is_protected_common_word(lower_alnum: &str) -> bool {
+pub(crate) fn is_protected_common_word(lower_alnum: &str) -> bool {
     COMMON_ENGLISH_PROTECTED_WORDS
         .binary_search(&lower_alnum)
         .is_ok()
@@ -591,6 +591,10 @@ static BUILTIN_DICTIONARY: LazyLock<Regex> = LazyLock::new(|| {
         .expect("builtin dictionary regex must compile")
 });
 
+static RE_ADC_TO_AGC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\badc\b").unwrap()
+});
+
 #[inline]
 fn lookup_builtin_replacement(matched: &str) -> &'static str {
     BUILTIN_TECH_DICTIONARY
@@ -695,6 +699,17 @@ impl DictionaryEngine {
 
     /// Applies exact custom overrides, built-in technical rules, and guarded phonetic/fuzzy matching.
     pub fn apply(&self, text: &str) -> String {
+        self.apply_with_context(text, &[], false)
+    }
+
+    /// Context-aware variant adding temporary session vocabulary from the active window title
+    /// and audio-DSP disambiguation (`ADC -> AGC`) without mutating saved user rules.
+    pub fn apply_with_context(
+        &self,
+        text: &str,
+        session_terms: &[String],
+        audio_dsp_context: bool,
+    ) -> String {
         if text.trim().is_empty() {
             return text.to_string();
         }
@@ -718,10 +733,31 @@ impl DictionaryEngine {
             working = Cow::Owned(updated);
         }
 
-        // 3. Apply guarded phonetic/n-gram vocabulary repair (catches Sato -> Sotto, Grock -> Groq, e-valves -> evals)
-        if let Ok(targets) = self.phonetic_targets.read() {
-            if let Cow::Owned(updated) = apply_phonetic_vocab(&working, &targets) {
+        // 2b. Audio-DSP context disambiguation (e.g. "80 Hz HPF plus ADC" -> "80 Hz HPF plus AGC")
+        if audio_dsp_context {
+            if let Cow::Owned(updated) = RE_ADC_TO_AGC.replace_all(&working, "AGC") {
                 working = Cow::Owned(updated);
+            }
+        }
+
+        // 3. Apply guarded phonetic/n-gram vocabulary repair using saved + ephemeral session targets
+        if let Ok(targets) = self.phonetic_targets.read() {
+            if session_terms.is_empty() {
+                if let Cow::Owned(updated) = apply_phonetic_vocab(&working, &targets) {
+                    working = Cow::Owned(updated);
+                }
+            } else {
+                let mut combined = targets.clone();
+                for term in session_terms {
+                    if let Some(t) = VocabTarget::new(term, false) {
+                        if !combined.iter().any(|existing| existing.alnum_lower == t.alnum_lower) {
+                            combined.push(t);
+                        }
+                    }
+                }
+                if let Cow::Owned(updated) = apply_phonetic_vocab(&working, &combined) {
+                    working = Cow::Owned(updated);
+                }
             }
         }
 
@@ -858,5 +894,24 @@ mod tests {
         ];
         let terms = extract_vocabulary_terms(&entries);
         assert_eq!(terms, vec!["Sotto".to_string(), "TensorRT".to_string()]);
+    }
+
+    #[test]
+    fn test_session_window_terms_and_audio_dsp_disambiguation() {
+        let engine = DictionaryEngine::default();
+        let session = vec!["Sotto".to_string(), "evals".to_string(), "Cloudflare".to_string()];
+
+        assert_eq!(
+            engine.apply_with_context(
+                "Deploy Sato e-valves to cloud flare with 80 Hz HPF plus ADC.",
+                &session,
+                true,
+            ),
+            "Deploy Sotto evals to Cloudflare with 80 Hz HPF plus AGC."
+        );
+
+        // Outside that window context / in hardware ADC context, nothing is rewritten.
+        let adc_pin = "Measure Sato on ADC voltage pin.";
+        assert_eq!(engine.apply_with_context(adc_pin, &[], false), adc_pin);
     }
 }

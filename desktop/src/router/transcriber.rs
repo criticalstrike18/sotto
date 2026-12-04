@@ -218,6 +218,18 @@ impl Transcriber {
         }
     }
 
+    /// Attaches transient per-dictation window context (session vocabulary & sanitized window label)
+    /// to a cloned per-take `Transcriber` snapshot without mutating shared preferences.
+    pub fn with_window_context(mut self, ctx: Option<&crate::cleaner::AppWindowContext>) -> Self {
+        if let Some(g) = self.groq.as_mut() {
+            g.set_session_context(ctx);
+        }
+        if let Some(g) = self.gemini.as_mut() {
+            g.set_session_context(ctx);
+        }
+        self
+    }
+
     pub fn set_provider_model(&mut self, provider: &str, model: String) {
         match normalize_provider(provider) {
             PROVIDER_GEMINI => {
@@ -630,5 +642,33 @@ mod tests {
         let rt = crate::router::shared_runtime().unwrap();
         let res = rt.block_on(local.transcribe_samples_or_wav(vec![0u8; 64], Some(vec![0.0; 1600]), None));
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn with_window_context_isolates_snapshots_from_shared_base() {
+        let base = Transcriber::new(
+            PROVIDER_GROQ,
+            key("groq-key"),
+            None,
+            key("gemini-key"),
+            None,
+        );
+        let ctx = crate::cleaner::AppWindowContext::new(
+            "Code.exe",
+            Some("filter.rs - whiper-mobile - Visual Studio Code"),
+        );
+        let snapshot = base.clone().with_window_context(Some(&ctx));
+
+        let (base_terms, base_label) = base.groq_client().unwrap().debug_session_context();
+        assert!(base_terms.is_empty());
+        assert!(base_label.is_none());
+
+        let (snap_terms, snap_label) = snapshot.groq_client().unwrap().debug_session_context();
+        assert!(snap_terms.iter().any(|t| t == "filter.rs"));
+        assert!(snap_label.unwrap_or("").contains("Code.exe"));
+
+        let (gem_terms, gem_label) = snapshot.gemini_client().unwrap().debug_session_context();
+        assert!(gem_terms.iter().any(|t| t == "whiper-mobile"));
+        assert!(gem_label.unwrap_or("").contains("filter.rs"));
     }
 }

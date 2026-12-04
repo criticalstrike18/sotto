@@ -57,6 +57,8 @@ pub struct GeminiClient {
     model: String,
     language: String,
     vocabulary_terms: Vec<String>,
+    session_terms: Vec<String>,
+    session_context_label: Option<String>,
     chat_endpoint_override: Option<String>,
 }
 
@@ -80,6 +82,8 @@ impl GeminiClient {
             model: DEFAULT_GEMINI_MODEL.to_string(),
             language: "en".to_string(),
             vocabulary_terms: Vec::new(),
+            session_terms: Vec::new(),
+            session_context_label: None,
             chat_endpoint_override: None,
         })
     }
@@ -132,6 +136,11 @@ impl GeminiClient {
         &self.language
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_session_context(&self) -> (&[String], Option<&str>) {
+        (&self.session_terms, self.session_context_label.as_deref())
+    }
+
     pub fn set_language(&mut self, language: String) {
         self.language = language;
     }
@@ -143,6 +152,27 @@ impl GeminiClient {
             .filter(|t| !t.is_empty())
             .take(24)
             .collect();
+    }
+
+    pub fn set_session_context(&mut self, ctx: Option<&crate::cleaner::AppWindowContext>) {
+        match ctx {
+            Some(c) => {
+                self.session_terms = c.extract_session_terms();
+                let app = c.app_name.trim();
+                self.session_context_label = match c.window_title.as_deref() {
+                    Some(t) if !t.is_empty() && !app.is_empty() => Some(format!("{} (\"{}\")", app, t)),
+                    Some(t) if !t.is_empty() => Some(t.to_string()),
+                    _ if !app.is_empty() && !app.eq_ignore_ascii_case("Desktop") => {
+                        Some(app.to_string())
+                    }
+                    _ => None,
+                };
+            }
+            None => {
+                self.session_terms.clear();
+                self.session_context_label = None;
+            }
+        }
     }
 
     fn require_key(&self) -> Result<String, String> {
@@ -228,8 +258,14 @@ impl GeminiClient {
         let audio_b64 = base64_encode(&wav_bytes);
 
         let is_transcribe_model = self.model.to_lowercase().contains("transcribe");
-        let prompt_text =
-            build_gemini_transcription_prompt(&self.language, &self.vocabulary_terms, prompt);
+        let merged_vocab =
+            super::groq::merge_vocab_and_session(&self.vocabulary_terms, &self.session_terms);
+        let prompt_text = build_gemini_transcription_prompt_with_context(
+            &self.language,
+            &merged_vocab,
+            self.session_context_label.as_deref(),
+            prompt,
+        );
         let payload = if is_transcribe_model {
             serde_json::json!({
                 "contents": [{
@@ -568,12 +604,27 @@ pub(crate) fn build_gemini_transcription_prompt(
     vocab_terms: &[String],
     continuation: Option<&str>,
 ) -> String {
+    build_gemini_transcription_prompt_with_context(language, vocab_terms, None, continuation)
+}
+
+pub(crate) fn build_gemini_transcription_prompt_with_context(
+    language: &str,
+    vocab_terms: &[String],
+    context_label: Option<&str>,
+    continuation: Option<&str>,
+) -> String {
     let mut prompt_text = super::language::prompt_for_gemini(language);
     let hint = super::groq::format_vocab_hint(vocab_terms, 240);
     if !hint.is_empty() {
         prompt_text.push_str(&format!(
             "\nPreferred spelling for domain terms (ONLY transcribe a term if actually spoken in the audio): {}.",
             hint
+        ));
+    }
+    if let Some(ctx) = context_label.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt_text.push_str(&format!(
+            "\nActive window context (use ONLY to disambiguate homophones or acronyms; never invent words from it): {}.",
+            ctx
         ));
     }
     if let Some(tail) = continuation.map(str::trim).filter(|p| !p.is_empty()) {
@@ -591,14 +642,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gemini_transcription_prompt_injects_vocab_with_echo_guard() {
+    fn gemini_transcription_prompt_injects_vocab_and_window_context_with_guard() {
         let plain = build_gemini_transcription_prompt("en", &[], None);
         assert!(!plain.contains("Preferred spelling"));
+        assert!(!plain.contains("Active window context"));
 
         let terms = vec!["Sotto".to_string(), "TensorRT".to_string()];
-        let biased = build_gemini_transcription_prompt("en", &terms, Some("previous segment tail"));
+        let biased = build_gemini_transcription_prompt_with_context(
+            "en",
+            &terms,
+            Some("Taskmgr (\"Task Manager\")"),
+            Some("previous segment tail"),
+        );
         assert!(biased.contains("Sotto, TensorRT"));
         assert!(biased.contains("ONLY transcribe a term if actually spoken"));
+        assert!(biased.contains("Taskmgr (\"Task Manager\")"));
         assert!(biased.contains("previous segment tail"));
     }
 }
