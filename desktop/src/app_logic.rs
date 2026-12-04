@@ -1,10 +1,13 @@
 // Copyright (c) 2026 Sotto
 // Testable application controller logic shared between main.rs UI wiring and integration tests.
 
-use crate::cleaner::{PostProcessOptions, PostProcessor};
+use crate::cleaner::{
+    dictionary_entry_key, locate_and_extract_post_paste_diff, merge_learned_suggestions,
+    DictionaryEntry, PostProcessOptions, PostProcessor, MAX_DISMISSED_SUGGESTIONS,
+};
 use crate::config::{AppConfig, CaptureMode};
 use crate::hotkey::TriggerBinding;
-use crate::router::{is_english_only_model, language_display_name};
+use crate::router::{is_english_only_model, language_display_name, Transcriber};
 
 /// Action decided when the user clicks the floating pill or presses Error-retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +114,133 @@ pub fn apply_post_process_model(cfg: &mut AppConfig, processor: &PostProcessor, 
 pub fn apply_post_process_style(cfg: &mut AppConfig, processor: &PostProcessor, style: i32) {
     cfg.post_process_style = style;
     processor.update_options(cfg.to_post_process_options());
+}
+
+/// Adds a user or auto-learned entry (`DictionaryEntry::vocab` when `from` is empty or matches `to`),
+/// deduplicating by normalized key. Returns `Ok(true)` when inserted or `Ok(false)` if already present.
+pub fn add_dictionary_entry(
+    cfg: &mut AppConfig,
+    from: &str,
+    to: &str,
+    is_auto_learned: bool,
+) -> Result<bool, String> {
+    let to_trimmed = to.trim();
+    if to_trimmed.is_empty() {
+        return Err("Target word or phrase cannot be empty".to_string());
+    }
+    if to_trimmed.len() > 96 || from.trim().len() > 96 {
+        return Err("Dictionary entries must be 96 characters or fewer".to_string());
+    }
+    if to_trimmed.chars().any(|c| c.is_control()) || from.chars().any(|c| c.is_control()) {
+        return Err("Dictionary entries cannot contain control characters".to_string());
+    }
+    let from_trimmed = from.trim();
+    let entry = if from_trimmed.is_empty() {
+        DictionaryEntry::vocab(to_trimmed)
+    } else {
+        DictionaryEntry::new(from_trimmed, to_trimmed)
+    };
+    let key = dictionary_entry_key(&entry);
+    cfg.learned_suggestions.retain(|s| s.id != key);
+    cfg.dismissed_suggestions.retain(|d| d != &key);
+    if cfg
+        .custom_dictionary
+        .iter()
+        .any(|existing| dictionary_entry_key(existing) == key)
+    {
+        return Ok(false);
+    }
+    cfg.custom_dictionary.insert(0, entry);
+    if is_auto_learned && !cfg.learned_entry_keys.iter().any(|k| k == &key) {
+        cfg.learned_entry_keys.push(key);
+    }
+    Ok(true)
+}
+
+/// Removes an entry from `custom_dictionary` by exact `(from, to)` or normalized key match.
+pub fn remove_dictionary_entry(cfg: &mut AppConfig, from: &str, to: &str) -> bool {
+    let probe = DictionaryEntry::new(from.trim(), to.trim());
+    let key = dictionary_entry_key(&probe);
+    let prev = cfg.custom_dictionary.len();
+    cfg.custom_dictionary
+        .retain(|e| dictionary_entry_key(e) != key && !(e.from == from && e.to == to));
+    cfg.learned_entry_keys.retain(|k| k != &key);
+    cfg.custom_dictionary.len() != prev
+}
+
+/// Promotes a pending auto-learn suggestion into `custom_dictionary`.
+pub fn accept_learned_suggestion(cfg: &mut AppConfig, suggestion_id: &str) -> Option<DictionaryEntry> {
+    let idx = cfg
+        .learned_suggestions
+        .iter()
+        .position(|s| s.id == suggestion_id)?;
+    let item = cfg.learned_suggestions.remove(idx);
+    let from = if item.from == item.to {
+        ""
+    } else {
+        item.from.as_str()
+    };
+    let _ = add_dictionary_entry(cfg, from, &item.to, true);
+    Some(if from.is_empty() {
+        DictionaryEntry::vocab(item.to)
+    } else {
+        DictionaryEntry::new(item.from, item.to)
+    })
+}
+
+/// Dismisses a pending auto-learn suggestion and remembers its ID so it is not re-suggested.
+pub fn dismiss_learned_suggestion(cfg: &mut AppConfig, suggestion_id: &str) -> bool {
+    let prev = cfg.learned_suggestions.len();
+    cfg.learned_suggestions.retain(|s| s.id != suggestion_id);
+    if !cfg.dismissed_suggestions.iter().any(|d| d == suggestion_id) {
+        cfg.dismissed_suggestions.push(suggestion_id.to_string());
+        if cfg.dismissed_suggestions.len() > MAX_DISMISSED_SUGGESTIONS {
+            let overflow = cfg.dismissed_suggestions.len() - MAX_DISMISSED_SUGGESTIONS;
+            cfg.dismissed_suggestions.drain(0..overflow);
+        }
+    }
+    cfg.learned_suggestions.len() != prev
+}
+
+/// Runs guarded diff extraction on a user correction and merges valid candidates into
+/// `cfg.learned_suggestions` when `cfg.auto_learn_enabled` is true.
+pub fn record_correction_diff(
+    cfg: &mut AppConfig,
+    pasted_text: &str,
+    control_before: Option<&str>,
+    edited_text: &str,
+    source_app: &str,
+    now_ms: i64,
+) -> usize {
+    if !cfg.auto_learn_enabled {
+        return 0;
+    }
+    let candidates = locate_and_extract_post_paste_diff(pasted_text, control_before, edited_text);
+    if candidates.is_empty() {
+        return 0;
+    }
+    merge_learned_suggestions(
+        &mut cfg.learned_suggestions,
+        &cfg.custom_dictionary,
+        &cfg.dismissed_suggestions,
+        &candidates,
+        source_app,
+        now_ms,
+    )
+}
+
+/// Pushes current `AppConfig.custom_dictionary` rules + vocabulary into live runtime engines.
+pub fn sync_dictionary_runtime(
+    cfg: &AppConfig,
+    processor: &PostProcessor,
+    transcriber: Option<&mut Transcriber>,
+) {
+    processor.update_options(cfg.to_post_process_options());
+    if let Some(t) = transcriber {
+        t.set_vocabulary_terms(crate::cleaner::extract_vocabulary_terms(
+            &cfg.custom_dictionary,
+        ));
+    }
 }
 
 /// Formatted trigger labels matching Studio's 4 hotkey slots.

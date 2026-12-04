@@ -400,6 +400,77 @@ fn test_history_card_unicode_stress() {
     assert!(card.get_copy_right() <= card.get_header_w() + 0.51);
 }
 
+#[test]
+fn test_history_card_inline_edit_preserves_resting_height_and_routes_callbacks() {
+    use i_slint_backend_testing::ElementHandle;
+    ensure_testing_backend();
+
+    let rest = HistoryCard::new().expect("HistoryCard must instantiate");
+    fill_card(&rest, 7, "Deploy to sato cluster.", false);
+
+    let card = HistoryCard::new().expect("HistoryCard must instantiate");
+    fill_card(&card, 7, "Deploy to sato cluster.", false);
+    card.set_hover_edit_preview(true);
+
+    // Revealing the hover Edit pill must never alter card height or shift Copy past the header edge.
+    approx(
+        card.get_content_h(),
+        rest.get_content_h(),
+        "hover-edit-preview keeps resting content-h",
+    );
+    approx(
+        card.get_copy_right(),
+        rest.get_copy_right(),
+        "hover-edit-preview keeps copy flush right",
+    );
+    assert!(card.get_copy_right() <= card.get_header_w() + 0.51);
+
+    let started = Arc::new(Mutex::new(None));
+    let s_c = Arc::clone(&started);
+    card.on_start_edit(move |id, txt| *s_c.lock().unwrap() = Some((id, txt.to_string())));
+
+    let saved = Arc::new(Mutex::new(None));
+    let sv_c = Arc::clone(&saved);
+    card.on_save_edit(move |id, txt| *sv_c.lock().unwrap() = Some((id, txt.to_string())));
+
+    let canceled = Arc::new(Mutex::new(0usize));
+    let cn_c = Arc::clone(&canceled);
+    card.on_cancel_edit(move || *cn_c.lock().unwrap() += 1);
+
+    card.invoke_begin_edit();
+    assert_eq!(
+        *started.lock().unwrap(),
+        Some((7, "Deploy to sato cluster.".to_string()))
+    );
+    assert_eq!(card.get_editing_text().as_str(), "Deploy to sato cluster.");
+
+    // Switching into editing mode hides the hover Edit button and exposes Cancel / Save & Learn.
+    card.set_editing_id(7);
+    card.set_editing_text("Deploy to Sotto cluster.".into());
+    assert_eq!(
+        ElementHandle::find_by_element_id(&card, "HistoryCard::edit-touch").count(),
+        0,
+        "edit button hidden while editing"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&card, "HistoryCard::cancel-edit-touch").count(),
+        1
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&card, "HistoryCard::save-edit-touch").count(),
+        1
+    );
+
+    card.invoke_save_edit(7, "Deploy to Sotto cluster.".into());
+    assert_eq!(
+        *saved.lock().unwrap(),
+        Some((7, "Deploy to Sotto cluster.".to_string()))
+    );
+
+    card.invoke_cancel_edit();
+    assert_eq!(*canceled.lock().unwrap(), 1);
+}
+
 // ============================================================================
 // Pill listening timer: must sit optically centered in its 20px row in every
 // listening variant (regression: the text rendered top-aligned, ~4px high).

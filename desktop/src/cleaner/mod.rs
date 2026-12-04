@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Sotto
 // Post-Processing Layer: Modular Execution Pipeline & Zero-Latency Local Sanitizer
 
+pub mod auto_learn;
 pub mod context;
 pub mod dictionary;
 pub mod formatter;
@@ -8,6 +9,12 @@ pub mod output_guard;
 pub mod pipeline;
 pub mod sanitizer;
 
+pub use auto_learn::{
+    builtin_auto_learn_eval_cases, dictionary_entry_key, evaluate_auto_learn_cases,
+    extract_correction_candidates, locate_and_extract_post_paste_diff, merge_learned_suggestions,
+    suggestion_id, AutoLearnEvalCase, AutoLearnEvalReport, CorrectionCandidate, CorrectionKind,
+    LearnedSuggestion, MAX_DISMISSED_SUGGESTIONS, MAX_LEARNED_SUGGESTIONS,
+};
 pub use context::{sanitize_window_title, AppWindowContext, ContextSubVenue};
 pub use dictionary::{
     extract_vocabulary_terms, DictionaryEngine, DictionaryEntry, BUILTIN_PHONETIC_VOCAB,

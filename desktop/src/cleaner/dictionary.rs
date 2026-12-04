@@ -182,7 +182,7 @@ static COMMON_ENGLISH_PROTECTED_WORDS: &[&str] = &[
     "workers", "working", "works", "world", "would", "write", "wrong", "year", "years", "your",
 ];
 
-fn canonical_alnum_lower(s: &str) -> String {
+pub(crate) fn canonical_alnum_lower(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
@@ -195,7 +195,7 @@ pub(crate) fn is_protected_common_word(lower_alnum: &str) -> bool {
         .is_ok()
 }
 
-fn phonetic_first_char(lower_alnum: &str) -> Option<char> {
+pub(crate) fn phonetic_first_char(lower_alnum: &str) -> Option<char> {
     let bytes = lower_alnum.as_bytes();
     match (bytes.first().copied(), bytes.get(1).copied()) {
         (Some(b'k'), Some(b'n')) => Some('n'),
@@ -211,7 +211,7 @@ fn phonetic_first_char(lower_alnum: &str) -> Option<char> {
     }
 }
 
-fn phonetic_encode(lower_alnum: &str) -> (String, String) {
+pub(crate) fn phonetic_encode(lower_alnum: &str) -> (String, String) {
     let bytes = lower_alnum.as_bytes();
     if bytes.is_empty() {
         return (String::new(), String::new());
@@ -302,7 +302,7 @@ fn phonetic_encode(lower_alnum: &str) -> (String, String) {
     (phonetic, skel)
 }
 
-fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
     if a.is_empty() {
         return b.len();
     }
@@ -350,6 +350,38 @@ impl VocabTarget {
             is_custom,
         })
     }
+}
+
+/// Returns true when guarded phonetic matching for canonical vocabulary term `to`
+/// already resolves `from` without needing an extra brittle replacement rule.
+pub(crate) fn vocab_target_would_match(from: &str, to: &str) -> bool {
+    let Some(target) = VocabTarget::new(to, true) else {
+        return false;
+    };
+    let spans = tokenize_word_spans(from);
+    if spans.is_empty() || spans.len() > 3 {
+        return false;
+    }
+    let mut cand_alnum = String::new();
+    let mut all_protected = true;
+    let mut has_space_join = false;
+    for (k, sp) in spans.iter().enumerate() {
+        if sp.touches_identifier {
+            return false;
+        }
+        if k > 0 {
+            match sp.gap_before {
+                GapKind::Whitespace => has_space_join = true,
+                GapKind::Hyphen => {}
+                GapKind::Start | GapKind::Separator => return false,
+            }
+        }
+        if !is_protected_common_word(&sp.lower_alnum) {
+            all_protected = false;
+        }
+        cand_alnum.push_str(&sp.lower_alnum);
+    }
+    score_vocab_candidate(&cand_alnum, all_protected, has_space_join, &target).is_some()
 }
 
 /// Extracts canonical vocabulary terms suitable for cloud ASR prompting and guarded phonetic repair.

@@ -3,12 +3,16 @@
 // Working Set RAM, Private Commit, and GPU VRAM across frozen WAV clips.
 
 use serde::{Deserialize, Serialize};
+use sotto_desktop::app_logic;
 use sotto_desktop::audio::filter::apply_digital_gain_f32;
 use sotto_desktop::audio::resample::float_to_pcm16;
 use sotto_desktop::audio::wav::encode_pcm16_to_wav;
 use sotto_desktop::cleaner::{
-    AppWindowContext, DictionaryEntry, PostProcessMode, PostProcessOptions, PostProcessor,
+    builtin_auto_learn_eval_cases, evaluate_auto_learn_cases,
+    locate_and_extract_post_paste_diff, AppWindowContext, DictionaryEntry, PostProcessMode,
+    PostProcessOptions, PostProcessor,
 };
+use sotto_desktop::config::AppConfig;
 use sotto_desktop::eval_fixtures::{synth_speech_mono, synthetic_fallback_clips};
 use sotto_desktop::router::hardware::detect_hardware_profile;
 use sotto_desktop::router::local_catalog::{
@@ -126,6 +130,8 @@ struct CliArgs {
     strict_api: bool,
     vocab_terms: Vec<String>,
     use_window_context: bool,
+    auto_learn_replay: bool,
+    auto_learn_eval: bool,
 }
 
 fn parse_backend(s: &str) -> Option<ExecutionBackend> {
@@ -175,6 +181,8 @@ fn parse_args() -> CliArgs {
         strict_api: false,
         vocab_terms: Vec::new(),
         use_window_context: true,
+        auto_learn_replay: false,
+        auto_learn_eval: false,
     };
 
     let mut i = 0;
@@ -258,6 +266,10 @@ fn parse_args() -> CliArgs {
             }
         } else if a == "--no-window-context" {
             out.use_window_context = false;
+        } else if a == "--auto-learn-replay" {
+            out.auto_learn_replay = true;
+        } else if a == "--auto-learn-eval" {
+            out.auto_learn_eval = true;
         }
         i += 1;
     }
@@ -485,7 +497,76 @@ fn main() -> Result<(), String> {
     // Never pollute user's %APPDATA%\Sotto\telemetry logs during offline eval runs.
     telemetry::init(false);
     let args = parse_args();
-    let write_wavs = !args.text_only && !args.baseline_only;
+    if args.auto_learn_eval {
+        let cases = builtin_auto_learn_eval_cases();
+        let report = evaluate_auto_learn_cases(&cases);
+        let case_details: Vec<serde_json::Value> = cases
+            .iter()
+            .map(|c| {
+                let got = locate_and_extract_post_paste_diff(
+                    c.pasted,
+                    c.control_before,
+                    c.control_after,
+                );
+                let got_json: Vec<serde_json::Value> = got
+                    .iter()
+                    .map(|g| {
+                        serde_json::json!({
+                            "kind": g.kind,
+                            "from": g.from,
+                            "to": g.to,
+                            "sample_misheard": g.sample_misheard,
+                        })
+                    })
+                    .collect();
+                let expected_json: Vec<serde_json::Value> = c
+                    .expected
+                    .iter()
+                    .map(|(k, f, t)| serde_json::json!({ "kind": k, "from": f, "to": t }))
+                    .collect();
+                serde_json::json!({
+                    "id": c.id,
+                    "expected": expected_json,
+                    "extracted": got_json,
+                })
+            })
+            .collect();
+        println!(
+            "\n=== AUTO-LEARN PRECISION EVAL ({}) ===\nCases: {} | TP={} FP={} FN={} | Precision={:.2}% | Recall={:.2}% | AdversarialRejection={:.2}%",
+            args.tag,
+            report.total_cases,
+            report.true_positives,
+            report.false_positives,
+            report.false_negatives,
+            report.precision_pct,
+            report.recall_pct,
+            report.adversarial_rejection_pct,
+        );
+        if let Some(out_path) = args.out_path {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let payload = serde_json::json!({
+                "tag": args.tag,
+                "total_cases": report.total_cases,
+                "true_positives": report.true_positives,
+                "false_positives": report.false_positives,
+                "false_negatives": report.false_negatives,
+                "precision_pct": report.precision_pct,
+                "recall_pct": report.recall_pct,
+                "adversarial_rejection_pct": report.adversarial_rejection_pct,
+                "cases": case_details,
+            });
+            fs::write(
+                &out_path,
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+
+    let write_wavs = !args.text_only && !args.baseline_only && !args.auto_learn_replay;
     let (mut clips, dataset_dir, cleanup_tmp_dir) =
         load_or_synthetic_dataset(&args.dataset, args.synthetic_smoke, write_wavs)?;
     if let Some(limit) = args.limit {
@@ -582,6 +663,272 @@ fn main() -> Result<(), String> {
     } else {
         (None, None)
     };
+
+    if args.auto_learn_replay {
+        let mut cfg = AppConfig::default();
+        let baseline_proc = PostProcessor::new(cfg.to_post_process_options());
+        let mut r1_raw_err = 0usize;
+        let mut r1_raw_words = 0usize;
+        let mut r1_clean_err = 0usize;
+        let mut r1_clean_words = 0usize;
+        let mut r1_exact_norm = 0usize;
+        let mut r1_exact_surface = 0usize;
+        let mut corrections_applied = 0usize;
+        let mut r1_outputs = Vec::with_capacity(clips.len());
+
+        for (idx, c) in clips.iter().enumerate() {
+            let app_name = c.target_app.as_deref().unwrap_or("Desktop");
+            let win_ctx = if args.use_window_context {
+                AppWindowContext::new(app_name, c.window_title.as_deref())
+            } else {
+                AppWindowContext::from_app(app_name)
+            };
+            let input_raw = if c.baseline_raw.is_empty() {
+                &c.reference_raw
+            } else {
+                &c.baseline_raw
+            };
+            let hyp = baseline_proc.process_local_with_window_context(
+                input_raw,
+                Some(&win_ctx),
+                Some(c.duration_ms),
+            );
+            let ref_c = normalize_semantic_tokens(&c.reference_clean);
+            let raw_c = normalize_semantic_tokens(input_raw);
+            let (er, nr) = word_errors(&ref_c, &raw_c);
+            r1_raw_err += er;
+            r1_raw_words += nr;
+            let hyp_c = normalize_semantic_tokens(&hyp);
+            let (ec, nc) = word_errors(&ref_c, &hyp_c);
+            r1_clean_err += ec;
+            r1_clean_words += nc;
+            if ec == 0 {
+                r1_exact_norm += 1;
+            }
+            if hyp.trim() == c.reference_clean.trim() {
+                r1_exact_surface += 1;
+            }
+            if hyp.trim() != c.reference_clean.trim() {
+                corrections_applied += app_logic::record_correction_diff(
+                    &mut cfg,
+                    &hyp,
+                    None,
+                    &c.reference_clean,
+                    app_name,
+                    1_700_000_000_000 + (idx as i64) * 1000,
+                );
+            }
+            r1_outputs.push(hyp);
+        }
+
+        let queued_ids: Vec<String> = cfg
+            .learned_suggestions
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        let mut accepted_rules = Vec::with_capacity(queued_ids.len());
+        let mut vocab_count = 0usize;
+        let mut replacement_count = 0usize;
+        for sid in queued_ids {
+            if let Some(entry) = app_logic::accept_learned_suggestion(&mut cfg, &sid) {
+                if entry.from.trim().is_empty() {
+                    vocab_count += 1;
+                } else {
+                    replacement_count += 1;
+                }
+                accepted_rules.push(serde_json::json!({
+                    "from": entry.from,
+                    "to": entry.to,
+                }));
+            }
+        }
+
+        let learned_proc = PostProcessor::new(cfg.to_post_process_options());
+        let mut transcriber = sotto_desktop::router::Transcriber::new(
+            "groq",
+            Some("gsk_eval_placeholder".to_string()),
+            None,
+            None,
+            None,
+        );
+        app_logic::sync_dictionary_runtime(&cfg, &learned_proc, Some(&mut transcriber));
+
+        let mut r2_clean_err = 0usize;
+        let mut r2_clean_words = 0usize;
+        let mut r2_exact_norm = 0usize;
+        let mut r2_exact_surface = 0usize;
+        let mut replay_clips = Vec::with_capacity(clips.len());
+
+        for (idx, c) in clips.iter().enumerate() {
+            let app_name = c.target_app.as_deref().unwrap_or("Desktop");
+            let win_ctx = if args.use_window_context {
+                AppWindowContext::new(app_name, c.window_title.as_deref())
+            } else {
+                AppWindowContext::from_app(app_name)
+            };
+            let input_raw = if c.baseline_raw.is_empty() {
+                &c.reference_raw
+            } else {
+                &c.baseline_raw
+            };
+            let hyp_after = learned_proc.process_local_with_window_context(
+                input_raw,
+                Some(&win_ctx),
+                Some(c.duration_ms),
+            );
+            let ref_c = normalize_semantic_tokens(&c.reference_clean);
+            let hyp_b_c = normalize_semantic_tokens(&r1_outputs[idx]);
+            let (eb, nb) = word_errors(&ref_c, &hyp_b_c);
+            let hyp_a_c = normalize_semantic_tokens(&hyp_after);
+            let (ea, na) = word_errors(&ref_c, &hyp_a_c);
+            r2_clean_err += ea;
+            r2_clean_words += na;
+            if ea == 0 {
+                r2_exact_norm += 1;
+            }
+            if hyp_after.trim() == c.reference_clean.trim() {
+                r2_exact_surface += 1;
+            }
+            replay_clips.push(serde_json::json!({
+                "id": c.id,
+                "before_clean": r1_outputs[idx],
+                "after_clean": hyp_after,
+                "reference_clean": c.reference_clean,
+                "wer_before_norm_pct": pct(eb, nb),
+                "wer_after_norm_pct": pct(ea, na),
+            }));
+        }
+
+        let holdout = [
+            (
+                "holdout_sotto_evals_status",
+                "um sato status report and e-valves metrics are ready",
+                "Sotto status report and evals metrics are ready.",
+            ),
+            (
+                "holdout_sotto_evals_release",
+                "Ship the sato desktop release before running e-valves",
+                "Ship the Sotto desktop release before running evals.",
+            ),
+            (
+                "holdout_sotto_evals_export",
+                "Export the sato telemetry and e-valves summary",
+                "Export the Sotto telemetry and evals summary.",
+            ),
+            (
+                "holdout_agc_gain_check",
+                "Check the ADC threshold on sato audio",
+                "Check the AGC threshold on Sotto audio.",
+            ),
+        ];
+        let mut h_before_err = 0usize;
+        let mut h_before_words = 0usize;
+        let mut h_after_err = 0usize;
+        let mut h_after_words = 0usize;
+        let mut h_before_exact = 0usize;
+        let mut h_after_exact = 0usize;
+        let mut holdout_rows = Vec::with_capacity(holdout.len());
+        let dev_ctx = AppWindowContext::from_app("Code.exe");
+        for (hid, raw, reference) in holdout {
+            let hb =
+                baseline_proc.process_local_with_window_context(raw, Some(&dev_ctx), Some(3200));
+            let ha =
+                learned_proc.process_local_with_window_context(raw, Some(&dev_ctx), Some(3200));
+            let rc = normalize_semantic_tokens(reference);
+            let hbc = normalize_semantic_tokens(&hb);
+            let hac = normalize_semantic_tokens(&ha);
+            let (eb, nb) = word_errors(&rc, &hbc);
+            let (ea, na) = word_errors(&rc, &hac);
+            h_before_err += eb;
+            h_before_words += nb;
+            h_after_err += ea;
+            h_after_words += na;
+            if eb == 0 {
+                h_before_exact += 1;
+            }
+            if ea == 0 {
+                h_after_exact += 1;
+            }
+            holdout_rows.push(serde_json::json!({
+                "id": hid,
+                "before_clean": hb,
+                "after_clean": ha,
+                "reference_clean": reference,
+                "wer_before_norm_pct": pct(eb, nb),
+                "wer_after_norm_pct": pct(ea, na),
+            }));
+        }
+
+        println!(
+            "\n=== STEP 3 AUTO-LEARN REPLAY ({}) ===\nCorpus ({} clips): Step2={:.2}% ({}/{}) exact_norm={}/{} surface={}/{} -> Step3={:.2}% ({}/{}) exact_norm={}/{} surface={}/{}\nLearned: {} entries (vocab={}, rule={}, raw_candidates={}) | Synced runtime vocab={:?}\nUnseen Holdout ({} clips): Step2={:.2}% ({}/{}) exact={}/{} -> Step3={:.2}% ({}/{}) exact={}/{}",
+            args.tag,
+            clips.len(),
+            pct(r1_clean_err, r1_clean_words),
+            r1_clean_err,
+            r1_clean_words,
+            r1_exact_norm,
+            clips.len(),
+            r1_exact_surface,
+            clips.len(),
+            pct(r2_clean_err, r2_clean_words),
+            r2_clean_err,
+            r2_clean_words,
+            r2_exact_norm,
+            clips.len(),
+            r2_exact_surface,
+            clips.len(),
+            accepted_rules.len(),
+            vocab_count,
+            replacement_count,
+            corrections_applied,
+            learned_proc.vocabulary_terms(),
+            holdout.len(),
+            pct(h_before_err, h_before_words),
+            h_before_err,
+            h_before_words,
+            h_before_exact,
+            holdout.len(),
+            pct(h_after_err, h_after_words),
+            h_after_err,
+            h_after_words,
+            h_after_exact,
+            holdout.len(),
+        );
+        if let Some(out_path) = args.out_path {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let report = serde_json::json!({
+                "tag": args.tag,
+                "clip_count": clips.len(),
+                "overall_wer_raw_norm_pct": pct(r1_raw_err, r1_raw_words),
+                "step2_wer_clean_norm_pct": pct(r1_clean_err, r1_clean_words),
+                "step2_exact_norm": r1_exact_norm,
+                "step2_exact_surface": r1_exact_surface,
+                "step3_wer_clean_norm_pct": pct(r2_clean_err, r2_clean_words),
+                "step3_exact_norm": r2_exact_norm,
+                "step3_exact_surface": r2_exact_surface,
+                "learned_entries_count": accepted_rules.len(),
+                "learned_vocab_count": vocab_count,
+                "learned_rule_count": replacement_count,
+                "learned_entries": accepted_rules,
+                "synced_vocab_terms": learned_proc.vocabulary_terms(),
+                "unseen_holdout_count": holdout.len(),
+                "unseen_holdout_step2_wer_pct": pct(h_before_err, h_before_words),
+                "unseen_holdout_step2_exact": h_before_exact,
+                "unseen_holdout_step3_wer_pct": pct(h_after_err, h_after_words),
+                "unseen_holdout_step3_exact": h_after_exact,
+                "clips": replay_clips,
+                "unseen_holdout": holdout_rows,
+            });
+            fs::write(
+                &out_path,
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
 
     if args.text_only {
         let rt = shared_runtime()?;

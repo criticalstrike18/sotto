@@ -4,7 +4,8 @@
 
 use sotto_desktop::{
     app_icon, app_logic, audio, config, db, hotkey, inject, media, router, startup, telemetry,
-    tray, ApiKeyItem, FloatingPillWindow, HistoryItem, LanguageItem, LocalModelItem, StudioWindow,
+    tray, ApiKeyItem, DictionaryEntryItem, FloatingPillWindow, HistoryItem, LanguageItem,
+    LearnedSuggestionItem, LocalModelItem, StudioWindow,
 };
 use sotto_desktop::db::{
     get_process_info_for_hwnd, get_window_context_for_hwnd, AsyncHistoryQueue, WindowContext,
@@ -46,6 +47,9 @@ const IPC_ADDR: &str = "127.0.0.1:49281";
 static LOCAL_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_PREWARM_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_SETUP_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static AUTO_LEARN_ENABLED: AtomicBool = AtomicBool::new(true);
+static OBSERVER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
 static GLOBAL_ENGINE_STATE: std::sync::OnceLock<Arc<AtomicU8>> = std::sync::OnceLock::new();
 static GLOBAL_TRAY_HANDLE: Mutex<Option<Arc<tray::SystemTray>>> = Mutex::new(None);
 static IPC_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -1606,11 +1610,120 @@ fn sync_provider_ui(
         s.set_post_process_llm_provider(cfg.post_process_llm_provider.clone().into());
         s.set_post_process_llm_model(cfg.post_process_llm_model.clone().into());
         s.set_post_process_style(cfg.post_process_style);
+        sync_dictionary_ui(&s, &cfg);
         cfg.transcription_language = effective_lang.clone();
         sync_local_ui_state(&s, &mut cfg, Some(transcriber), false);
         refresh_key_pool_ui(&s, db, Some(transcriber));
         sync_studio_dimensions(&s, false);
     });
+}
+
+fn sync_dictionary_ui(s: &StudioWindow, cfg: &config::AppConfig) {
+    s.set_auto_learn_enabled(cfg.auto_learn_enabled);
+    let dict_items: Vec<DictionaryEntryItem> = cfg
+        .custom_dictionary
+        .iter()
+        .map(|entry| {
+            let key = sotto_desktop::cleaner::dictionary_entry_key(entry);
+            let is_auto = cfg.learned_entry_keys.iter().any(|k| k == &key);
+            DictionaryEntryItem {
+                from: entry.from.clone().into(),
+                to: entry.to.clone().into(),
+                is_vocab: entry.is_vocabulary_term(),
+                is_auto,
+            }
+        })
+        .collect();
+    s.set_dictionary_entries(ModelRc::from(Rc::new(VecModel::from(dict_items))));
+
+    let sug_items: Vec<LearnedSuggestionItem> = cfg
+        .learned_suggestions
+        .iter()
+        .map(|sug| LearnedSuggestionItem {
+            id: sug.id.clone().into(),
+            from: sug.from.clone().into(),
+            to: sug.to.clone().into(),
+            sample_misheard: sug.sample_misheard.clone().into(),
+            is_vocab: sug.kind == sotto_desktop::cleaner::CorrectionKind::Vocabulary,
+            hits: sug.hits as i32,
+            source_app: sug.source_app.clone().into(),
+        })
+        .collect();
+    s.set_learned_suggestions(ModelRc::from(Rc::new(VecModel::from(sug_items))));
+}
+
+fn push_runtime_dictionary(cfg: &config::AppConfig) {
+    let mut tr_opt = SHARED_TRANSCRIBER
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Ok(pp_guard) = GLOBAL_POST_PROCESSOR.lock() {
+        if let Some(ref processor) = *pp_guard {
+            if let Some(ref mut tr) = tr_opt {
+                if let Ok(mut t) = tr.lock() {
+                    app_logic::sync_dictionary_runtime(cfg, processor, Some(&mut t));
+                    return;
+                }
+            }
+            app_logic::sync_dictionary_runtime(cfg, processor, None);
+            return;
+        }
+    }
+    if let Some(ref mut tr) = tr_opt {
+        if let Ok(mut t) = tr.lock() {
+            t.set_vocabulary_terms(sotto_desktop::cleaner::extract_vocabulary_terms(
+                &cfg.custom_dictionary,
+            ));
+        }
+    }
+}
+
+fn maybe_observe_post_paste_correction(
+    target_hwnd: isize,
+    cleaned_text: String,
+    app_name: String,
+) {
+    if !AUTO_LEARN_ENABLED.load(Ordering::Relaxed) || cleaned_text.trim().is_empty() {
+        return;
+    }
+    let watch_gen = OBSERVER_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let is_current: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || OBSERVER_GEN.load(Ordering::Relaxed) == watch_gen);
+
+    inject::spawn_post_paste_observer(
+        target_hwnd,
+        cleaned_text.clone(),
+        is_current,
+        move |baseline, edited| {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let _cfg_guard = CONFIG_FILE_LOCK.lock();
+            let mut cfg = config::AppConfig::load();
+            let changed = app_logic::record_correction_diff(
+                &mut cfg,
+                &cleaned_text,
+                baseline.as_deref(),
+                &edited,
+                &app_name,
+                now_ms,
+            );
+            if changed > 0 {
+                if let Err(e) = cfg.save() {
+                    eprintln!("[AutoLearn Error] Failed to persist suggestions: {}", e);
+                } else {
+                    println!(
+                        "[AutoLearn] Captured {} post-paste correction suggestion(s) from {}",
+                        changed, app_name
+                    );
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_studio(|s| {
+                        sync_dictionary_ui(s, &cfg);
+                        sync_studio_dimensions(s, true);
+                    });
+                });
+            }
+        },
+    );
 }
 
 static ACTIVE_CAPTURE_MODE: AtomicU8 = AtomicU8::new(1);
@@ -4739,6 +4852,184 @@ fn wire_studio_window(
         });
     });
 
+    // 11. Inline Dictation Edit & Auto-Learn Suggestion Capture
+    let s_weak_edit_start = s_weak.clone();
+    studio.on_start_edit_history(move |id, transcript| {
+        if let Some(s) = s_weak_edit_start.upgrade() {
+            s.set_editing_history_id(id);
+            s.set_editing_history_text(transcript);
+        }
+    });
+
+    let s_weak_edit_cancel = s_weak.clone();
+    studio.on_cancel_edit_history(move || {
+        if let Some(s) = s_weak_edit_cancel.upgrade() {
+            s.set_editing_history_id(-1);
+            s.set_editing_history_text(slint::SharedString::new());
+        }
+    });
+
+    let s_weak_edit_save = s_weak.clone();
+    let hq_edit_save = Arc::clone(history_queue);
+    studio.on_save_edit_history(move |id, new_text| {
+        let trimmed_new = new_text.trim().to_string();
+        if trimmed_new.is_empty() {
+            if let Some(s) = s_weak_edit_save.upgrade() {
+                s.set_editing_history_id(-1);
+                s.set_editing_history_text(slint::SharedString::new());
+            }
+            return;
+        }
+        let mut old_and_app: Option<(String, String)> = None;
+        STUDIO_HISTORY_CACHE.with(|cache| {
+            let mut items = cache.borrow_mut();
+            if let Some(entry) = items.iter_mut().find(|it| it.id == id) {
+                let prev = entry.transcript.to_string();
+                let app = entry.target_app.to_string();
+                if prev != trimmed_new {
+                    entry.transcript = trimmed_new.clone().into();
+                }
+                old_and_app = Some((prev, app));
+            }
+        });
+        STUDIO_HISTORY_GEN.fetch_add(1, Ordering::SeqCst);
+        let _ = hq_edit_save.db().update_transcript(id as i64, &trimmed_new);
+
+        let mut learned = 0usize;
+        if let Some((old_text, source_app)) = old_and_app.filter(|(o, _)| o != &trimmed_new) {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let _cfg_guard = CONFIG_FILE_LOCK.lock();
+            let mut cfg = config::AppConfig::load();
+            learned = app_logic::record_correction_diff(
+                &mut cfg,
+                &old_text,
+                None,
+                &trimmed_new,
+                &source_app,
+                now_ms,
+            );
+            if learned > 0 {
+                let _ = cfg.save();
+                if let Some(s) = s_weak_edit_save.upgrade() {
+                    sync_dictionary_ui(&s, &cfg);
+                }
+            }
+        }
+
+        if let Some(s) = s_weak_edit_save.upgrade() {
+            s.set_editing_history_id(-1);
+            s.set_editing_history_text(slint::SharedString::new());
+            sync_studio_dimensions(&s, true);
+            wake_scroll_driver();
+        }
+        println!(
+            "[Studio History] Updated record #{} ({} auto-learn suggestion(s))",
+            id, learned
+        );
+    });
+
+    // 12. Custom Dictionary & Auto-Learn Management Callbacks
+    let s_weak_al_toggle = s_weak.clone();
+    studio.on_toggle_auto_learn(move || {
+        let _cfg_guard = CONFIG_FILE_LOCK.lock();
+        let mut cfg = config::AppConfig::load();
+        cfg.auto_learn_enabled = !cfg.auto_learn_enabled;
+        AUTO_LEARN_ENABLED.store(cfg.auto_learn_enabled, Ordering::Relaxed);
+        let _ = cfg.save();
+        if let Some(s) = s_weak_al_toggle.upgrade() {
+            sync_dictionary_ui(&s, &cfg);
+            sync_studio_dimensions(&s, false);
+        }
+        println!("[AutoLearn] Enabled = {}", cfg.auto_learn_enabled);
+    });
+
+    let s_weak_dict_add = s_weak.clone();
+    studio.on_add_dictionary_entry(move |from, to| {
+        let _cfg_guard = CONFIG_FILE_LOCK.lock();
+        let mut cfg = config::AppConfig::load();
+        match app_logic::add_dictionary_entry(&mut cfg, from.as_str(), to.as_str(), false) {
+            Ok(inserted) => {
+                if inserted {
+                    if let Err(e) = cfg.save() {
+                        eprintln!("[Dictionary Error] Failed saving config: {}", e);
+                    }
+                    push_runtime_dictionary(&cfg);
+                }
+                if let Some(s) = s_weak_dict_add.upgrade() {
+                    s.set_dict_new_from(slint::SharedString::new());
+                    s.set_dict_new_to(slint::SharedString::new());
+                    s.set_dict_status_ok(true);
+                    s.set_dict_status(
+                        if inserted {
+                            "Added and synced to ASR/cleaner"
+                        } else {
+                            "Already in custom dictionary"
+                        }
+                        .into(),
+                    );
+                    sync_dictionary_ui(&s, &cfg);
+                    sync_studio_dimensions(&s, true);
+                    wake_scroll_driver();
+                }
+            }
+            Err(err_msg) => {
+                if let Some(s) = s_weak_dict_add.upgrade() {
+                    s.set_dict_status_ok(false);
+                    s.set_dict_status(err_msg.into());
+                }
+            }
+        }
+    });
+
+    let s_weak_dict_del = s_weak.clone();
+    studio.on_remove_dictionary_entry(move |from, to| {
+        let _cfg_guard = CONFIG_FILE_LOCK.lock();
+        let mut cfg = config::AppConfig::load();
+        if app_logic::remove_dictionary_entry(&mut cfg, from.as_str(), to.as_str()) {
+            let _ = cfg.save();
+            push_runtime_dictionary(&cfg);
+            if let Some(s) = s_weak_dict_del.upgrade() {
+                s.set_dict_status_ok(true);
+                s.set_dict_status("Entry removed".into());
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, true);
+                wake_scroll_driver();
+            }
+        }
+    });
+
+    let s_weak_sug_accept = s_weak.clone();
+    studio.on_accept_learned_suggestion(move |id| {
+        let _cfg_guard = CONFIG_FILE_LOCK.lock();
+        let mut cfg = config::AppConfig::load();
+        if let Some(entry) = app_logic::accept_learned_suggestion(&mut cfg, id.as_str()) {
+            let _ = cfg.save();
+            push_runtime_dictionary(&cfg);
+            if let Some(s) = s_weak_sug_accept.upgrade() {
+                s.set_dict_status_ok(true);
+                s.set_dict_status(format!("Learned \"{}\"", entry.to).into());
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, true);
+                wake_scroll_driver();
+            }
+            println!("[AutoLearn] Promoted suggestion: {} -> {}", entry.from, entry.to);
+        }
+    });
+
+    let s_weak_sug_dismiss = s_weak.clone();
+    studio.on_dismiss_learned_suggestion(move |id| {
+        let _cfg_guard = CONFIG_FILE_LOCK.lock();
+        let mut cfg = config::AppConfig::load();
+        if app_logic::dismiss_learned_suggestion(&mut cfg, id.as_str()) {
+            let _ = cfg.save();
+            if let Some(s) = s_weak_sug_dismiss.upgrade() {
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, true);
+                wake_scroll_driver();
+            }
+        }
+    });
+
 // (Issue R10 on_history_drag_scroll unified at scroller init)
 }
 
@@ -4802,6 +5093,12 @@ fn toggle_studio_window(
                 s.set_launch_on_startup(cfg.launch_on_startup);
             }
             s.set_purge_confirm_armed(false);
+            s.set_editing_history_id(-1);
+            s.set_editing_history_text(slint::SharedString::new());
+            {
+                let cfg = config::AppConfig::load();
+                sync_dictionary_ui(s, &cfg);
+            }
             sync_about_ui_from_ota(s);
             let _ = s.show();
             bring_studio_to_front(s);
@@ -5353,6 +5650,9 @@ fn dispatch_single_upload(
                                 eprintln!("[Inject Error] Failed to inject text: {}", e);
                                 e
                             });
+                        let inject_ok = inject_err.is_none();
+                        let app_for_learn = app_name.clone();
+                        let text_for_learn = cleaned_text.clone();
                         let inject_ms = inject_started.elapsed().as_millis() as u64;
                         trace.mark(
                             "inject_done",
@@ -5418,6 +5718,13 @@ fn dispatch_single_upload(
                                 }
                                 println!("[Pipeline] State -> 0: Idle (Ready)");
                             });
+                        }
+                        if inject_ok {
+                            maybe_observe_post_paste_correction(
+                                target_hwnd,
+                                text_for_learn,
+                                app_for_learn,
+                            );
                         }
                     }
                     Err(e) => {
@@ -5582,6 +5889,7 @@ fn start_dictation(
     }
 
     let my_gen = dictation_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    OBSERVER_GEN.fetch_add(1, Ordering::Relaxed);
 
     // 1. Capture current foreground window + lightweight sanitized title once before dictation starts
     #[cfg(target_os = "windows")]
@@ -6040,6 +6348,9 @@ fn spawn_long_form_resolution(
                 eprintln!("[Inject Error] Failed to inject long-form text: {}", e);
                 e
             });
+        let inject_ok = inject_err.is_none();
+        let app_for_learn = app_name.clone();
+        let text_for_learn = cleaned_text.clone();
         let inject_ms = inject_started.elapsed().as_millis() as u64;
 
         media::resume_after_dictation();
@@ -6104,6 +6415,9 @@ fn spawn_long_form_resolution(
                 }
                 println!("[Pipeline] State -> 0: Idle (LongForm ready)");
             });
+        }
+        if inject_ok {
+            maybe_observe_post_paste_correction(target_hwnd, text_for_learn, app_for_learn);
         }
     });
 }
@@ -6361,6 +6675,9 @@ fn retry_dictation(
                                 eprintln!("[Inject Error] Failed to inject retry text: {}", e);
                                 e
                             });
+                        let inject_ok = inject_err.is_none();
+                        let app_for_learn = app_name.clone();
+                        let text_for_learn = cleaned_text.clone();
                         let inject_ms = inject_started.elapsed().as_millis() as u64;
                         trace.mark(
                             "inject_done",
@@ -6426,6 +6743,13 @@ fn retry_dictation(
 // Studio preview isolated
                                 println!("[Pipeline] State -> 0: Idle (Ready)");
                             });
+                        }
+                        if inject_ok {
+                            maybe_observe_post_paste_correction(
+                                target_hwnd,
+                                text_for_learn,
+                                app_for_learn,
+                            );
                         }
                     }
                     Err((e, snapshot)) => {
@@ -7798,6 +8122,7 @@ fn load_or_create_ipc_token() -> String {
     let studio_visible = Arc::new(AtomicBool::new(false));
 
     // Persisted customization settings (loaded earlier for provider setup)
+    AUTO_LEARN_ENABLED.store(app_cfg.auto_learn_enabled, Ordering::Relaxed);
     let post_processor = Arc::new(sotto_desktop::cleaner::PostProcessor::new(app_cfg.to_post_process_options()));
     if let Ok(mut guard) = GLOBAL_POST_PROCESSOR.lock() {
         *guard = Some(Arc::clone(&post_processor));

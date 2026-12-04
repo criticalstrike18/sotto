@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Sotto
 // Persistent Configuration for Voice Pill Customization & Post-Processing Pipeline
 
-use crate::cleaner::{DictionaryEntry, PostProcessMode, PostProcessOptions};
+use crate::cleaner::{DictionaryEntry, LearnedSuggestion, PostProcessMode, PostProcessOptions};
 use crate::hotkey::TriggerBinding;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -210,6 +210,16 @@ pub struct AppConfig {
     // Automatic background OTA updates (respecting compiled channel + 5-minute deep idle apply)
     #[serde(default = "default_true")]
     pub auto_update_enabled: bool,
+
+    // On-demand Auto-Learn Dictionary & Suggestion Queue (zero idle background polling)
+    #[serde(default = "default_true")]
+    pub auto_learn_enabled: bool,
+    #[serde(default)]
+    pub learned_suggestions: Vec<LearnedSuggestion>,
+    #[serde(default)]
+    pub dismissed_suggestions: Vec<String>,
+    #[serde(default)]
+    pub learned_entry_keys: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -254,6 +264,10 @@ impl Default for AppConfig {
             post_process_style: 0,
             telemetry_enabled: default_telemetry_enabled(),
             auto_update_enabled: true,
+            auto_learn_enabled: true,
+            learned_suggestions: Vec::new(),
+            dismissed_suggestions: Vec::new(),
+            learned_entry_keys: Vec::new(),
         }
     }
 }
@@ -546,6 +560,53 @@ mod tests {
                 .join("share")
                 .join("Sotto")
         );
+    }
+
+    #[test]
+    fn auto_learn_settings_default_cleanly_for_legacy_configs() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("auto_learn_enabled");
+        object.remove("learned_suggestions");
+        object.remove("dismissed_suggestions");
+        object.remove("learned_entry_keys");
+
+        let cfg: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(cfg.auto_learn_enabled);
+        assert!(cfg.learned_suggestions.is_empty());
+        assert!(cfg.dismissed_suggestions.is_empty());
+        assert!(cfg.learned_entry_keys.is_empty());
+    }
+
+    #[test]
+    fn dictionary_and_learned_suggestions_round_trip() {
+        let mut cfg = AppConfig::default();
+        cfg.auto_learn_enabled = false;
+        cfg.custom_dictionary.push(DictionaryEntry {
+            from: String::new(),
+            to: "WhisprFlow".to_string(),
+        });
+        cfg.learned_entry_keys.push("=>whisprflow".to_string());
+        cfg.dismissed_suggestions.push("foo=>bar".to_string());
+        cfg.learned_suggestions.push(LearnedSuggestion {
+            id: "=>whisprflow".to_string(),
+            from: String::new(),
+            to: "WhisprFlow".to_string(),
+            sample_misheard: "whisper flow".to_string(),
+            kind: crate::cleaner::CorrectionKind::Vocabulary,
+            hits: 2,
+            source_app: "Slack.exe".to_string(),
+            last_seen_ms: 1_700_000_000_000,
+        });
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.auto_learn_enabled);
+        assert_eq!(decoded.custom_dictionary.len(), 1);
+        assert_eq!(decoded.learned_entry_keys, vec!["=>whisprflow"]);
+        assert_eq!(decoded.dismissed_suggestions, vec!["foo=>bar"]);
+        assert_eq!(decoded.learned_suggestions.len(), 1);
+        assert_eq!(decoded.learned_suggestions[0].hits, 2);
     }
 }
 

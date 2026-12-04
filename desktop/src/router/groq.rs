@@ -541,6 +541,7 @@ pub(crate) fn merge_vocab_and_session(
 
 /// Builds a Whisper prompt staying well inside its ~224-token budget while combining
 /// optional custom vocabulary biasing and any chunk-continuation tail.
+#[cfg(test)]
 pub(crate) fn build_whisper_prompt(
     base_prompt: &str,
     vocab_terms: &[String],

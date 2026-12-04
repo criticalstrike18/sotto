@@ -12,7 +12,10 @@ use i_slint_backend_testing::ElementHandle;
 use slint::platform::PointerEventButton;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use sotto_desktop::components::{HistoryCard, KeyField, ModelRow, ProviderCard, TabBar};
-use sotto_desktop::{ApiKeyItem, FloatingPillWindow, HistoryItem, LanguageItem, StudioWindow};
+use sotto_desktop::{
+    ApiKeyItem, DictionaryEntryItem, FloatingPillWindow, HistoryItem, LanguageItem,
+    LearnedSuggestionItem, StudioWindow,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -104,6 +107,14 @@ fn test_all_click_paths() {
 
     let studio_tabs: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
     let studio_copied: Rc<RefCell<Option<(i32, String)>>> = Rc::new(RefCell::new(None));
+    let card_edit_started: Rc<RefCell<Option<(i32, String)>>> = Rc::new(RefCell::new(None));
+    let edit_saved: Rc<RefCell<Option<(i32, String)>>> = Rc::new(RefCell::new(None));
+    let edit_canceled: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let sug_accepted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let sug_dismissed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let auto_learn_toggled: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let dict_added: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let dict_removed: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let prov_selected: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let lang_selected: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let key_added: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -137,6 +148,14 @@ fn test_all_click_paths() {
 
     let studio_tabs_c = Rc::clone(&studio_tabs);
     let studio_copied_c = Rc::clone(&studio_copied);
+    let card_edit_started_c = Rc::clone(&card_edit_started);
+    let edit_saved_c = Rc::clone(&edit_saved);
+    let edit_canceled_c = Rc::clone(&edit_canceled);
+    let sug_accepted_c = Rc::clone(&sug_accepted);
+    let sug_dismissed_c = Rc::clone(&sug_dismissed);
+    let auto_learn_toggled_c = Rc::clone(&auto_learn_toggled);
+    let dict_added_c = Rc::clone(&dict_added);
+    let dict_removed_c = Rc::clone(&dict_removed);
     let prov_selected_c = Rc::clone(&prov_selected);
     let lang_selected_c = Rc::clone(&lang_selected);
     let key_added_c = Rc::clone(&key_added);
@@ -188,6 +207,10 @@ fn test_all_click_paths() {
         let cc = Rc::clone(&copied_c);
         card.on_copy_item(move |id, text| *cc.borrow_mut() = (id, text.to_string()));
         click("HistoryCard::copy-touch", ElementHandle::find_by_element_id(&card, "HistoryCard::copy-touch").next()).await;
+        let es_c = Rc::clone(&card_edit_started_c);
+        card.on_start_edit(move |id, text| *es_c.borrow_mut() = Some((id, text.to_string())));
+        card.set_hover_edit_preview(true);
+        click("HistoryCard::edit-touch", ElementHandle::find_by_element_id(&card, "HistoryCard::edit-touch").next()).await;
 
         // Phase 4: KeyField reveal click.
         let key = KeyField::new().expect("KeyField must instantiate");
@@ -247,6 +270,54 @@ fn test_all_click_paths() {
         if live_copy_touches.len() >= 2 {
             live_copy_touches[1].single_click(PointerEventButton::Left).await;
         }
+
+        // Phase 6C: Live StudioWindow History inline Cancel / Save & Learn + Tab 0 Suggestion Banner clicks.
+        let esv_c = Rc::clone(&edit_saved_c);
+        studio.on_save_edit_history(move |id, text| *esv_c.borrow_mut() = Some((id, text.to_string())));
+        let ecn_c = Rc::clone(&edit_canceled_c);
+        studio.on_cancel_edit_history(move || *ecn_c.borrow_mut() += 1);
+        studio.set_editing_history_id(102);
+        studio.set_editing_history_text("Draft edit".into());
+        click(
+            "HistoryCard::cancel-edit-touch",
+            ElementHandle::find_by_element_id(&studio, "HistoryCard::cancel-edit-touch").next(),
+        )
+        .await;
+        studio.set_editing_history_id(102);
+        studio.set_editing_history_text("Edited second item".into());
+        click(
+            "HistoryCard::save-edit-touch",
+            ElementHandle::find_by_element_id(&studio, "HistoryCard::save-edit-touch").next(),
+        )
+        .await;
+        studio.set_editing_history_id(-1);
+
+        let sa_c = Rc::clone(&sug_accepted_c);
+        studio.on_accept_learned_suggestion(move |id| sa_c.borrow_mut().push(id.to_string()));
+        let sd_c = Rc::clone(&sug_dismissed_c);
+        studio.on_dismiss_learned_suggestion(move |id| sd_c.borrow_mut().push(id.to_string()));
+        studio.set_learned_suggestions(ModelRc::from(Rc::new(VecModel::from(vec![
+            LearnedSuggestionItem {
+                id: "=>sotto".into(),
+                from: "".into(),
+                to: "Sotto".into(),
+                sample_misheard: "sato".into(),
+                is_vocab: true,
+                hits: 1,
+                source_app: "Code.exe".into(),
+            },
+        ]))));
+        click(
+            "StudioWindow::banner-accept-touch",
+            ElementHandle::find_by_element_id(&studio, "StudioWindow::banner-accept-touch").next(),
+        )
+        .await;
+        click(
+            "StudioWindow::banner-dismiss-touch",
+            ElementHandle::find_by_element_id(&studio, "StudioWindow::banner-dismiss-touch").next(),
+        )
+        .await;
+        studio.set_learned_suggestions(ModelRc::default());
 
         // Phase 7: StudioWindow live TabBar switches tabs cleanly.
         let st_c = Rc::clone(&studio_tabs_c);
@@ -326,6 +397,44 @@ fn test_all_click_paths() {
         click_providers(&studio, "StudioWindow::c1-touch").await;
         click_providers(&studio, "StudioWindow::c2-touch").await;
         cards[2].single_click(PointerEventButton::Left).await;
+
+        // Phase 8C: Custom Dictionary & On-Demand Auto-Learn management clicks (Tab 1 below fold).
+        let al_c = Rc::clone(&auto_learn_toggled_c);
+        studio.on_toggle_auto_learn(move || *al_c.borrow_mut() += 1);
+        let da_c = Rc::clone(&dict_added_c);
+        studio.on_add_dictionary_entry(move |from, to| da_c.borrow_mut().push((from.to_string(), to.to_string())));
+        let dr_c = Rc::clone(&dict_removed_c);
+        studio.on_remove_dictionary_entry(move |from, to| dr_c.borrow_mut().push((from.to_string(), to.to_string())));
+        studio.set_learned_suggestions(ModelRc::from(Rc::new(VecModel::from(vec![
+            LearnedSuggestionItem {
+                id: "cube control=>kubectl".into(),
+                from: "cube control".into(),
+                to: "kubectl".into(),
+                sample_misheard: "cube control".into(),
+                is_vocab: false,
+                hits: 2,
+                source_app: "Code.exe".into(),
+            },
+        ]))));
+        studio.set_dictionary_entries(ModelRc::from(Rc::new(VecModel::from(vec![
+            DictionaryEntryItem {
+                from: "".into(),
+                to: "Sotto".into(),
+                is_vocab: true,
+                is_auto: true,
+            },
+        ]))));
+        studio.set_dict_new_from("whisper flow".into());
+        studio.set_dict_new_to("WhisprFlow".into());
+        click_providers(&studio, "StudioWindow::auto_learn_touch").await;
+        click_providers(&studio, "StudioWindow::accept_sug_touch").await;
+        click_providers(&studio, "StudioWindow::dismiss_sug_touch").await;
+        click_providers(&studio, "StudioWindow::dict_add_touch").await;
+        click_providers(&studio, "StudioWindow::dict_del_touch").await;
+        studio.set_learned_suggestions(ModelRc::default());
+        studio.set_dictionary_entries(ModelRc::default());
+        studio.set_dict_new_from("".into());
+        studio.set_dict_new_to("".into());
 
         // Phase 9: StudioWindow Customization tab interactions (triggers, toggles, hotkey slot actions, save, stage preview pill).
         studio.set_active_tab(2);
@@ -411,6 +520,38 @@ fn test_all_click_paths() {
         *studio_copied.borrow(),
         Some((102, "Second virtualized item".to_string())),
         "live virtualized HistoryCard copy click must forward exact (id, transcript)"
+    );
+    assert_eq!(
+        *card_edit_started.borrow(),
+        Some((42, "Copy me please.".to_string())),
+        "HistoryCard Edit click must forward exact (id, transcript)"
+    );
+    assert_eq!(*edit_canceled.borrow(), 1, "HistoryCard Cancel click must fire cancel_edit_history");
+    assert_eq!(
+        *edit_saved.borrow(),
+        Some((102, "Edited second item".to_string())),
+        "HistoryCard Save & Learn click must forward exact (id, edited_text)"
+    );
+    assert_eq!(
+        *sug_accepted.borrow(),
+        vec!["=>sotto".to_string(), "cube control=>kubectl".to_string()],
+        "banner + Providers suggestion Accept clicks must route suggestion ids"
+    );
+    assert_eq!(
+        *sug_dismissed.borrow(),
+        vec!["=>sotto".to_string(), "cube control=>kubectl".to_string()],
+        "banner + Providers suggestion Dismiss clicks must route suggestion ids"
+    );
+    assert_eq!(*auto_learn_toggled.borrow(), 1, "Auto-Learn switch must fire toggle_auto_learn");
+    assert_eq!(
+        *dict_added.borrow(),
+        vec![("whisper flow".to_string(), "WhisprFlow".to_string())],
+        "Add dictionary entry click must pass (from, to)"
+    );
+    assert_eq!(
+        *dict_removed.borrow(),
+        vec![("".to_string(), "Sotto".to_string())],
+        "Remove dictionary entry click must pass (from, to)"
     );
     assert_eq!(
         *prov_selected.borrow(),

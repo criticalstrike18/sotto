@@ -14,8 +14,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow,
-    SW_RESTORE,
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, GUITHREADINFO, SMTO_ABORTIFHUNG,
+    SW_RESTORE, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 
 #[link(name = "user32")]
@@ -282,6 +283,134 @@ pub fn inject_text_with_target(text: &str, target_hwnd: isize) -> Result<(), Str
 /// High-performance text injection into the active focused window.
 pub fn inject_text(text: &str) -> Result<(), String> {
     inject_text_with_target(text, 0)
+}
+
+/// Reads the current text buffer from a focused classic Win32 text control (`Edit`,
+/// `RichEdit`, `Scintilla`) using `SendMessageTimeoutW` without enabling heavyweight
+/// Chromium/UIA accessibility trees. Returns `None` for Chromium/Electron/terminals/
+/// elevated windows or buffers larger than 16 KB.
+fn read_focused_edit_control_snapshot(target_hwnd: isize) -> Option<(isize, String)> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return None;
+        }
+        if target_hwnd != 0 && (fg as isize) != target_hwnd {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(fg, &mut pid);
+        if tid == 0 {
+            return None;
+        }
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gti) == 0 || gti.hwndFocus.is_null() {
+            return None;
+        }
+        let focus_hwnd = gti.hwndFocus;
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(focus_hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if class_len <= 0 {
+            return None;
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if !super::is_supported_win32_edit_class(&class_name) {
+            return None;
+        }
+
+        let mut text_len: usize = 0;
+        if SendMessageTimeoutW(
+            focus_hwnd,
+            WM_GETTEXTLENGTH,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            60,
+            &mut text_len,
+        ) == 0
+            || text_len == 0
+            || text_len > 16_384
+        {
+            return None;
+        }
+
+        let mut buf = vec![0u16; text_len + 1];
+        let mut copied: usize = 0;
+        if SendMessageTimeoutW(
+            focus_hwnd,
+            WM_GETTEXT,
+            buf.len(),
+            buf.as_mut_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            80,
+            &mut copied,
+        ) == 0
+            || copied == 0
+        {
+            return None;
+        }
+        let end = copied.min(buf.len().saturating_sub(1));
+        Some((focus_hwnd as isize, String::from_utf16_lossy(&buf[..end])))
+    }
+}
+
+/// Observes a just-pasted Win32 text control for up to ~12s on a one-shot bounded
+/// thread **only** if a classic editable control echoed the pasted text right after paste.
+/// Chromium/Electron/terminal targets exit in `<0.1ms` with zero threads and zero idle RAM.
+pub fn spawn_post_paste_observer<F>(
+    target_hwnd: isize,
+    pasted_text: String,
+    is_current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    on_edit: F,
+) where
+    F: FnOnce(Option<String>, String) + Send + 'static,
+{
+    let needle = pasted_text.trim().to_string();
+    if needle.is_empty() || !is_current() {
+        return;
+    }
+    let Some((anchor_focus_hwnd, baseline)) = read_focused_edit_control_snapshot(target_hwnd)
+    else {
+        return;
+    };
+    if !baseline.contains(&needle) {
+        return;
+    }
+
+    let _ = thread::Builder::new()
+        .name("sotto-auto-learn-watch".to_string())
+        .spawn(move || {
+            let mut last_edited: Option<String> = None;
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(1200));
+                if !is_current() {
+                    return;
+                }
+                match read_focused_edit_control_snapshot(target_hwnd) {
+                    Some((cur_focus, latest)) if cur_focus == anchor_focus_hwnd => {
+                        if latest != baseline {
+                            if last_edited.as_deref() == Some(latest.as_str()) {
+                                on_edit(Some(baseline), latest);
+                                return;
+                            }
+                            last_edited = Some(latest);
+                        }
+                    }
+                    _ => {
+                        if let Some(edited) = last_edited {
+                            on_edit(Some(baseline), edited);
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Some(edited) = last_edited {
+                on_edit(Some(baseline), edited);
+            }
+        });
 }
 
 unsafe fn set_clipboard_dword(format: u32, val: u32) {
@@ -827,6 +956,16 @@ mod tests {
             unsafe { CloseClipboard(); }
             assert_eq!(final_content, user_copy, "Restoration must abort when sequence number changes");
         }
+    }
+
+    #[test]
+    fn test_win32_edit_class_whitelist_skips_chromium_and_allows_native_controls() {
+        assert!(crate::inject::is_supported_win32_edit_class("Edit"));
+        assert!(crate::inject::is_supported_win32_edit_class("RICHEDIT50W"));
+        assert!(crate::inject::is_supported_win32_edit_class("Scintilla"));
+        assert!(!crate::inject::is_supported_win32_edit_class("Chrome_RenderWidgetHostHWND"));
+        assert!(!crate::inject::is_supported_win32_edit_class("ConsoleWindowClass"));
+        assert!(!crate::inject::is_supported_win32_edit_class(""));
     }
 
     #[test]

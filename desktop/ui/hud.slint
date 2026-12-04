@@ -2,7 +2,10 @@
 // Desktop Floating Pill & Studio Suite Slint UI
 
 import { Button, ScrollView, ListView, LineEdit } from "std-widgets.slint";
-import { HistoryItem, LanguageItem, ApiKeyItem, LocalModelItem } from "components/types.slint";
+import {
+    HistoryItem, LanguageItem, ApiKeyItem, LocalModelItem,
+    DictionaryEntryItem, LearnedSuggestionItem
+} from "components/types.slint";
 import { KeyPoolManager } from "components/key_pool_manager.slint";
 import { StatChip } from "components/stat_chip.slint";
 import { SectionHeader } from "components/section_header.slint";
@@ -684,7 +687,7 @@ export component StudioWindow inherits Window {
     in-out property <float> history-scroll-progress: 0.0;
     in-out property <bool> history-is-scrolling: false;
     in-out property <bool> history-can-scroll: false;
-    out property <length> history-viewport-height: Math.max(100px, self.height - 156px);
+    out property <length> history-viewport-height: Math.max(100px, self.height - 156px - (root.learned-suggestions.length > 0 ? 56px : 0px));
     out property <length> providers-viewport-height: Math.max(100px, self.height - 100px);
     out property <length> custom-viewport-height: Math.max(100px, self.height - 100px);
     out property <length> about-viewport-height: Math.max(100px, self.height - 100px);
@@ -795,6 +798,26 @@ export component StudioWindow inherits Window {
     callback set-post-process-provider(string);
     callback set-post-process-model(string);
     callback set-post-process-style(int);
+
+    // Inline History Edit & Auto-Learn Dictionary State
+    in-out property <int> editing-history-id: -1;
+    in-out property <string> editing-history-text: "";
+    callback start-edit-history(int, string);
+    callback save-edit-history(int, string);
+    callback cancel-edit-history();
+
+    in-out property <bool> auto-learn-enabled: true;
+    in-out property <[DictionaryEntryItem]> dictionary-entries: [];
+    in-out property <[LearnedSuggestionItem]> learned-suggestions: [];
+    in-out property <string> dict-new-from: "";
+    in-out property <string> dict-new-to: "";
+    in-out property <string> dict-status: "";
+    in-out property <bool> dict-status-ok: true;
+    callback toggle-auto-learn();
+    callback add-dictionary-entry(string, string);
+    callback remove-dictionary-entry(string, string);
+    callback accept-learned-suggestion(string);
+    callback dismiss-learned-suggestion(string);
 
     // Tab 1 smooth scrolling
     in-out property <length> providers-viewport-y: 0px;
@@ -1098,6 +1121,119 @@ export component StudioWindow inherits Window {
                 }
             }
 
+            // Conditional Auto-Learn Suggestion Bar (0px when empty -> zero layout shift)
+            if root.learned-suggestions.length > 0 : suggestion-banner := Rectangle {
+                background: Theme.selected-bg;
+                border-radius: Theme.radius-lg;
+                border-width: 1px;
+                border-color: Theme.accent;
+                height: 44px;
+
+                HorizontalLayout {
+                    padding-left: Theme.space-16;
+                    padding-right: Theme.space-16;
+                    spacing: Theme.space-12;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        alignment: start;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 22px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.chrome-bg;
+                                border-width: 1px;
+                                border-color: Theme.accent-deep;
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-8;
+                                    padding-right: Theme.space-8;
+                                    alignment: center;
+                                    Text {
+                                        text: root.learned-suggestions[0].is-vocab ? "LEARN VOCAB" : "LEARN RULE";
+                                        font-size: Theme.type-eyebrow.size;
+                                        font-weight: 700;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.accent;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.learned-suggestions[0].is-vocab
+                                ? ("\"" + root.learned-suggestions[0].to + "\"" + (root.learned-suggestions[0].sample-misheard != "" ? ("  (fixed \"" + root.learned-suggestions[0].sample-misheard + "\")") : ""))
+                                : ("\"" + root.learned-suggestions[0].from + "\" → \"" + root.learned-suggestions[0].to + "\"");
+                            font-size: Theme.type-label.size;
+                            font-weight: 600;
+                            color: Theme.ink-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        alignment: end;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 132px;
+                                height: 26px;
+                                border-radius: Theme.radius-md;
+                                background: banner-accept-touch.pressed ? Theme.action-pressed : (banner-accept-touch.has-hover ? Theme.accent-deep : Theme.action-bg);
+
+                                Text {
+                                    text: "+ Add to Dictionary";
+                                    font-size: Theme.type-label.size;
+                                    font-weight: 600;
+                                    color: Theme.white;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                banner-accept-touch := TouchArea {
+                                    clicked => {
+                                        root.accept-learned-suggestion(root.learned-suggestions[0].id);
+                                    }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 64px;
+                                height: 26px;
+                                border-radius: Theme.radius-md;
+                                background: banner-dismiss-touch.has-hover ? Theme.line : Theme.chrome-bg;
+                                border-width: 1px;
+                                border-color: Theme.line;
+
+                                Text {
+                                    text: "Dismiss";
+                                    font-size: Theme.type-label.size;
+                                    font-weight: 500;
+                                    color: Theme.ink-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                banner-dismiss-touch := TouchArea {
+                                    clicked => {
+                                        root.dismiss-learned-suggestion(root.learned-suggestions[0].id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // =================================================================
             // HISTORY VAULT CONTAINER (Always alive to prevent DOM reconstruction - R14)
             // =================================================================
@@ -1138,8 +1274,19 @@ export component StudioWindow inherits Window {
                             rec-app-icon: entry.app-icon;
                             rec-has-icon: entry.has-icon;
                             copied-id: root.copied-item-id;
+                            editing-id: root.editing-history-id;
+                            editing-text <=> root.editing-history-text;
                             copy-item(id, text) => {
                                 root.copy-history-item(id, text);
+                            }
+                            start-edit(id, text) => {
+                                root.start-edit-history(id, text);
+                            }
+                            save-edit(id, text) => {
+                                root.save-edit-history(id, text);
+                            }
+                            cancel-edit => {
+                                root.cancel-edit-history();
                             }
                         }
 
@@ -2691,6 +2838,433 @@ export component StudioWindow inherits Window {
                         font-size: Theme.type-label.size;
                         color: root.provider-status-ok ? Theme.success : Theme.error-soft;
                         wrap: word-wrap;
+                    }
+
+                    // =================================================================
+                    // CUSTOM DICTIONARY & ON-DEMAND AUTO-LEARN (Below fold -> zero golden shift)
+                    // =================================================================
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            SectionHeader {
+                                title: "CUSTOM DICTIONARY & AUTO-LEARN";
+                                subtitle: "Bias ASR prompts & local phonetic repair, and capture corrections made after paste or in Dictations.";
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            InfoTooltip {
+                                align-right: true;
+                                tip: "Leave Misheard blank to add a Vocabulary term (used for both cloud ASR prompts and guarded phonetic repair). Auto-learn observes edits inside Dictations or classic Win32 fields without idle polling.";
+                            }
+                        }
+                    }
+
+                    dictionary_card := Rectangle {
+                        background: Theme.card-bg;
+                        border-radius: Theme.radius-lg;
+                        border-width: 1px;
+                        border-color: Theme.line;
+
+                        VerticalLayout {
+                            padding: Theme.space-24;
+                            spacing: Theme.space-16;
+
+                            // Auto-Learn toggle row
+                            StudioPreferenceRow {
+                                title: "Auto-Learn from Corrections";
+                                description: "Suggests vocabulary or rules when you fix a transcript in Dictations or editable Win32 fields";
+                                row-hovered: auto_learn_touch.has-hover;
+
+                                auto_learn_switch := SottoSwitch {
+                                    checked: root.auto-learn-enabled;
+                                    external-touch: true;
+                                    controlled: true;
+                                    hovered: auto_learn_touch.has-hover;
+                                    toggled => {
+                                        root.toggle-auto-learn();
+                                    }
+
+                                    auto_learn_touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.toggle-auto-learn();
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Pending suggestions queue
+                            if root.learned-suggestions.length > 0 : VerticalLayout {
+                                spacing: Theme.space-8;
+
+                                Rectangle { height: 1px; background: Theme.line; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: "PENDING AUTO-LEARN SUGGESTIONS";
+                                        font-size: Theme.type-eyebrow.size;
+                                        font-weight: 700;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.ink-secondary;
+                                        letter-spacing: 0.5px;
+                                    }
+                                    Text {
+                                        text: root.learned-suggestions.length + " pending";
+                                        font-size: Theme.type-caption.size;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.accent;
+                                    }
+                                }
+
+                                for sug in root.learned-suggestions : Rectangle {
+                                    height: 38px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.selected-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-deep;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-12;
+                                        padding-right: Theme.space-8;
+                                        spacing: Theme.space-8;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+                                            alignment: start;
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: Theme.chrome-bg;
+                                                    border-width: 1px;
+                                                    border-color: Theme.accent;
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-6;
+                                                        padding-right: Theme.space-6;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: sug.is-vocab ? "VOCAB" : "RULE";
+                                                            font-size: Theme.type-meta.size;
+                                                            font-weight: 700;
+                                                            font-family: Theme.font-mono;
+                                                            color: Theme.accent;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: sug.is-vocab ? sug.to : (sug.from + " → " + sug.to);
+                                                font-size: Theme.type-body.size;
+                                                font-weight: 600;
+                                                color: Theme.ink-primary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if sug.sample-misheard != "" && sug.is-vocab : Text {
+                                                text: "(from \"" + sug.sample-misheard + "\")";
+                                                font-size: Theme.type-caption.size;
+                                                color: Theme.ink-muted;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: sug.hits + "x";
+                                                font-size: Theme.type-meta.size;
+                                                font-family: Theme.font-mono;
+                                                color: Theme.ink-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-6;
+                                            alignment: end;
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 64px;
+                                                    height: 26px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: accept_sug_touch.pressed ? Theme.action-pressed : (accept_sug_touch.has-hover ? Theme.accent-deep : Theme.action-bg);
+                                                    Text {
+                                                        text: "Keep";
+                                                        font-size: Theme.type-label.size;
+                                                        font-weight: 600;
+                                                        color: Theme.white;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    accept_sug_touch := TouchArea {
+                                                        clicked => {
+                                                            root.accept-learned-suggestion(sug.id);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 28px;
+                                                    height: 26px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: dismiss_sug_touch.has-hover ? Theme.danger-hover : Theme.chrome-bg;
+                                                    border-width: 1px;
+                                                    border-color: dismiss_sug_touch.has-hover ? Theme.danger : Theme.line;
+                                                    Text {
+                                                        text: "✕";
+                                                        font-size: Theme.type-label.size;
+                                                        color: dismiss_sug_touch.has-hover ? Theme.danger : Theme.ink-muted;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    dismiss_sug_touch := TouchArea {
+                                                        clicked => {
+                                                            root.dismiss-learned-suggestion(sug.id);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.line; }
+
+                            // Manual Add Form Row
+                            HorizontalLayout {
+                                spacing: Theme.space-8;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.input-bg;
+                                    border-width: 1px;
+                                    border-color: dict_from_in.has-focus ? Theme.accent : Theme.line;
+
+                                    if root.dict-new-from == "" : Text {
+                                        x: Theme.space-12;
+                                        width: parent.width - Theme.space-24;
+                                        height: 100%;
+                                        text: "Misheard (optional)";
+                                        font-size: Theme.type-body.size;
+                                        color: Theme.ink-muted;
+                                        vertical-alignment: center;
+                                    }
+
+                                    dict_from_in := TextInput {
+                                        x: Theme.space-12;
+                                        width: parent.width - Theme.space-24;
+                                        height: 100%;
+                                        text <=> root.dict-new-from;
+                                        font-size: Theme.type-body.size;
+                                        color: Theme.ink-primary;
+                                        selection-background-color: Theme.accent;
+                                        selection-foreground-color: Theme.white;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                    }
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 2;
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.input-bg;
+                                    border-width: 1px;
+                                    border-color: dict_to_in.has-focus ? Theme.accent : Theme.line;
+
+                                    if root.dict-new-to == "" : Text {
+                                        x: Theme.space-12;
+                                        width: parent.width - Theme.space-24;
+                                        height: 100%;
+                                        text: "Correct word / term (e.g. Sotto, TensorRT)";
+                                        font-size: Theme.type-body.size;
+                                        color: Theme.ink-muted;
+                                        vertical-alignment: center;
+                                    }
+
+                                    dict_to_in := TextInput {
+                                        x: Theme.space-12;
+                                        width: parent.width - Theme.space-24;
+                                        height: 100%;
+                                        text <=> root.dict-new-to;
+                                        font-size: Theme.type-body.size;
+                                        color: Theme.ink-primary;
+                                        selection-background-color: Theme.accent;
+                                        selection-foreground-color: Theme.white;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        accepted => {
+                                            if (root.dict-new-to != "") {
+                                                root.add-dictionary-entry(root.dict-new-from, root.dict-new-to);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 96px;
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: root.dict-new-to != ""
+                                        ? (dict_add_touch.pressed ? Theme.action-pressed : (dict_add_touch.has-hover ? Theme.accent-deep : Theme.action-bg))
+                                        : Theme.chrome-bg;
+                                    border-width: 1px;
+                                    border-color: root.dict-new-to != "" ? Theme.accent : Theme.line;
+
+                                    Text {
+                                        text: "+ Add";
+                                        font-size: Theme.type-label.size;
+                                        font-weight: 600;
+                                        color: root.dict-new-to != "" ? Theme.white : Theme.ink-muted;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    dict_add_touch := TouchArea {
+                                        enabled: root.dict-new-to != "";
+                                        clicked => {
+                                            root.add-dictionary-entry(root.dict-new-from, root.dict-new-to);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.dict-status != "" : Text {
+                                text: root.dict-status;
+                                font-size: Theme.type-caption.size;
+                                color: root.dict-status-ok ? Theme.success : Theme.error-soft;
+                                wrap: word-wrap;
+                            }
+
+                            // Saved entries list
+                            if root.dictionary-entries.length > 0 : VerticalLayout {
+                                spacing: Theme.space-8;
+
+                                Text {
+                                    text: "SAVED TERMS & RULES (" + root.dictionary-entries.length + ")";
+                                    font-size: Theme.type-eyebrow.size;
+                                    font-weight: 700;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.ink-secondary;
+                                    letter-spacing: 0.5px;
+                                }
+
+                                for entry in root.dictionary-entries : Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.chrome-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-12;
+                                        padding-right: Theme.space-8;
+                                        spacing: Theme.space-8;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+                                            alignment: start;
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: entry.is-vocab ? Theme.selected-bg : Theme.sunken-bg;
+                                                    border-width: 1px;
+                                                    border-color: entry.is-vocab ? Theme.accent-deep : Theme.line;
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-6;
+                                                        padding-right: Theme.space-6;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: entry.is-vocab ? "VOCAB" : "RULE";
+                                                            font-size: Theme.type-meta.size;
+                                                            font-weight: 600;
+                                                            font-family: Theme.font-mono;
+                                                            color: entry.is-vocab ? Theme.accent : Theme.ink-secondary;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if entry.is-auto : VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: Theme.rec-idle-bg;
+                                                    border-width: 1px;
+                                                    border-color: Theme.success-dim;
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-6;
+                                                        padding-right: Theme.space-6;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: "AUTO";
+                                                            font-size: Theme.type-meta.size;
+                                                            font-weight: 600;
+                                                            font-family: Theme.font-mono;
+                                                            color: Theme.success;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: entry.is-vocab ? entry.to : (entry.from + " → " + entry.to);
+                                                font-size: Theme.type-body.size;
+                                                color: Theme.ink-primary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 28px;
+                                                height: 28px;
+                                                border-radius: Theme.radius-sm;
+                                                background: dict_del_touch.has-hover ? Theme.danger-hover : transparent;
+                                                border-width: dict_del_touch.has-hover ? 1px : 0px;
+                                                border-color: Theme.danger;
+
+                                                Image {
+                                                    source: @image-url("../assets/icons/trash.svg");
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    colorize: dict_del_touch.has-hover ? Theme.danger : Theme.ink-muted;
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
+                                                }
+
+                                                dict_del_touch := TouchArea {
+                                                    clicked => {
+                                                        root.remove-dictionary-entry(entry.from, entry.to);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

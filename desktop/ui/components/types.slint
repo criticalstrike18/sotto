@@ -47,3 +47,20 @@ export struct LocalModelItem {
     fp32-downloaded: bool,
     fp32-selected: bool,
 }
+
+export struct DictionaryEntryItem {
+    from: string,
+    to: string,
+    is-vocab: bool,
+    is-auto: bool,
+}
+
+export struct LearnedSuggestionItem {
+    id: string,
+    from: string,
+    to: string,
+    sample-misheard: string,
+    is-vocab: bool,
+    hits: int,
+    source-app: string,
+}

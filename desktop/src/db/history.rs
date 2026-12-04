@@ -233,6 +233,16 @@ impl HistoryDb {
         Ok(rows > 0)
     }
 
+    /// Updates a specific history record's transcript text after user inline edit.
+    pub fn update_transcript(&self, id: i64, transcript: &str) -> SqlResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE dictation_history SET transcript = ?1 WHERE id = ?2;",
+            params![transcript, id],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Clears the entire dictation history
     pub fn clear_all(&self) -> SqlResult<()> {
         {
@@ -585,5 +595,30 @@ pub mod tests {
         let app_ctx = ctx.to_app_window_context();
         assert_eq!(app_ctx.app_name, "chrome.exe");
         assert_eq!(app_ctx.window_title.as_deref(), Some("#eng - Slack - Google Chrome"));
+    }
+
+    #[test]
+    fn test_db_update_transcript_preserves_metadata_and_handles_missing_id() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        let rec = db.insert("Deploy to sato cluster.", 1450, "Code.exe").unwrap();
+        assert_eq!(rec.target_app, "Code.exe");
+        assert_eq!(rec.duration_ms, 1450);
+
+        let updated = db
+            .update_transcript(rec.id, "Deploy to Sotto cluster.")
+            .expect("update_transcript succeeds");
+        assert!(updated);
+
+        let missing = db
+            .update_transcript(rec.id + 999, "Does not exist")
+            .expect("missing row returns Ok(false)");
+        assert!(!missing);
+
+        let recent = db.get_recent(5).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, rec.id);
+        assert_eq!(recent[0].transcript, "Deploy to Sotto cluster.");
+        assert_eq!(recent[0].target_app, "Code.exe");
+        assert_eq!(recent[0].duration_ms, 1450);
     }
 }

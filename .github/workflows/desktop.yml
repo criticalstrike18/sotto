@@ -217,6 +217,15 @@ jobs:
             --vocab=Sotto,evals \
             --tag=ci-local-vocab \
             --out=preview-out/eval-local-vocab.json
+          ./target/release/sotto-eval \
+            --auto-learn-eval \
+            --tag=ci-auto-learn-precision \
+            --out=preview-out/eval-auto-learn-precision.json
+          ./target/release/sotto-eval \
+            --auto-learn-replay \
+            --synthetic-smoke \
+            --tag=ci-step3-auto-learn \
+            --out=preview-out/eval-step3-auto-learn-replay.json
         working-directory: desktop
 
       - name: Run Cloud API Evals (Groq & Gemini, Linux)

@@ -599,6 +599,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_gemini_transcription_prompt(
     language: &str,
     vocab_terms: &[String],

@@ -1104,3 +1104,153 @@ fn test_smart_llm_output_guard_end_to_end_http_and_corpus_eval() {
         benign_cases.len()
     );
 }
+
+// =========================================================================
+// 9. STEP 3 AUTO-LEARN CLOSED-LOOP DICTIONARY & HISTORY / POST-PASTE FLOW
+// =========================================================================
+
+#[test]
+fn test_step3_auto_learn_closed_loop_history_and_post_paste_updates_runtime() {
+    use sotto_desktop::{app_logic, config::AppConfig};
+
+    let mut cfg = AppConfig::default();
+    assert!(cfg.auto_learn_enabled);
+    assert!(cfg.custom_dictionary.is_empty());
+
+    let processor = PostProcessor::new(cfg.to_post_process_options());
+    let mut transcriber = Transcriber::new(
+        "groq",
+        Some("gsk_test_auto_learn_123".to_string()),
+        None,
+        None,
+        None,
+    );
+
+    // Baseline (before Step 3 learning and with zero manual dictionary): "sato" / "e-valves"
+    // remain unfixed when no window title provides those domain terms.
+    let before = processor.process_local_with_duration(
+        "um sato e-valves suite passed.",
+        Some("Code.exe"),
+        Some(3200),
+    );
+    assert_eq!(before, "Sato e-valves suite passed.");
+
+    // Path A: Inline edit in Dictations History updates SQLite row without losing metadata,
+    // and extracts guarded Vocabulary candidate "Sotto".
+    let db = HistoryDb::open_in_memory().expect("in-memory db");
+    let rec = db
+        .insert("Deploy the Sato pipeline update.", 2100, "Code.exe")
+        .expect("insert history");
+    assert!(
+        db.update_transcript(rec.id, "Deploy the Sotto pipeline update.")
+            .expect("update transcript")
+    );
+    let stored = db.get_recent(5).unwrap();
+    assert_eq!(stored[0].transcript, "Deploy the Sotto pipeline update.");
+    assert_eq!(stored[0].target_app, "Code.exe");
+    assert_eq!(stored[0].duration_ms, 2100);
+
+    let hits_a = app_logic::record_correction_diff(
+        &mut cfg,
+        "Deploy the Sato pipeline update.",
+        None,
+        &stored[0].transcript,
+        &stored[0].target_app,
+        1_700_000_000_100,
+    );
+    assert_eq!(hits_a, 1);
+
+    // Path B: Bounded Win32 post-paste edit with surrounding prefix/suffix document buffers
+    // isolates only the changed span and extracts Vocabulary candidate "evals".
+    let hits_b = app_logic::record_correction_diff(
+        &mut cfg,
+        "Run e-valves suite.",
+        Some("NOTES HEADER\nRun e-valves suite.\nEND FOOTER"),
+        "NOTES HEADER\nRun evals suite.\nEND FOOTER",
+        "NOTEPAD.EXE",
+        1_700_000_000_200,
+    );
+    assert_eq!(hits_b, 1);
+
+    // Common English prose rewrites & short function-word edits must yield zero false positives.
+    let hits_fp = app_logic::record_correction_diff(
+        &mut cfg,
+        "Hello team, please check their notes before lunch.",
+        None,
+        "Hey team, please review there notes after lunch.",
+        "Slack.exe",
+        1_700_000_000_300,
+    );
+    assert_eq!(hits_fp, 0);
+
+    // Multi-word shorthand rule suggestion -> test dismiss blocks future re-suggestion.
+    let hits_rule = app_logic::record_correction_diff(
+        &mut cfg,
+        "Run cube control apply now.",
+        None,
+        "Run kubectl apply now.",
+        "WindowsTerminal.exe",
+        1_700_000_000_400,
+    );
+    assert_eq!(hits_rule, 1);
+    assert_eq!(cfg.learned_suggestions.len(), 3);
+
+    let kubectl_id = cfg
+        .learned_suggestions
+        .iter()
+        .find(|s| s.to == "kubectl")
+        .expect("kubectl rule queued")
+        .id
+        .clone();
+    assert!(app_logic::dismiss_learned_suggestion(&mut cfg, &kubectl_id));
+    assert_eq!(
+        app_logic::record_correction_diff(
+            &mut cfg,
+            "Run cube control get pods.",
+            None,
+            "Run kubectl get pods.",
+            "WindowsTerminal.exe",
+            1_700_000_000_500,
+        ),
+        0,
+        "dismissed suggestion must not re-appear"
+    );
+
+    // Accept both learned Vocabulary terms ("Sotto", "evals") and sync live runtime engines.
+    let sotto_id = cfg
+        .learned_suggestions
+        .iter()
+        .find(|s| s.to == "Sotto")
+        .expect("Sotto suggestion")
+        .id
+        .clone();
+    let evals_id = cfg
+        .learned_suggestions
+        .iter()
+        .find(|s| s.to == "evals")
+        .expect("evals suggestion")
+        .id
+        .clone();
+    assert!(app_logic::accept_learned_suggestion(&mut cfg, &sotto_id).is_some());
+    assert!(app_logic::accept_learned_suggestion(&mut cfg, &evals_id).is_some());
+    assert!(cfg.learned_suggestions.is_empty());
+    assert_eq!(cfg.custom_dictionary.len(), 2);
+    assert_eq!(cfg.learned_entry_keys.len(), 2);
+
+    app_logic::sync_dictionary_runtime(&cfg, &processor, Some(&mut transcriber));
+    let vocab = processor.vocabulary_terms();
+    assert!(vocab.contains(&"Sotto".to_string()));
+    assert!(vocab.contains(&"evals".to_string()));
+
+    let after = processor.process_local_with_duration(
+        "um sato e-valves suite passed.",
+        Some("Code.exe"),
+        Some(3200),
+    );
+    assert_eq!(after, "Sotto evals suite passed.");
+
+    // Removing one learned entry cleans up both custom_dictionary and learned_entry_keys.
+    assert!(app_logic::remove_dictionary_entry(&mut cfg, "", "evals"));
+    app_logic::sync_dictionary_runtime(&cfg, &processor, Some(&mut transcriber));
+    assert_eq!(processor.vocabulary_terms(), vec!["Sotto".to_string()]);
+}
