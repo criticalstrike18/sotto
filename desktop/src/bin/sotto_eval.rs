@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sotto_desktop::audio::filter::apply_digital_gain_f32;
 use sotto_desktop::audio::resample::float_to_pcm16;
 use sotto_desktop::audio::wav::encode_pcm16_to_wav;
-use sotto_desktop::cleaner::{PostProcessMode, PostProcessOptions, PostProcessor};
+use sotto_desktop::cleaner::{DictionaryEntry, PostProcessMode, PostProcessOptions, PostProcessor};
 use sotto_desktop::eval_fixtures::{synth_speech_mono, synthetic_fallback_clips};
 use sotto_desktop::router::hardware::detect_hardware_profile;
 use sotto_desktop::router::local_catalog::{
@@ -120,6 +120,7 @@ struct CliArgs {
     download: bool,
     synthetic_smoke: bool,
     strict_api: bool,
+    vocab_terms: Vec<String>,
 }
 
 fn parse_backend(s: &str) -> Option<ExecutionBackend> {
@@ -167,6 +168,7 @@ fn parse_args() -> CliArgs {
         download: false,
         synthetic_smoke: false,
         strict_api: false,
+        vocab_terms: Vec::new(),
     };
 
     let mut i = 0;
@@ -234,6 +236,20 @@ fn parse_args() -> CliArgs {
             out.synthetic_smoke = true;
         } else if a == "--strict-api" {
             out.strict_api = true;
+        } else if let Some(v) = a.strip_prefix("--vocab=") {
+            out.vocab_terms = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        } else if a == "--vocab" {
+            if let Some(v) = next_val(&mut i) {
+                out.vocab_terms = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
         }
         i += 1;
     }
@@ -482,6 +498,13 @@ fn main() -> Result<(), String> {
         }
         proc_opts.llm_style = args.llm_style;
     }
+    if !args.vocab_terms.is_empty() {
+        proc_opts.custom_dictionary = args
+            .vocab_terms
+            .iter()
+            .map(|t| DictionaryEntry::vocab(t.clone()))
+            .collect();
+    }
     let processor = PostProcessor::new(proc_opts);
 
     let key_from_file = args
@@ -553,6 +576,8 @@ fn main() -> Result<(), String> {
 
     if args.text_only {
         let rt = shared_runtime()?;
+        let mut total_raw_err = 0usize;
+        let mut total_raw_words = 0usize;
         let mut total_clean_err = 0usize;
         let mut total_clean_words = 0usize;
         let mut exact_clean_matches = 0usize;
@@ -580,6 +605,11 @@ fn main() -> Result<(), String> {
             let pp_ms = t0.elapsed().as_millis() as u64;
 
             let ref_c = normalize_semantic_tokens(&c.reference_clean);
+            let raw_c = normalize_semantic_tokens(input_raw);
+            let (er, nr) = word_errors(&ref_c, &raw_c);
+            total_raw_err += er;
+            total_raw_words += nr;
+
             let hyp_c = normalize_semantic_tokens(&hyp_clean);
             let (ec, nc) = word_errors(&ref_c, &hyp_c);
             total_clean_err += ec;
@@ -588,9 +618,10 @@ fn main() -> Result<(), String> {
                 exact_clean_matches += 1;
             }
             println!(
-                "[{}] pp={}ms clean_wer={:5.2}% ({}/{}) | out={:?}",
+                "[{}] pp={}ms raw_wer={:5.2}% -> clean_wer={:5.2}% ({}/{}) | out={:?}",
                 c.id,
                 pp_ms,
+                pct(er, nr),
                 pct(ec, nc),
                 ec,
                 nc,
@@ -602,15 +633,18 @@ fn main() -> Result<(), String> {
                 "input_raw": input_raw,
                 "hypothesis_clean": hyp_clean,
                 "reference_clean": c.reference_clean,
+                "wer_raw_norm_pct": pct(er, nr),
                 "wer_clean_norm_pct": pct(ec, nc),
                 "post_process_ms": pp_ms,
             }));
         }
         println!(
-            "\n=== TEXT-ONLY EVAL SUMMARY ({}) ===\nClips: {} | smart_llm={} | clean_norm={:.2}% ({}/{}) | exact={}/{}",
+            "\n=== TEXT-ONLY EVAL SUMMARY ({}) ===\nClips: {} | smart_llm={} | vocab={} | raw_norm={:.2}% -> clean_norm={:.2}% ({}/{}) | exact={}/{}",
             args.tag,
             clips.len(),
             args.smart_llm,
+            args.vocab_terms.len(),
+            pct(total_raw_err, total_raw_words),
             pct(total_clean_err, total_clean_words),
             total_clean_err,
             total_clean_words,
@@ -624,7 +658,9 @@ fn main() -> Result<(), String> {
             let report = serde_json::json!({
                 "tag": args.tag,
                 "smart_llm": args.smart_llm,
+                "vocab_terms": args.vocab_terms,
                 "clip_count": clips.len(),
+                "overall_wer_raw_norm_pct": pct(total_raw_err, total_raw_words),
                 "overall_wer_clean_norm_pct": pct(total_clean_err, total_clean_words),
                 "exact_clean_matches": exact_clean_matches,
                 "clips": results,

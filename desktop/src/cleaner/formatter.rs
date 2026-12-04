@@ -45,50 +45,202 @@ impl VenueCategory {
     }
 }
 
-/// Spoken word to digit mapping (zero through twenty, plus tens up to hundred)
-static NUMBER_WORDS: &[(&str, i32)] = &[
-    ("zero", 0),
-    ("one", 1),
-    ("two", 2),
-    ("three", 3),
-    ("four", 4),
-    ("five", 5),
-    ("six", 6),
-    ("seven", 7),
-    ("eight", 8),
-    ("nine", 9),
-    ("ten", 10),
-    ("eleven", 11),
-    ("twelve", 12),
-    ("thirteen", 13),
-    ("fourteen", 14),
-    ("fifteen", 15),
-    ("sixteen", 16),
-    ("seventeen", 17),
-    ("eighteen", 18),
-    ("nineteen", 19),
-    ("twenty", 20),
-    ("thirty", 30),
-    ("forty", 40),
-    ("fifty", 50),
-    ("sixty", 60),
-    ("seventy", 70),
-    ("eighty", 80),
-    ("ninety", 90),
-    ("hundred", 100),
-];
+fn parse_spoken_int_tokens(tokens: &[&str]) -> Option<i64> {
+    if tokens.is_empty() {
+        return None;
+    }
 
-// Precompiled regexes for spoken symbols & commands
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        Start,
+        Unit,
+        Teen,
+        Tens,
+        AfterTensUnit,
+        Hundred,
+        Thousand,
+    }
+
+    let mut stage = Stage::Start;
+    let mut total: i64 = 0;
+    let mut current: i64 = 0;
+
+    for (idx, raw) in tokens.iter().enumerate() {
+        let w = raw.to_ascii_lowercase();
+        if w == "and" {
+            if matches!(stage, Stage::Hundred | Stage::Thousand) && idx + 1 < tokens.len() {
+                continue;
+            }
+            return None;
+        }
+        if w == "zero" {
+            if stage == Stage::Start && tokens.len() == 1 {
+                return Some(0);
+            }
+            return None;
+        }
+        if w == "hundred" {
+            if matches!(stage, Stage::Unit | Stage::Teen) && (1..100).contains(&current) {
+                current *= 100;
+                stage = Stage::Hundred;
+                continue;
+            }
+            return None;
+        }
+        if w == "thousand" {
+            if matches!(stage, Stage::Unit | Stage::Teen | Stage::Tens | Stage::AfterTensUnit) && current > 0 {
+                total = total.checked_add(current.checked_mul(1000)?)?;
+                current = 0;
+                stage = Stage::Thousand;
+                continue;
+            }
+            return None;
+        }
+
+        let unit_val: Option<i64> = match w.as_str() {
+            "one" => Some(1),
+            "two" => Some(2),
+            "three" => Some(3),
+            "four" => Some(4),
+            "five" => Some(5),
+            "six" => Some(6),
+            "seven" => Some(7),
+            "eight" => Some(8),
+            "nine" => Some(9),
+            _ => None,
+        };
+        if let Some(v) = unit_val {
+            match stage {
+                Stage::Start | Stage::Hundred | Stage::Thousand => {
+                    current += v;
+                    stage = Stage::Unit;
+                }
+                Stage::Tens => {
+                    current += v;
+                    stage = Stage::AfterTensUnit;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+
+        let teen_val: Option<i64> = match w.as_str() {
+            "ten" => Some(10),
+            "eleven" => Some(11),
+            "twelve" => Some(12),
+            "thirteen" => Some(13),
+            "fourteen" => Some(14),
+            "fifteen" => Some(15),
+            "sixteen" => Some(16),
+            "seventeen" => Some(17),
+            "eighteen" => Some(18),
+            "nineteen" => Some(19),
+            _ => None,
+        };
+        if let Some(v) = teen_val {
+            match stage {
+                Stage::Start | Stage::Hundred | Stage::Thousand => {
+                    current += v;
+                    stage = Stage::Teen;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+
+        let tens_val: Option<i64> = match w.as_str() {
+            "twenty" => Some(20),
+            "thirty" => Some(30),
+            "forty" => Some(40),
+            "fifty" => Some(50),
+            "sixty" => Some(60),
+            "seventy" => Some(70),
+            "eighty" => Some(80),
+            "ninety" => Some(90),
+            _ => None,
+        };
+        if let Some(v) = tens_val {
+            match stage {
+                Stage::Start | Stage::Hundred | Stage::Thousand => {
+                    current += v;
+                    stage = Stage::Tens;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+
+        return None;
+    }
+
+    total.checked_add(current)
+}
+
+fn parse_number_display(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.')
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed.bytes().filter(|&b| b == b'.').count() <= 1
+        && !trimmed.starts_with('.')
+        && !trimmed.ends_with('.')
+    {
+        return Some(trimmed.to_string());
+    }
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|t| !t.is_empty())
+        .collect();
+    parse_spoken_int_tokens(&tokens).map(|v| v.to_string())
+}
+
+const SPOKEN_NUM_PHRASE_PAT: &str = r"(?:\d+(?:\.\d+)?|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:[\s-]+(?:and[\s-]+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)){0,5})";
+
+// Precompiled regexes for spoken symbols, units, & commands
 static RE_PERCENT: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"(?i)\b(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\s+percent\b")
+    RegexBuilder::new(&format!(r"(?i)\b({SPOKEN_NUM_PHRASE_PAT})\s+percent\b"))
         .build()
         .unwrap()
 });
 
 static RE_DOLLARS: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"(?i)\b(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\s+dollars?\b")
+    RegexBuilder::new(&format!(r"(?i)\b({SPOKEN_NUM_PHRASE_PAT})\s+dollars?\b"))
         .build()
         .unwrap()
+});
+
+static RE_CANONICAL_UNITS: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(&format!(
+        r"(?i)\b({SPOKEN_NUM_PHRASE_PAT})\s+(kilobytes?|megabytes?|gigabytes?|terabytes?|milliseconds?|megahertz|gigahertz|hertz)\b"
+    ))
+    .build()
+    .unwrap()
+});
+
+static RE_STORAGE_TYPO: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(&format!(r"(?i)\b({SPOKEN_NUM_PHRASE_PAT})\s+(md|gp|mp)\b"))
+        .build()
+        .unwrap()
+});
+
+static RE_MEMORY_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r"(?i)\b(?:ram|memory|vram|mb|gb|kb|tb|disk|storage|cache|heap|working\s+set|private\s+commit|recording|dictation|buffer|swap)\b",
+    )
+    .build()
+    .unwrap()
+});
+
+static RE_CAMERA_SPORTS_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r"(?i)\b(?:camera|photo|photos|picture|pixel|pixels|megapixel|megapixels|sensor|lens|shutter|grand\s+prix|formula|racing|moto|championship)\b",
+    )
+    .build()
+    .unwrap()
 });
 
 static RE_AT_SIGN: LazyLock<Regex> = LazyLock::new(|| {
@@ -115,14 +267,6 @@ static RE_NEW_PARAGRAPH: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(r"(?i)\b(new\s+paragraph)\b").build().unwrap()
 });
 
-fn word_to_num(w: &str) -> Option<i32> {
-    if let Ok(n) = w.parse::<i32>() {
-        return Some(n);
-    }
-    let lower = w.to_lowercase();
-    NUMBER_WORDS.iter().find(|(name, _)| *name == lower).map(|(_, val)| *val)
-}
-
 /// Normalizes spoken numbers, currency, and symbols.
 pub struct NumberAndSymbolFormatter;
 
@@ -134,25 +278,65 @@ impl NumberAndSymbolFormatter {
 
         let mut res = text.to_string();
 
-        // 1. Spoken currency: e.g. "five dollars" -> "$5", "50 dollars" -> "$50"
+        // 1. Spoken currency: e.g. "five dollars" -> "$5", "650 dollars" -> "$650"
         res = RE_DOLLARS.replace_all(&res, |caps: &regex::Captures| {
             let num_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            if let Some(val) = word_to_num(num_str) {
+            if let Some(val) = parse_number_display(num_str) {
                 format!("${}", val)
             } else {
                 caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
             }
         }).into_owned();
 
-        // 2. Spoken percent: e.g. "ten percent" -> "10%", "50 percent" -> "50%"
+        // 2. Spoken percent: e.g. "ten percent" -> "10%", "twenty five percent" -> "25%"
         res = RE_PERCENT.replace_all(&res, |caps: &regex::Captures| {
             let num_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            if let Some(val) = word_to_num(num_str) {
+            if let Some(val) = parse_number_display(num_str) {
                 format!("{}%", val)
             } else {
                 caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
             }
         }).into_owned();
+
+        // 2b. Spoken storage/frequency/time units: e.g. "six hundred fifty megabytes" -> "650 MB"
+        res = RE_CANONICAL_UNITS.replace_all(&res, |caps: &regex::Captures| {
+            let num_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let unit_raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if let Some(val) = parse_number_display(num_str) {
+                let unit = match unit_raw.to_ascii_lowercase().as_str() {
+                    "kilobyte" | "kilobytes" => "KB",
+                    "megabyte" | "megabytes" => "MB",
+                    "gigabyte" | "gigabytes" => "GB",
+                    "terabyte" | "terabytes" => "TB",
+                    "millisecond" | "milliseconds" => "ms",
+                    "megahertz" => "MHz",
+                    "gigahertz" => "GHz",
+                    "hertz" => "Hz",
+                    _ => unit_raw,
+                };
+                format!("{} {}", val, unit)
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        }).into_owned();
+
+        // 2c. Context-guarded ASR unit typo repair (650 MD -> 650 MB, 1.5 GP -> 1.5 GB, 25 MP -> 25 MB)
+        if RE_MEMORY_CONTEXT.is_match(&res) && !RE_CAMERA_SPORTS_CONTEXT.is_match(&res) {
+            res = RE_STORAGE_TYPO.replace_all(&res, |caps: &regex::Captures| {
+                let num_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let unit_raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                if let Some(val) = parse_number_display(num_str) {
+                    let unit = match unit_raw.to_ascii_lowercase().as_str() {
+                        "md" | "mp" => "MB",
+                        "gp" => "GB",
+                        _ => unit_raw,
+                    };
+                    format!("{} {}", val, unit)
+                } else {
+                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                }
+            }).into_owned();
+        }
 
         // 3. Spoken symbols
         res = RE_AT_SIGN.replace_all(&res, " @ ").into_owned();
@@ -297,5 +481,27 @@ mod tests {
         let long_input = "Sounds good. Let us review the pull request together tomorrow morning.";
         let long_res = VenueFormatter::format(long_input, VenueCategory::ChatVenue);
         assert_eq!(long_res, long_input);
+    }
+
+    #[test]
+    fn test_compound_spoken_numbers_and_storage_unit_repairs() {
+        assert_eq!(
+            NumberAndSymbolFormatter::format("using six hundred fifty megabytes of memory at eighty hertz"),
+            "using 650 MB of memory at 80 Hz"
+        );
+        assert_eq!(
+            NumberAndSymbolFormatter::format("one hundred and twenty milliseconds and twenty-five percent for one hundred fifty dollars"),
+            "120 ms and 25% for $150"
+        );
+        assert_eq!(
+            NumberAndSymbolFormatter::format("while recording memory grew to 650 MD and 1.5 GP VRAM before dropping to twenty five MP"),
+            "while recording memory grew to 650 MB and 1.5 GB VRAM before dropping to 25 MB"
+        );
+
+        // Negative guards: camera/sports contexts and standalone MD titles must remain untouched.
+        let camera = "shot on a 12 MP camera sensor during the 2026 GP season and stored on camera memory";
+        assert_eq!(NumberAndSymbolFormatter::format(camera), camera);
+        let doctor = "Dr. Lee, MD works in memory care";
+        assert_eq!(NumberAndSymbolFormatter::format(doctor), doctor);
     }
 }

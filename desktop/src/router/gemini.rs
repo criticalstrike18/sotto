@@ -56,6 +56,7 @@ pub struct GeminiClient {
     key_pool: KeyPool,
     model: String,
     language: String,
+    vocabulary_terms: Vec<String>,
     chat_endpoint_override: Option<String>,
 }
 
@@ -78,6 +79,7 @@ impl GeminiClient {
             key_pool: KeyPool::new(keys),
             model: DEFAULT_GEMINI_MODEL.to_string(),
             language: "en".to_string(),
+            vocabulary_terms: Vec::new(),
             chat_endpoint_override: None,
         })
     }
@@ -132,6 +134,15 @@ impl GeminiClient {
 
     pub fn set_language(&mut self, language: String) {
         self.language = language;
+    }
+
+    pub fn set_vocabulary_terms(&mut self, terms: Vec<String>) {
+        self.vocabulary_terms = terms
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .take(24)
+            .collect();
     }
 
     fn require_key(&self) -> Result<String, String> {
@@ -217,15 +228,8 @@ impl GeminiClient {
         let audio_b64 = base64_encode(&wav_bytes);
 
         let is_transcribe_model = self.model.to_lowercase().contains("transcribe");
-        let base_prompt = super::language::prompt_for_gemini(&self.language);
-        let prompt_text = match prompt.map(str::trim).filter(|p| !p.is_empty()) {
-            Some(tail) => format!(
-                "{}\n\nThis audio continues a longer recording. The previous segment ended with: \"{}\". \
-                 Transcribe only this segment, continue naturally from that text, and do not repeat it.",
-                base_prompt, tail
-            ),
-            None => base_prompt,
-        };
+        let prompt_text =
+            build_gemini_transcription_prompt(&self.language, &self.vocabulary_terms, prompt);
         let payload = if is_transcribe_model {
             serde_json::json!({
                 "contents": [{
@@ -556,5 +560,45 @@ fn truncate(s: &str, max_chars: usize) -> String {
     } else {
         let truncated: String = s.chars().take(max_chars).collect();
         format!("{}...", truncated)
+    }
+}
+
+pub(crate) fn build_gemini_transcription_prompt(
+    language: &str,
+    vocab_terms: &[String],
+    continuation: Option<&str>,
+) -> String {
+    let mut prompt_text = super::language::prompt_for_gemini(language);
+    let hint = super::groq::format_vocab_hint(vocab_terms, 240);
+    if !hint.is_empty() {
+        prompt_text.push_str(&format!(
+            "\nPreferred spelling for domain terms (ONLY transcribe a term if actually spoken in the audio): {}.",
+            hint
+        ));
+    }
+    if let Some(tail) = continuation.map(str::trim).filter(|p| !p.is_empty()) {
+        prompt_text.push_str(&format!(
+            "\n\nThis audio continues a longer recording. The previous segment ended with: \"{}\". \
+             Transcribe only this segment, continue naturally from that text, and do not repeat it.",
+            tail
+        ));
+    }
+    prompt_text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_transcription_prompt_injects_vocab_with_echo_guard() {
+        let plain = build_gemini_transcription_prompt("en", &[], None);
+        assert!(!plain.contains("Preferred spelling"));
+
+        let terms = vec!["Sotto".to_string(), "TensorRT".to_string()];
+        let biased = build_gemini_transcription_prompt("en", &terms, Some("previous segment tail"));
+        assert!(biased.contains("Sotto, TensorRT"));
+        assert!(biased.contains("ONLY transcribe a term if actually spoken"));
+        assert!(biased.contains("previous segment tail"));
     }
 }

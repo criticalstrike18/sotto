@@ -209,6 +209,15 @@ impl Transcriber {
         }
     }
 
+    pub fn set_vocabulary_terms(&mut self, terms: Vec<String>) {
+        if let Some(g) = self.groq.as_mut() {
+            g.set_vocabulary_terms(terms.clone());
+        }
+        if let Some(g) = self.gemini.as_mut() {
+            g.set_vocabulary_terms(terms);
+        }
+    }
+
     pub fn set_provider_model(&mut self, provider: &str, model: String) {
         match normalize_provider(provider) {
             PROVIDER_GEMINI => {

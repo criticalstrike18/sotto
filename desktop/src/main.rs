@@ -3812,6 +3812,9 @@ fn wire_studio_window(
                             if !prev_lmodel.is_empty() {
                                 t.set_local_selection(prev_lmodel, prev_lprec, prev_lback);
                             }
+                            t.set_vocabulary_terms(sotto_desktop::cleaner::extract_vocabulary_terms(
+                                &cfg.custom_dictionary,
+                            ));
                             Some(t.chip_text())
                         } else {
                             None
@@ -7679,6 +7682,9 @@ fn load_or_create_ipc_token() -> String {
                 .unwrap_or(hw.preferred_backend);
             t.set_local_selection(lmodel.to_string(), lprec, lbackend);
         }
+        t.set_vocabulary_terms(sotto_desktop::cleaner::extract_vocabulary_terms(
+            &app_cfg.custom_dictionary,
+        ));
         println!(
             "[Providers] Active: {} (model: {}){}",
             t.active_provider(),

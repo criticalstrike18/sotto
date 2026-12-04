@@ -196,6 +196,23 @@ jobs:
           path: ${{ runner.temp }}/sotto-data
           key: parakeet-v2-int8-cpu-ort-1.23.2-v1
 
+      - name: Run Dictionary & Local Post-Processor Eval (Linux)
+        if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch')
+        run: |
+          mkdir -p preview-out
+          ./target/release/sotto-eval \
+            --text-only \
+            --synthetic-smoke \
+            --tag=ci-local-cleaner \
+            --out=preview-out/eval-local-cleaner.json
+          ./target/release/sotto-eval \
+            --text-only \
+            --synthetic-smoke \
+            --vocab=Sotto,evals \
+            --tag=ci-local-vocab \
+            --out=preview-out/eval-local-vocab.json
+        working-directory: desktop
+
       - name: Run Cloud API Evals (Groq & Gemini, Linux)
         if: runner.os == 'Linux' && github.event_name != 'pull_request' && (github.ref_name == 'staging-test' || github.event_name == 'workflow_dispatch')
         env:

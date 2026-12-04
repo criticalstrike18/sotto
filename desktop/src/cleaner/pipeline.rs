@@ -96,6 +96,11 @@ impl PostProcessor {
         self.options.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    /// Returns extracted custom canonical vocabulary terms for ASR prompt biasing.
+    pub fn vocabulary_terms(&self) -> Vec<String> {
+        self.dictionary.vocabulary_terms()
+    }
+
     /// Zero-latency synchronous local post-processing pipeline with duration sanity checks.
     /// Runs in ~1-2µs with zero network dependency.
     pub fn process_local_with_duration(

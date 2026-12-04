@@ -20,6 +20,30 @@ impl DictionaryEntry {
             to: to.into(),
         }
     }
+
+    /// Creates a canonical vocabulary entry (used for both ASR prompt biasing
+    /// and guarded post-ASR phonetic/fuzzy correction).
+    pub fn vocab(term: impl Into<String>) -> Self {
+        let t = term.into();
+        Self {
+            from: t.clone(),
+            to: t,
+        }
+    }
+
+    /// Returns true when this entry expresses a canonical spelling of a term
+    /// rather than an unrelated shorthand expansion (`"my email" -> "a@b.com"`).
+    pub fn is_vocabulary_term(&self) -> bool {
+        let to = self.to.trim();
+        if to.is_empty() {
+            return false;
+        }
+        let from = self.from.trim();
+        if from.is_empty() {
+            return false;
+        }
+        canonical_alnum_lower(from) == canonical_alnum_lower(to)
+    }
 }
 
 /// Built-in technical and developer terms mapping spoken phonetic forms to exact branding.
@@ -32,7 +56,9 @@ pub const BUILTIN_TECH_DICTIONARY: &[(&str, &str)] = &[
     ("vscode", "VS Code"),
     ("visual studio code", "VS Code"),
     ("javascript", "JavaScript"),
+    ("java script", "JavaScript"),
     ("typescript", "TypeScript"),
+    ("type script", "TypeScript"),
     ("next js", "Next.js"),
     ("nextjs", "Next.js"),
     ("node js", "Node.js"),
@@ -44,12 +70,16 @@ pub const BUILTIN_TECH_DICTIONARY: &[(&str, &str)] = &[
     ("sqlite", "SQLite"),
     ("sql lite", "SQLite"),
     ("postgresql", "PostgreSQL"),
+    ("postgre sql", "PostgreSQL"),
     ("postgres", "PostgreSQL"),
     ("mongodb", "MongoDB"),
     ("mongo db", "MongoDB"),
     ("redis", "Redis"),
     ("docker", "Docker"),
     ("kubernetes", "Kubernetes"),
+    ("kubectl", "kubectl"),
+    ("kube ctl", "kubectl"),
+    ("cube control", "kubectl"),
     ("k8s", "K8s"),
     ("graphql", "GraphQL"),
     ("graph ql", "GraphQL"),
@@ -70,10 +100,483 @@ pub const BUILTIN_TECH_DICTIONARY: &[(&str, &str)] = &[
     ("ai", "AI"),
     ("llm", "LLM"),
     ("llms", "LLMs"),
+    ("hpf", "HPF"),
+    ("agc", "AGC"),
     ("groq", "Groq"),
     ("openai", "OpenAI"),
     ("whisper", "Whisper"),
+    ("open whisper", "OpenWhispr"),
+    ("openwhispr", "OpenWhispr"),
+    ("parakeet", "Parakeet"),
+    ("tensor rt", "TensorRT"),
+    ("tensorrt", "TensorRT"),
 ];
+
+/// Distinctive, unambiguous technical proper nouns safe for guarded phonetic/fuzzy repair
+/// even before user customization (never common English homographs).
+pub const BUILTIN_PHONETIC_VOCAB: &[&str] = &[
+    "TensorRT",
+    "Groq",
+    "Kubernetes",
+    "PostgreSQL",
+    "TypeScript",
+    "JavaScript",
+    "GraphQL",
+    "SQLite",
+    "MongoDB",
+    "WebAssembly",
+    "GitHub",
+    "OpenAI",
+    "OpenWhispr",
+    "Parakeet",
+];
+
+/// Sorted lowercase ASCII dictionary of frequent English words that guarded phonetic matching
+/// must never rewrite when appearing standalone (prevents `"say to"` / `"sort"` / `"valves"` false positives).
+static COMMON_ENGLISH_PROTECTED_WORDS: &[&str] = &[
+    "about", "above", "action", "active", "actual", "after", "again", "against", "always",
+    "another", "around", "auto", "back", "base", "because", "before", "below", "best", "better",
+    "between", "block", "board", "both", "build", "call", "came", "case", "change", "check",
+    "city", "clean", "clear", "click", "close", "cloud", "code", "come", "control", "copy", "core",
+    "could", "count", "course", "create", "current", "data", "default", "delete", "detail", "does",
+    "done", "down", "drop", "each", "early", "edit", "else", "empty", "enable", "engine", "enough",
+    "enter", "error", "even", "every", "exact", "example", "extra", "fail", "fast", "file",
+    "files", "filter", "final", "find", "first", "flow", "folder", "follow", "form", "format",
+    "getting", "give", "good", "great", "group", "grout", "grow", "growth", "guide", "hand", "handle", "happy", "hard", "have", "head", "help",
+    "here", "high", "hold", "home", "hour", "hours", "house", "however", "idea", "image", "import",
+    "include", "index", "info", "input", "inside", "install", "instead", "into", "issue", "issues",
+    "item", "items", "join", "just", "keep", "kind", "know", "known", "large", "last", "late",
+    "later", "launch", "layer", "learn", "least", "leave", "left", "less", "level", "life",
+    "light", "like", "line", "lines", "link", "list", "little", "live", "load", "local", "lock",
+    "long", "look", "loop", "lower", "made", "main", "make", "makes", "making", "many", "mark",
+    "match", "matter", "mean", "memory", "merge", "message", "method", "might", "mind", "minute",
+    "miss", "mode", "model", "models", "more", "most", "move", "much", "multiple", "must", "name",
+    "near", "need", "never", "next", "nice", "node", "noise", "none", "normal", "note", "notes",
+    "nothing", "notice", "number", "onto", "open", "option", "order", "other", "output", "over",
+    "overall", "page", "part", "parts", "pass", "past", "paste", "path", "pause", "peak",
+    "people", "percent", "place", "plan", "play", "please", "point", "polo", "pool", "port",
+    "post", "power", "press", "pretty", "print", "process", "project", "prompt", "public", "pull",
+    "push", "quick", "quite", "rate", "rather", "read", "ready", "real", "really", "reason",
+    "record", "recording", "release", "remain", "remove", "rename", "reply", "report", "request",
+    "reset", "result", "return", "review", "right", "rock", "role", "room", "root", "round",
+    "route", "rule", "rules", "running", "safe", "sake", "sale", "same", "sate", "save", "scale",
+    "scan", "screen", "script", "search", "seat", "second", "seconds", "seems", "select", "send",
+    "sense", "separate", "server", "session", "settle", "several", "share", "short", "should",
+    "show", "side", "sign", "silent", "simple", "since", "single", "site", "size", "skip", "slant",
+    "sleep", "small", "smart", "smooth", "snap", "snapshot", "soda", "sofa", "soft", "software",
+    "solo", "some", "someone", "something", "soon", "sorry", "sort", "sound", "source", "south",
+    "space", "speak", "special", "speech", "speed", "split", "stack", "stage", "stand", "standard",
+    "start", "state", "static", "status", "stay", "step", "steps", "still", "stop", "store",
+    "stream", "string", "strip", "strong", "struct", "study", "stuff", "style", "submit", "such",
+    "suit", "suite", "summary", "support", "sure", "swap", "switch", "sync", "system", "table",
+    "take", "talk", "target", "task", "tasks", "team", "tell", "term", "terms", "test", "tests",
+    "text", "than", "thank", "thanks", "that", "their", "them", "then", "there", "these", "they",
+    "thing", "things", "think", "third", "this", "those", "though", "thread", "three", "through",
+    "time", "timer", "times", "title", "today", "together", "token", "tokens", "tool", "total",
+    "touch", "track", "trade", "train", "transfer", "tree", "trigger", "true", "trying", "turn",
+    "turns", "twice", "type", "under", "unit", "units", "unless", "until", "update", "updates",
+    "upload", "usage", "user", "users", "using", "usual", "value", "values", "valve", "valves",
+    "verify", "version", "very", "view", "voice", "wait", "waiting", "want", "watch", "water",
+    "ways", "week", "well", "were", "what", "when", "where", "which", "while", "white", "whole",
+    "whose", "window", "windows", "with", "within", "without", "word", "words", "work", "working",
+    "works", "world", "would", "write", "wrong", "year", "years", "your",
+];
+
+fn canonical_alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_protected_common_word(lower_alnum: &str) -> bool {
+    COMMON_ENGLISH_PROTECTED_WORDS
+        .binary_search(&lower_alnum)
+        .is_ok()
+}
+
+fn phonetic_first_char(lower_alnum: &str) -> Option<char> {
+    let bytes = lower_alnum.as_bytes();
+    match (bytes.first().copied(), bytes.get(1).copied()) {
+        (Some(b'k'), Some(b'n')) => Some('n'),
+        (Some(b'w'), Some(b'r')) => Some('r'),
+        (Some(b'p'), Some(b'h')) => Some('f'),
+        (Some(b'w'), Some(b'h')) => Some('w'),
+        (Some(b'q'), _) => Some('k'),
+        (Some(b'c'), Some(b'e' | b'i' | b'y')) => Some('s'),
+        (Some(b'c'), _) => Some('k'),
+        (Some(b'z'), _) => Some('s'),
+        (Some(b), _) => Some(b as char),
+        (None, _) => None,
+    }
+}
+
+fn phonetic_encode(lower_alnum: &str) -> (String, String) {
+    let bytes = lower_alnum.as_bytes();
+    if bytes.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let cur = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if i == 0 && ((cur == b'k' && next == Some(b'n')) || (cur == b'w' && next == Some(b'r'))) {
+            i += 1;
+            continue;
+        }
+        match (cur, next) {
+            (b't', Some(b'h')) => {
+                out.push(b'T');
+                i += 2;
+            }
+            (b'p', Some(b'h')) => {
+                out.push(b'f');
+                i += 2;
+            }
+            (b'c', Some(b'h')) => {
+                out.push(b'C');
+                i += 2;
+            }
+            (b's', Some(b'h')) => {
+                out.push(b'S');
+                i += 2;
+            }
+            (b'c', Some(b'k')) => {
+                out.push(b'k');
+                i += 2;
+            }
+            (b'w', Some(b'h')) => {
+                out.push(b'w');
+                i += 2;
+            }
+            (b'q', Some(b'u')) => {
+                out.push(b'k');
+                i += 2;
+            }
+            (b'g', Some(b'h')) if i + 2 == bytes.len() || bytes.get(i + 2) == Some(&b't') => {
+                i += 2;
+            }
+            (b'q', _) => {
+                out.push(b'k');
+                i += 1;
+            }
+            (b'c', Some(b'e' | b'i' | b'y')) => {
+                out.push(b's');
+                i += 1;
+            }
+            (b'c', _) => {
+                out.push(b'k');
+                i += 1;
+            }
+            (b'x', _) => {
+                out.push(b'k');
+                out.push(b's');
+                i += 1;
+            }
+            (b'z', _) => {
+                out.push(b's');
+                i += 1;
+            }
+            _ => {
+                out.push(cur);
+                i += 1;
+            }
+        }
+    }
+    out.dedup();
+    if out.len() >= 5 && out.ends_with(b"ves") {
+        let len = out.len();
+        out.remove(len - 2);
+    }
+    if out.len() >= 5 && out.ends_with(b"e") {
+        out.pop();
+    }
+    let skeleton: Vec<u8> = out
+        .iter()
+        .copied()
+        .filter(|&b| !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'))
+        .collect();
+    let phonetic = String::from_utf8(out).unwrap_or_default();
+    let skel = String::from_utf8(skeleton).unwrap_or_default();
+    (phonetic, skel)
+}
+
+fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+#[derive(Clone)]
+struct VocabTarget {
+    display: String,
+    alnum_lower: String,
+    phonetic: String,
+    skeleton: String,
+    first_phoneme: char,
+    is_custom: bool,
+}
+
+impl VocabTarget {
+    fn new(display: &str, is_custom: bool) -> Option<Self> {
+        let trimmed = display.trim();
+        let alnum_lower = canonical_alnum_lower(trimmed);
+        if trimmed.is_empty() || alnum_lower.len() < 4 || trimmed.split_whitespace().count() > 3 {
+            return None;
+        }
+        let first_phoneme = phonetic_first_char(&alnum_lower)?;
+        let (phonetic, skeleton) = phonetic_encode(&alnum_lower);
+        Some(Self {
+            display: trimmed.to_string(),
+            alnum_lower,
+            phonetic,
+            skeleton,
+            first_phoneme,
+            is_custom,
+        })
+    }
+}
+
+/// Extracts canonical vocabulary terms suitable for cloud ASR prompting and guarded phonetic repair.
+pub fn extract_vocabulary_terms(entries: &[DictionaryEntry]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in entries {
+        if entry.is_vocabulary_term() {
+            let term = entry.to.trim();
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(term)) {
+                out.push(term.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GapKind {
+    Start,
+    Whitespace,
+    Hyphen,
+    Separator,
+}
+
+struct WordSpan<'a> {
+    start: usize,
+    end: usize,
+    raw: &'a str,
+    lower_alnum: String,
+    gap_before: GapKind,
+    touches_identifier: bool,
+}
+
+fn tokenize_word_spans(text: &str) -> Vec<WordSpan<'_>> {
+    let mut spans = Vec::new();
+    let mut word_start: Option<usize> = None;
+    let mut prev_end = 0usize;
+
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if word_start.is_none() {
+                word_start = Some(idx);
+            }
+        } else if let Some(start) = word_start.take() {
+            push_word_span(text, start, idx, prev_end, &mut spans);
+            prev_end = idx;
+        }
+    }
+    if let Some(start) = word_start {
+        push_word_span(text, start, text.len(), prev_end, &mut spans);
+    }
+    spans
+}
+
+fn push_word_span<'a>(
+    text: &'a str,
+    start: usize,
+    end: usize,
+    prev_end: usize,
+    out: &mut Vec<WordSpan<'a>>,
+) {
+    let raw = &text[start..end];
+    let gap_before = if out.is_empty() {
+        GapKind::Start
+    } else {
+        let gap = &text[prev_end..start];
+        if gap == "-" {
+            GapKind::Hyphen
+        } else if !gap.is_empty() && gap.bytes().all(|b| b == b' ' || b == b'\t') {
+            GapKind::Whitespace
+        } else {
+            GapKind::Separator
+        }
+    };
+    let prev_char = text[..start].chars().next_back();
+    let next_char = text[end..].chars().next();
+    let touches_identifier = matches!(prev_char, Some('@' | '/'))
+        || matches!(next_char, Some('@' | '/'))
+        || !raw.is_ascii();
+    out.push(WordSpan {
+        start,
+        end,
+        raw,
+        lower_alnum: raw.to_ascii_lowercase(),
+        gap_before,
+        touches_identifier,
+    });
+}
+
+fn score_vocab_candidate(
+    cand_alnum: &str,
+    all_protected: bool,
+    multi_word_space_join: bool,
+    target: &VocabTarget,
+) -> Option<(u8, usize, usize)> {
+    if cand_alnum.len() < 4 {
+        return None;
+    }
+    if cand_alnum == target.alnum_lower {
+        return Some((0, 0, 0));
+    }
+    // Never fuzzily replace protected common English words or space-joined common words.
+    if all_protected || (multi_word_space_join && is_protected_common_word(cand_alnum)) {
+        return None;
+    }
+    if phonetic_first_char(cand_alnum) != Some(target.first_phoneme) {
+        return None;
+    }
+    let (cand_ph, cand_skel) = phonetic_encode(cand_alnum);
+    let ph_dist = levenshtein_ascii(cand_ph.as_bytes(), target.phonetic.as_bytes());
+    let ph_denom = cand_ph.len().max(target.phonetic.len());
+    let ph_ratio = ph_dist as f64 / ph_denom.max(1) as f64;
+
+    let raw_dist = levenshtein_ascii(cand_alnum.as_bytes(), target.alnum_lower.as_bytes());
+    let raw_denom = cand_alnum.len().max(target.alnum_lower.len());
+    let raw_ratio = raw_dist as f64 / raw_denom.max(1) as f64;
+    let max_raw_dist = if raw_denom >= 9 { 3 } else { 2 };
+
+    if multi_word_space_join && !(ph_dist <= 1 && raw_ratio <= 0.22) {
+        return None;
+    }
+
+    let ph_ok = cand_skel == target.skeleton || (ph_dist <= 1 && ph_ratio <= 0.25)
+        || (ph_denom >= 9 && ph_dist <= 2 && ph_ratio <= 0.25);
+    let raw_ok = raw_dist <= max_raw_dist && raw_ratio <= 0.40;
+    if ph_ok && raw_ok {
+        Some((1, ph_dist, raw_dist))
+    } else {
+        None
+    }
+}
+
+fn apply_phonetic_vocab<'a>(text: &'a str, targets: &[VocabTarget]) -> Cow<'a, str> {
+    if targets.is_empty() || text.trim().is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let spans = tokenize_word_spans(text);
+    if spans.is_empty() {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::new();
+    let mut copied_until = 0usize;
+    let mut i = 0usize;
+
+    while i < spans.len() {
+        if spans[i].touches_identifier {
+            i += 1;
+            continue;
+        }
+        let mut best: Option<(usize, usize, usize, (u8, usize, usize), &VocabTarget)> = None;
+        let max_n = (spans.len() - i).min(3);
+
+        for n in (1..=max_n).rev() {
+            let mut valid = true;
+            let mut cand_alnum = String::new();
+            let mut all_protected = true;
+            let mut has_space_join = false;
+
+            for k in 0..n {
+                let sp = &spans[i + k];
+                if sp.touches_identifier {
+                    valid = false;
+                    break;
+                }
+                if k > 0 {
+                    match sp.gap_before {
+                        GapKind::Whitespace => has_space_join = true,
+                        GapKind::Hyphen => {}
+                        GapKind::Start | GapKind::Separator => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !is_protected_common_word(&sp.lower_alnum) {
+                    all_protected = false;
+                }
+                cand_alnum.push_str(&sp.lower_alnum);
+            }
+            if !valid {
+                continue;
+            }
+            let span_start = spans[i].start;
+            let span_end = spans[i + n - 1].end;
+            let raw_slice = &text[span_start..span_end];
+
+            for target in targets {
+                if let Some(score) = score_vocab_candidate(&cand_alnum, all_protected, has_space_join, target) {
+                    let is_better = match best {
+                        None => true,
+                        Some((best_n, _, _, best_score, best_t)) => {
+                            (score.0, score.1, score.2, usize::from(!target.is_custom), usize::MAX - n)
+                                < (best_score.0, best_score.1, best_score.2, usize::from(!best_t.is_custom), usize::MAX - best_n)
+                        }
+                    };
+                    if is_better {
+                        best = Some((n, span_start, span_end, score, target));
+                    }
+                }
+            }
+            let _ = raw_slice;
+        }
+
+        if let Some((n, start, end, _score, target)) = best {
+            let raw_slice = &text[start..end];
+            if raw_slice != target.display {
+                if out.is_empty() {
+                    out.reserve(text.len());
+                }
+                out.push_str(&text[copied_until..start]);
+                out.push_str(&target.display);
+                copied_until = end;
+            }
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+
+    if copied_until == 0 {
+        Cow::Borrowed(text)
+    } else {
+        out.push_str(&text[copied_until..]);
+        Cow::Owned(out)
+    }
+}
 
 struct CompiledRule {
     pattern: Regex,
@@ -101,9 +604,12 @@ fn lookup_builtin_replacement(matched: &str) -> &'static str {
         .unwrap_or("")
 }
 
-/// High-performance Dictionary Engine with compiled word-boundary matching.
+/// High-performance Dictionary Engine with compiled word-boundary matching
+/// plus guarded phonetic/n-gram vocabulary repair.
 pub struct DictionaryEngine {
     custom_rules: RwLock<Vec<CompiledRule>>,
+    phonetic_targets: RwLock<Vec<VocabTarget>>,
+    vocab_terms: RwLock<Vec<String>>,
 }
 
 impl Default for DictionaryEngine {
@@ -118,13 +624,15 @@ impl DictionaryEngine {
     pub fn new(custom_entries: &[DictionaryEntry]) -> Self {
         let engine = Self {
             custom_rules: RwLock::new(Vec::new()),
+            phonetic_targets: RwLock::new(Vec::new()),
+            vocab_terms: RwLock::new(Vec::new()),
         };
 
         engine.set_custom_entries(custom_entries);
         engine
     }
 
-    /// Replaces the active custom user entries.
+    /// Replaces the active custom user entries and rebuilds phonetic vocab targets.
     pub fn set_custom_entries(&self, entries: &[DictionaryEntry]) {
         let compiled: Vec<CompiledRule> = entries
             .iter()
@@ -141,12 +649,55 @@ impl DictionaryEngine {
             })
             .collect();
 
+        let overridden_keys: Vec<String> = entries
+            .iter()
+            .filter(|e| !e.is_vocabulary_term())
+            .map(|e| canonical_alnum_lower(e.from.trim()))
+            .filter(|k| !k.is_empty())
+            .collect();
+
+        let vocab_terms = extract_vocabulary_terms(entries);
+        let mut targets: Vec<VocabTarget> = Vec::new();
+
+        for term in &vocab_terms {
+            if let Some(t) = VocabTarget::new(term, true) {
+                if !targets.iter().any(|existing| existing.alnum_lower == t.alnum_lower) {
+                    targets.push(t);
+                }
+            }
+        }
+        for &builtin in BUILTIN_PHONETIC_VOCAB {
+            let key = canonical_alnum_lower(builtin);
+            if overridden_keys.iter().any(|ov| ov == &key) {
+                continue;
+            }
+            if !targets.iter().any(|existing| existing.alnum_lower == key) {
+                if let Some(t) = VocabTarget::new(builtin, false) {
+                    targets.push(t);
+                }
+            }
+        }
+
         if let Ok(mut lock) = self.custom_rules.write() {
             *lock = compiled;
         }
+        if let Ok(mut lock) = self.phonetic_targets.write() {
+            *lock = targets;
+        }
+        if let Ok(mut lock) = self.vocab_terms.write() {
+            *lock = vocab_terms;
+        }
     }
 
-    /// Applies technical and custom vocabulary substitutions to the text.
+    /// Returns extracted custom canonical vocabulary terms for ASR prompt biasing.
+    pub fn vocabulary_terms(&self) -> Vec<String> {
+        self.vocab_terms
+            .read()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
+    /// Applies exact custom overrides, built-in technical rules, and guarded phonetic/fuzzy matching.
     pub fn apply(&self, text: &str) -> String {
         if text.trim().is_empty() {
             return text.to_string();
@@ -164,19 +715,39 @@ impl DictionaryEngine {
         }
 
         // 2. Apply built-in technical vocabulary in a single O(n) pass
-        match BUILTIN_DICTIONARY.replace_all(&working, |caps: &Captures<'_>| {
+        if let Cow::Owned(updated) = BUILTIN_DICTIONARY.replace_all(&working, |caps: &Captures<'_>| {
             let m = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             lookup_builtin_replacement(m)
         }) {
-            Cow::Borrowed(_) => working.into_owned(),
-            Cow::Owned(updated) => updated,
+            working = Cow::Owned(updated);
         }
+
+        // 3. Apply guarded phonetic/n-gram vocabulary repair (catches Sato -> Sotto, Grock -> Groq, e-valves -> evals)
+        if let Ok(targets) = self.phonetic_targets.read() {
+            if let Cow::Owned(updated) = apply_phonetic_vocab(&working, &targets) {
+                working = Cow::Owned(updated);
+            }
+        }
+
+        working.into_owned()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_protected_common_words_strictly_sorted() {
+        for pair in COMMON_ENGLISH_PROTECTED_WORDS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "COMMON_ENGLISH_PROTECTED_WORDS must stay sorted: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
 
     #[test]
     fn test_builtin_tech_replacements() {
@@ -236,5 +807,60 @@ mod tests {
         assert_eq!(engine.apply("deploy acme to docker"), "deploy ACME Corp to Docker");
         engine.set_custom_entries(&[]);
         assert_eq!(engine.apply("deploy acme to docker"), "deploy acme to Docker");
+    }
+
+    #[test]
+    fn test_phonetic_vocab_fixes_real_asr_misses() {
+        let custom = vec![
+            DictionaryEntry::vocab("Sotto"),
+            DictionaryEntry::vocab("evals"),
+        ];
+        let engine = DictionaryEngine::new(&custom);
+
+        assert_eq!(
+            engine.apply("Sato release build local transcription on Tensor RT is now live."),
+            "Sotto release build local transcription on TensorRT is now live."
+        );
+        assert_eq!(
+            engine.apply("We are building something like e-valves for the Grock models on Kubernettis."),
+            "We are building something like evals for the Groq models on Kubernetes."
+        );
+        assert_eq!(
+            engine.apply("Sato, open whisper is now Parakeet compatible."),
+            "Sotto, OpenWhispr is now Parakeet compatible."
+        );
+    }
+
+    #[test]
+    fn test_phonetic_vocab_false_positive_guards() {
+        let custom = vec![
+            DictionaryEntry::vocab("Sotto"),
+            DictionaryEntry::vocab("evals"),
+            DictionaryEntry::vocab("Slint"),
+            DictionaryEntry::new("github", "GH Enterprise"),
+        ];
+        let engine = DictionaryEngine::new(&custom);
+
+        let safe_prose = "Say to them to sort the site near the south rock and check the valves on slant.";
+        assert_eq!(engine.apply(safe_prose), safe_prose);
+
+        let identifiers = "Send github notes to saksham@example.com or check path/sato and Café résumé.";
+        assert_eq!(
+            engine.apply(identifiers),
+            "Send GH Enterprise notes to saksham@example.com or check path/sato and Café résumé."
+        );
+    }
+
+    #[test]
+    fn test_extract_vocabulary_terms_distinguishes_vocab_and_swaps() {
+        let entries = vec![
+            DictionaryEntry::new("my email", "saksham@example.com"),
+            DictionaryEntry::new("sotto", "Sotto"),
+            DictionaryEntry::vocab("Sotto"),
+            DictionaryEntry::vocab("TensorRT"),
+            DictionaryEntry::new("github", "GH Enterprise"),
+        ];
+        let terms = extract_vocabulary_terms(&entries);
+        assert_eq!(terms, vec!["Sotto".to_string(), "TensorRT".to_string()]);
     }
 }

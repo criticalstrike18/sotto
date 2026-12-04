@@ -61,6 +61,7 @@ pub struct GroqClient {
     model: String,
     prompt: String,
     language: String,
+    vocabulary_terms: Vec<String>,
     endpoint_override: Option<String>,
     chat_endpoint_override: Option<String>,
 }
@@ -85,6 +86,7 @@ impl GroqClient {
             model: DEFAULT_GROQ_MODEL.to_string(),
             prompt: DEFAULT_PROMPT.to_string(),
             language: "en".to_string(),
+            vocabulary_terms: Vec::new(),
             endpoint_override: None,
             chat_endpoint_override: None,
         };
@@ -106,6 +108,7 @@ impl GroqClient {
             model: DEFAULT_GROQ_MODEL.to_string(),
             prompt: DEFAULT_PROMPT.to_string(),
             language: "en".to_string(),
+            vocabulary_terms: Vec::new(),
             endpoint_override: Some(endpoint.into()),
             chat_endpoint_override: None,
         })
@@ -225,11 +228,7 @@ impl GroqClient {
         let wav_len = wav_bytes.len();
         let is_en_only = self.model.ends_with(".en");
         let lang = if is_en_only { "en" } else { self.language.as_str() };
-        let prompt_text = prompt
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .unwrap_or(self.prompt.as_str())
-            .to_string();
+        let prompt_text = build_whisper_prompt(self.prompt.as_str(), &self.vocabulary_terms, prompt);
 
         let max_attempts = std::cmp::max(1, self.key_pool.len());
         let mut last_err = String::new();
@@ -446,10 +445,73 @@ impl GroqClient {
         self.language = language;
     }
 
+    pub fn set_vocabulary_terms(&mut self, terms: Vec<String>) {
+        self.vocabulary_terms = terms
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .take(24)
+            .collect();
+    }
+
     /// Validates the API key synchronously with a lightweight models check.
     pub fn validate_key(&self) -> Result<usize, String> {
         let models = self.list_models()?;
         Ok(models.len())
+    }
+}
+
+/// Joins unique non-empty vocabulary terms up to `max_chars` on whole-term boundaries.
+pub(crate) fn format_vocab_hint(terms: &[String], max_chars: usize) -> String {
+    let mut out = String::new();
+    for term in terms {
+        let t = term.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let needed = if out.is_empty() { t.len() } else { t.len() + 2 };
+        if out.len() + needed > max_chars {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(t);
+    }
+    out
+}
+
+/// Builds a Whisper prompt staying well inside its ~224-token budget while combining
+/// optional custom vocabulary biasing and any chunk-continuation tail.
+pub(crate) fn build_whisper_prompt(
+    base_prompt: &str,
+    vocab_terms: &[String],
+    continuation: Option<&str>,
+) -> String {
+    let vocab_hint = format_vocab_hint(vocab_terms, 140);
+    if let Some(tail) = continuation.map(str::trim).filter(|p| !p.is_empty()) {
+        if vocab_hint.is_empty() {
+            return tail.to_string();
+        }
+        let prefix = format!("Vocabulary: {}. ", vocab_hint);
+        let max_tail_chars = 320usize.saturating_sub(prefix.chars().count());
+        let tail_slice: String = if tail.chars().count() <= max_tail_chars {
+            tail.to_string()
+        } else {
+            let skip = tail.chars().count() - max_tail_chars;
+            let trimmed: String = tail.chars().skip(skip).collect();
+            if let Some(ws) = trimmed.find(char::is_whitespace) {
+                trimmed[ws..].trim_start().to_string()
+            } else {
+                trimmed
+            }
+        };
+        return format!("{}{}", prefix, tail_slice);
+    }
+    if vocab_hint.is_empty() {
+        base_prompt.to_string()
+    } else {
+        format!("Vocabulary: {}. {}", vocab_hint, base_prompt)
     }
 }
 
@@ -474,5 +536,26 @@ pub fn filter_whisper_models(models: Vec<ModelItem>) -> Vec<String> {
         vec![DEFAULT_GROQ_MODEL.to_string(), "whisper-large-v3".to_string()]
     } else {
         whisper_models
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_prompt_combines_vocab_and_bounds_continuation_tail() {
+        assert_eq!(build_whisper_prompt(DEFAULT_PROMPT, &[], None), DEFAULT_PROMPT);
+
+        let terms = vec!["Sotto".to_string(), "TensorRT".to_string(), "evals".to_string()];
+        let single = build_whisper_prompt(DEFAULT_PROMPT, &terms, None);
+        assert!(single.starts_with("Vocabulary: Sotto, TensorRT, evals."));
+        assert!(single.contains(DEFAULT_PROMPT));
+
+        let long_tail = "word ".repeat(80);
+        let cont = build_whisper_prompt(DEFAULT_PROMPT, &terms, Some(&long_tail));
+        assert!(cont.starts_with("Vocabulary: Sotto, TensorRT, evals."));
+        assert!(cont.chars().count() <= 320);
+        assert!(cont.ends_with("word"));
     }
 }

@@ -626,6 +626,122 @@ fn test_dictionary_number_and_venue_formatting_workflow() {
 }
 
 #[test]
+fn test_dictionary_phonetic_units_and_vocab_corpus_pipeline() {
+    let mut opts = PostProcessOptions::default();
+    opts.custom_dictionary = vec![
+        DictionaryEntry::vocab("Sotto"),
+        DictionaryEntry::vocab("evals"),
+    ];
+    let processor = PostProcessor::new(opts);
+    assert_eq!(
+        processor.vocabulary_terms(),
+        vec!["Sotto".to_string(), "evals".to_string()]
+    );
+
+    assert_eq!(
+        processor.process_local_with_duration(
+            "um Sato release build local transcription on Tensor RT for Grock models and e-valves.",
+            Some("Code.exe"),
+            Some(4800),
+        ),
+        "Sotto release build local transcription on TensorRT for Groq models and evals."
+    );
+    assert_eq!(
+        processor.process_local_with_duration(
+            "While recording memory grew to 650 MD of RAM and 1.5 GP VRAM before dropping to twenty five MP.",
+            Some("Code.exe"),
+            Some(5200),
+        ),
+        "While recording memory grew to 650 MB of RAM and 1.5 GB VRAM before dropping to 25 MB."
+    );
+    assert_eq!(
+        processor.process_local_with_duration(
+            "and for some reason while recording it is using six hundred fifty megabytes of memory",
+            Some("T3 Code (Alpha)"),
+            Some(7040),
+        ),
+        "and for some reason while recording it is using 650 MB of memory"
+    );
+
+    // Negative guards: never rewrite everyday prose or camera/racing MP/GP values.
+    let guard_text = "Say to them to shoot on a 12 MP camera sensor during the GP race.";
+    assert_eq!(
+        processor.process_local_with_duration(guard_text, Some("Notepad.exe"), Some(3500)),
+        guard_text
+    );
+}
+
+#[test]
+fn test_groq_client_multipart_includes_vocabulary_prompt() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback HTTP server");
+    let addr = listener.local_addr().unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept request");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            let raw = String::from_utf8_lossy(&buf);
+            if let Some(hdr_end) = raw.find("\r\n\r\n") {
+                let hdr_lower = raw[..hdr_end].to_ascii_lowercase();
+                if hdr_lower.contains("transfer-encoding: chunked") {
+                    let body_part = &raw[hdr_end + 4..];
+                    if body_part.starts_with("0\r\n\r\n") || body_part.contains("\r\n0\r\n\r\n") {
+                        break;
+                    }
+                } else {
+                    let content_len = hdr_lower
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= hdr_end + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+        }
+        let captured = String::from_utf8_lossy(&buf).into_owned();
+        let body = serde_json::json!({ "text": "Sotto TensorRT Groq" }).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        captured
+    });
+
+    let mut client = GroqClient::with_endpoint(
+        vec!["gsk_vocab_test".to_string()],
+        format!("http://{}/transcribe", addr),
+    )
+    .expect("GroqClient builds");
+    client.set_vocabulary_terms(vec!["Sotto".to_string(), "TensorRT".to_string()]);
+
+    let wav = encode_pcm16_to_wav(&[0i16; 160], 16_000);
+    let res = client.transcribe_blocking(wav).expect("multipart request succeeds");
+    assert_eq!(res.text, "Sotto TensorRT Groq");
+
+    let raw_req = server.join().unwrap();
+    assert!(
+        raw_req.contains("Vocabulary: Sotto, TensorRT."),
+        "Groq multipart prompt must contain vocabulary biasing terms; got:\n{}",
+        raw_req
+    );
+}
+
+#[test]
 fn test_smart_llm_output_guard_end_to_end_http_and_corpus_eval() {
     use std::collections::VecDeque;
     use std::io::{Read, Write};

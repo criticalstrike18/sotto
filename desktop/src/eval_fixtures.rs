@@ -191,6 +191,28 @@ pub fn synthetic_fallback_clips() -> Vec<EvalClipFixture> {
             reference_clean: "And for some reason while recording it is using 650 MB of memory.".to_string(),
             wav_path: None,
         },
+        EvalClipFixture {
+            id: "fallback_vocab_phonetic".to_string(),
+            wav_relpath: String::new(),
+            duration_ms: 4800,
+            kind: "diagnostic".to_string(),
+            target_app: "Code.exe".to_string(),
+            baseline_raw: "Sato release build local transcription on Tensor RT for Grock models and e-valves.".to_string(),
+            reference_raw: "Sotto release build local transcription on TensorRT for Groq models and evals.".to_string(),
+            reference_clean: "Sotto release build local transcription on TensorRT for Groq models and evals.".to_string(),
+            wav_path: None,
+        },
+        EvalClipFixture {
+            id: "fallback_unit_repair".to_string(),
+            wav_relpath: String::new(),
+            duration_ms: 5200,
+            kind: "diagnostic".to_string(),
+            target_app: "Code.exe".to_string(),
+            baseline_raw: "While recording memory grew to 650 MD of RAM and 1.5 GP VRAM before dropping to 20 MP.".to_string(),
+            reference_raw: "While recording memory grew to 650 MB of RAM and 1.5 GB VRAM before dropping to 20 MB.".to_string(),
+            reference_clean: "While recording memory grew to 650 MB of RAM and 1.5 GB VRAM before dropping to 20 MB.".to_string(),
+            wav_path: None,
+        },
     ]
 }
 

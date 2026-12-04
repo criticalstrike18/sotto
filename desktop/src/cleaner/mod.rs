@@ -7,7 +7,10 @@ pub mod output_guard;
 pub mod pipeline;
 pub mod sanitizer;
 
-pub use dictionary::{DictionaryEngine, DictionaryEntry, BUILTIN_TECH_DICTIONARY};
+pub use dictionary::{
+    extract_vocabulary_terms, DictionaryEngine, DictionaryEntry, BUILTIN_PHONETIC_VOCAB,
+    BUILTIN_TECH_DICTIONARY,
+};
 pub use formatter::{NumberAndSymbolFormatter, VenueCategory, VenueFormatter};
 pub use output_guard::{guard_llm_output, OutputGuardReason};
 pub use pipeline::{PostProcessMode, PostProcessOptions, PostProcessor};
