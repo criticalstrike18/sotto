@@ -374,16 +374,15 @@ enum GapKind {
     Separator,
 }
 
-struct WordSpan<'a> {
+struct WordSpan {
     start: usize,
     end: usize,
-    raw: &'a str,
     lower_alnum: String,
     gap_before: GapKind,
     touches_identifier: bool,
 }
 
-fn tokenize_word_spans(text: &str) -> Vec<WordSpan<'_>> {
+fn tokenize_word_spans(text: &str) -> Vec<WordSpan> {
     let mut spans = Vec::new();
     let mut word_start: Option<usize> = None;
     let mut prev_end = 0usize;
@@ -404,12 +403,12 @@ fn tokenize_word_spans(text: &str) -> Vec<WordSpan<'_>> {
     spans
 }
 
-fn push_word_span<'a>(
-    text: &'a str,
+fn push_word_span(
+    text: &str,
     start: usize,
     end: usize,
     prev_end: usize,
-    out: &mut Vec<WordSpan<'a>>,
+    out: &mut Vec<WordSpan>,
 ) {
     let raw = &text[start..end];
     let gap_before = if out.is_empty() {
@@ -432,7 +431,6 @@ fn push_word_span<'a>(
     out.push(WordSpan {
         start,
         end,
-        raw,
         lower_alnum: raw.to_ascii_lowercase(),
         gap_before,
         touches_identifier,
@@ -535,7 +533,6 @@ fn apply_phonetic_vocab<'a>(text: &'a str, targets: &[VocabTarget]) -> Cow<'a, s
             }
             let span_start = spans[i].start;
             let span_end = spans[i + n - 1].end;
-            let raw_slice = &text[span_start..span_end];
 
             for target in targets {
                 if let Some(score) = score_vocab_candidate(&cand_alnum, all_protected, has_space_join, target) {
@@ -551,7 +548,6 @@ fn apply_phonetic_vocab<'a>(text: &'a str, targets: &[VocabTarget]) -> Cow<'a, s
                     }
                 }
             }
-            let _ = raw_slice;
         }
 
         if let Some((n, start, end, _score, target)) = best {

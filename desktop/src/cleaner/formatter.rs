@@ -404,7 +404,9 @@ impl VenueFormatter {
                         | "ssh"
                         | "curl"
                         | "wget"
-                ) || trimmed.contains("--") || trimmed.contains("-v");
+                ) || trimmed
+                    .split_whitespace()
+                    .any(|tok| tok.starts_with("--") || tok.trim_end_matches('.') == "-v");
 
                 if is_command && trimmed.ends_with('.') {
                     return trimmed.trim_end_matches('.').trim().to_string();
