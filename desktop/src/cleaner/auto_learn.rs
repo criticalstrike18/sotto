@@ -670,6 +670,13 @@ pub fn builtin_auto_learn_eval_cases() -> Vec<AutoLearnEvalCase> {
             control_after: "Review our spot portfolio tomorrow.",
             expected: vec![],
         },
+        AutoLearnEvalCase {
+            id: "al_word_deletion_ignored",
+            pasted: "Deploy the legacy worker build now.",
+            control_before: None,
+            control_after: "Deploy the worker build now.",
+            expected: vec![],
+        },
     ]
 }
 

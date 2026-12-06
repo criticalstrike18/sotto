@@ -307,8 +307,8 @@ const MAX_OBSERVER_TEXT_CHARS: usize = 16_384;
 const OBSERVER_POLL_INTERVAL: Duration = Duration::from_millis(800);
 const OBSERVER_IDLE_WINDOW: Duration = Duration::from_secs(12);
 const OBSERVER_MAX_DURATION: Duration = Duration::from_secs(60);
-const UIA_SETTLE_DELAYS_MS: &[u64] = &[0, 120, 250];
-const UIA_MAX_ANCESTOR_HOPS: usize = 4;
+const UIA_SETTLE_DELAYS_MS: &[u64] = &[0, 120, 250, 450];
+const UIA_MAX_ANCESTOR_HOPS: usize = 6;
 
 fn last_input_tick_ms() -> Option<u32> {
     let mut lii = LASTINPUTINFO {
@@ -537,76 +537,207 @@ fn uia_is_password(node: &windows::Win32::UI::Accessibility::IUIAutomationElemen
         .unwrap_or(false)
 }
 
-fn uia_read_node_text(
-    node: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-    control_class: &str,
-) -> Option<String> {
-    use windows::core::Interface;
+#[derive(Debug, Clone, Default)]
+struct UiaNodeSnapshot {
+    control_type: i32,
+    is_password: bool,
+    is_enabled: bool,
+    aria_role: String,
+    aria_readonly: bool,
+    has_text_edit_pattern: bool,
+    saw_writable_value: bool,
+    value_is_readonly: Option<bool>,
+    value_text: Option<String>,
+    text_pattern_text: Option<String>,
+}
+
+fn aria_properties_is_readonly(props: &str) -> bool {
+    props.split(';').any(|pair| {
+        let mut kv = pair.splitn(2, '=');
+        let key = kv.next().map(str::trim).unwrap_or("");
+        let val = kv.next().map(str::trim).unwrap_or("");
+        key.eq_ignore_ascii_case("readonly") && val.eq_ignore_ascii_case("true")
+    })
+}
+
+fn aria_role_is_editable_input(role: &str) -> bool {
+    let lower = role.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "textbox" | "searchbox" | "combobox" | "textarea" | "input"
+    )
+}
+
+fn read_uia_node_snapshot(node: &UiaNodeSnapshot, control_class: &str) -> Option<String> {
     use windows::Win32::UI::Accessibility::{
-        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+        UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
     };
 
-    if uia_is_password(node) {
+    if node.is_password || !node.is_enabled || node.value_is_readonly == Some(true) || node.aria_readonly {
         return None;
     }
 
-    let ctype = unsafe { node.CurrentControlType() }.ok()?;
-    let mut saw_writable_value = false;
-    let mut value_text: Option<String> = None;
-
-    if let Ok(unk) = unsafe { node.GetCurrentPattern(UIA_ValuePatternId) } {
-        if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>() {
-            if unsafe { vp.CurrentIsReadOnly() }
-                .map(|b| b.as_bool())
-                .unwrap_or(false)
-            {
-                return None;
-            }
-            saw_writable_value = true;
-            if let Ok(val) = unsafe { vp.CurrentValue() } {
-                let text = normalize_observer_newlines(&val.to_string());
-                if text.chars().count() > MAX_OBSERVER_TEXT_CHARS {
-                    return None;
-                }
-                if !text.is_empty() {
-                    value_text = Some(text);
-                }
-            }
-        }
-    }
-
-    let is_eligible_type = ctype == UIA_EditControlTypeId
-        || ctype == UIA_ComboBoxControlTypeId
-        || (ctype == UIA_DocumentControlTypeId
-            && (saw_writable_value || control_class.eq_ignore_ascii_case("RichEditD2DPT")));
+    let is_document = node.control_type == UIA_DocumentControlTypeId.0;
+    let is_eligible_type = node.control_type == UIA_EditControlTypeId.0
+        || node.control_type == UIA_ComboBoxControlTypeId.0
+        || aria_role_is_editable_input(&node.aria_role)
+        || node.has_text_edit_pattern
+        || (is_document
+            && (node.saw_writable_value || control_class.eq_ignore_ascii_case("RichEditD2DPT")));
     if !is_eligible_type {
         return None;
     }
 
-    if let Some(text) = value_text {
-        return Some(text);
+    let val_norm = node
+        .value_text
+        .as_deref()
+        .map(normalize_observer_newlines)
+        .filter(|t| t.chars().count() <= MAX_OBSERVER_TEXT_CHARS);
+    if node
+        .value_text
+        .as_deref()
+        .is_some_and(|t| normalize_observer_newlines(t).chars().count() > MAX_OBSERVER_TEXT_CHARS)
+    {
+        return None;
     }
 
-    if let Ok(unk) = unsafe { node.GetCurrentPattern(UIA_TextPatternId) } {
-        if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
-            if let Ok(range) = unsafe { tp.DocumentRange() } {
-                if let Ok(bstr) = unsafe { range.GetText((MAX_OBSERVER_TEXT_CHARS + 1) as i32) } {
-                    let text = normalize_observer_newlines(&bstr.to_string());
-                    if text.chars().count() <= MAX_OBSERVER_TEXT_CHARS {
-                        return Some(text);
-                    }
-                    return None;
+    let tp_norm = node
+        .text_pattern_text
+        .as_deref()
+        .map(normalize_observer_newlines)
+        .filter(|t| t.chars().count() <= MAX_OBSERVER_TEXT_CHARS);
+    if node
+        .text_pattern_text
+        .as_deref()
+        .is_some_and(|t| normalize_observer_newlines(t).chars().count() > MAX_OBSERVER_TEXT_CHARS)
+    {
+        return None;
+    }
+
+    // Chromium `contenteditable` / Document nodes often expose incomplete or empty ValuePattern
+    // alongside full multiline TextPattern; prefer non-empty TextPattern on Document nodes.
+    if is_document {
+        if let Some(tp) = tp_norm.as_ref().filter(|t| !t.is_empty()) {
+            return Some(tp.clone());
+        }
+        if let Some(vp) = val_norm.as_ref().filter(|t| !t.is_empty()) {
+            return Some(vp.clone());
+        }
+    } else {
+        if let Some(vp) = val_norm.as_ref().filter(|t| !t.is_empty()) {
+            return Some(vp.clone());
+        }
+        if let Some(tp) = tp_norm.as_ref().filter(|t| !t.is_empty()) {
+            return Some(tp.clone());
+        }
+    }
+
+    if tp_norm.is_some()
+        || val_norm.is_some()
+        || node.saw_writable_value
+        || node.has_text_edit_pattern
+    {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+fn collect_uia_node_snapshot(node: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> UiaNodeSnapshot {
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_TextEditPatternId,
+        UIA_TextPatternId, UIA_ValuePatternId,
+    };
+
+    let is_password = uia_is_password(node);
+    let is_enabled = unsafe { node.CurrentIsEnabled() }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let control_type = unsafe { node.CurrentControlType() }
+        .map(|ct| ct.0)
+        .unwrap_or(0);
+    let aria_role = unsafe { node.CurrentAriaRole() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let aria_readonly = unsafe { node.CurrentAriaProperties() }
+        .map(|b| aria_properties_is_readonly(&b.to_string()))
+        .unwrap_or(false);
+    let has_text_edit_pattern = unsafe { node.GetCurrentPattern(UIA_TextEditPatternId) }.is_ok();
+
+    let mut saw_writable_value = false;
+    let mut value_is_readonly = None;
+    let mut value_text = None;
+    if let Ok(unk) = unsafe { node.GetCurrentPattern(UIA_ValuePatternId) } {
+        if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>() {
+            let ro = unsafe { vp.CurrentIsReadOnly() }
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            value_is_readonly = Some(ro);
+            if !ro {
+                saw_writable_value = true;
+                if let Ok(val) = unsafe { vp.CurrentValue() } {
+                    value_text = Some(val.to_string());
                 }
             }
         }
     }
 
-    if saw_writable_value {
-        Some(String::new())
-    } else {
-        None
+    let mut text_pattern_text = None;
+    if value_is_readonly != Some(true) && !aria_readonly && !is_password {
+        if let Ok(unk) = unsafe { node.GetCurrentPattern(UIA_TextPatternId) } {
+            if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
+                if let Ok(range) = unsafe { tp.DocumentRange() } {
+                    if let Ok(bstr) = unsafe { range.GetText((MAX_OBSERVER_TEXT_CHARS + 1) as i32) } {
+                        text_pattern_text = Some(bstr.to_string());
+                    }
+                }
+            }
+        }
     }
+
+    UiaNodeSnapshot {
+        control_type,
+        is_password,
+        is_enabled,
+        aria_role,
+        aria_readonly,
+        has_text_edit_pattern,
+        saw_writable_value,
+        value_is_readonly,
+        value_text,
+        text_pattern_text,
+    }
+}
+
+fn uia_read_node_text(
+    node: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    control_class: &str,
+) -> Option<String> {
+    if uia_is_password(node) {
+        return None;
+    }
+    let snap = collect_uia_node_snapshot(node);
+    read_uia_node_snapshot(&snap, control_class)
+}
+
+fn format_uia_focus_diagnostic(
+    snap: &UiaNodeSnapshot,
+    hops: usize,
+) -> String {
+    format!(
+        "ctype={} role={} en={} pwd={} ro_aria={} ro_vp={:?} vp={} tp={} te={} hops={}",
+        snap.control_type,
+        if snap.aria_role.is_empty() { "-" } else { snap.aria_role.as_str() },
+        snap.is_enabled,
+        snap.is_password,
+        snap.aria_readonly,
+        snap.value_is_readonly,
+        snap.value_text.is_some(),
+        snap.text_pattern_text.is_some(),
+        snap.has_text_edit_pattern,
+        hops
+    )
 }
 
 fn read_focused_uia_baseline(
@@ -615,28 +746,40 @@ fn read_focused_uia_baseline(
     target_hwnd: isize,
     control_class: &str,
     needle: &str,
-) -> Option<(windows::Win32::UI::Accessibility::IUIAutomationElement, String)> {
+) -> Result<(windows::Win32::UI::Accessibility::IUIAutomationElement, String), String> {
     if !is_foreground_hwnd(target_hwnd) {
-        return None;
+        return Err("not_foreground".to_string());
     }
-    let focused = unsafe { uia.GetFocusedElement() }.ok()?;
+    let Ok(focused) = (unsafe { uia.GetFocusedElement() }) else {
+        return Err("get_focused_failed".to_string());
+    };
+    let mut first_snap: Option<UiaNodeSnapshot> = None;
+    let mut hops_checked = 0usize;
     let mut cur = Some(focused);
 
-    for _ in 0..=UIA_MAX_ANCESTOR_HOPS {
+    for hop in 0..=UIA_MAX_ANCESTOR_HOPS {
         let Some(node) = cur else {
             break;
         };
+        hops_checked = hop + 1;
         if uia_is_password(&node) {
-            return None;
+            return Err("password_field".to_string());
         }
-        if let Some(text) = uia_read_node_text(&node, control_class) {
+        let snap = collect_uia_node_snapshot(&node);
+        if first_snap.is_none() {
+            first_snap = Some(snap.clone());
+        }
+        if let Some(text) = read_uia_node_snapshot(&snap, control_class) {
             if text_contains_normalized(&text, needle) {
-                return Some((node, text));
+                return Ok((node, text));
             }
         }
         cur = walker.and_then(|w| unsafe { w.GetParentElement(&node) }.ok());
     }
-    None
+    Err(first_snap
+        .as_ref()
+        .map(|s| format_uia_focus_diagnostic(s, hops_checked))
+        .unwrap_or_else(|| "no_focus_snapshot".to_string()))
 }
 
 fn read_uia_anchor_text(
@@ -701,7 +844,8 @@ fn run_post_paste_watch_loop<FCheck, FFg, FInput, FPoll, FSleep, FEdit>(
     mut poll_text: FPoll,
     mut sleep_fn: FSleep,
     on_edit: FEdit,
-) where
+) -> (super::PostPasteWatchOutcome, usize, Option<usize>)
+where
     FCheck: Fn() -> bool,
     FFg: Fn() -> bool,
     FInput: FnMut() -> Option<u32>,
@@ -709,7 +853,11 @@ fn run_post_paste_watch_loop<FCheck, FFg, FInput, FPoll, FSleep, FEdit>(
     FSleep: FnMut(Duration),
     FEdit: FnOnce(Option<String>, String),
 {
+    use super::PostPasteWatchOutcome;
+
+    let baseline_chars = baseline.chars().count();
     let mut last_observed = baseline.clone();
+    let mut ever_changed = false;
     let mut last_input = input_tick();
     let mut recheck_next_tick = false;
     let mut idle_elapsed = Duration::ZERO;
@@ -720,11 +868,25 @@ fn run_post_paste_watch_loop<FCheck, FFg, FInput, FPoll, FSleep, FEdit>(
         total_elapsed = total_elapsed.saturating_add(timing.poll_interval);
         idle_elapsed = idle_elapsed.saturating_add(timing.poll_interval);
 
-        if !is_current() || !is_foreground() {
+        let cur_ok = is_current();
+        let fg_ok = is_foreground();
+        if !cur_ok || !fg_ok {
             if last_observed != baseline {
+                let edited_chars = last_observed.chars().count();
                 on_edit(Some(baseline), last_observed);
+                let outcome = if !cur_ok {
+                    PostPasteWatchOutcome::FlushedOnSuperseded
+                } else {
+                    PostPasteWatchOutcome::FlushedOnUnfocus
+                };
+                return (outcome, baseline_chars, Some(edited_chars));
             }
-            return;
+            let outcome = if ever_changed {
+                PostPasteWatchOutcome::RevertedToBaseline
+            } else {
+                PostPasteWatchOutcome::IdleNoEdit
+            };
+            return (outcome, baseline_chars, None);
         }
 
         let cur_input = input_tick();
@@ -746,26 +908,60 @@ fn run_post_paste_watch_loop<FCheck, FFg, FInput, FPoll, FSleep, FEdit>(
             Some(latest) => {
                 if latest.trim().is_empty() {
                     if last_observed != baseline {
+                        let edited_chars = last_observed.chars().count();
                         on_edit(Some(baseline), last_observed);
+                        return (
+                            PostPasteWatchOutcome::FlushedOnSubmitEmpty,
+                            baseline_chars,
+                            Some(edited_chars),
+                        );
                     }
-                    return;
+                    let outcome = if ever_changed {
+                        PostPasteWatchOutcome::RevertedToBaseline
+                    } else {
+                        PostPasteWatchOutcome::IdleNoEdit
+                    };
+                    return (outcome, baseline_chars, None);
                 }
                 if latest != last_observed {
                     last_observed = latest;
                     idle_elapsed = Duration::ZERO;
+                    ever_changed = true;
                 }
             }
             None => {
                 if last_observed != baseline {
+                    let edited_chars = last_observed.chars().count();
                     on_edit(Some(baseline), last_observed);
+                    return (
+                        PostPasteWatchOutcome::FlushedOnElementLost,
+                        baseline_chars,
+                        Some(edited_chars),
+                    );
                 }
-                return;
+                let outcome = if ever_changed {
+                    PostPasteWatchOutcome::RevertedToBaseline
+                } else {
+                    PostPasteWatchOutcome::IdleNoEdit
+                };
+                return (outcome, baseline_chars, None);
             }
         }
     }
 
     if last_observed != baseline {
+        let edited_chars = last_observed.chars().count();
         on_edit(Some(baseline), last_observed);
+        let outcome = if total_elapsed >= timing.max_duration {
+            PostPasteWatchOutcome::FlushedOnTimeout
+        } else {
+            PostPasteWatchOutcome::FlushedOnIdleWindow
+        };
+        (outcome, baseline_chars, Some(edited_chars))
+    } else if ever_changed {
+        (PostPasteWatchOutcome::RevertedToBaseline, baseline_chars, None)
+    } else {
+        (PostPasteWatchOutcome::IdleNoEdit, baseline_chars, None)
     }
 }
 
@@ -783,7 +979,25 @@ pub fn spawn_post_paste_observer<F>(
 where
     F: FnOnce(Option<String>, String) + Send + 'static,
 {
-    use super::PostPasteObserverStatus;
+    spawn_post_paste_observer_with_outcome(target_hwnd, pasted_text, is_current, move |base, edited, _report| {
+        if let Some(edited) = edited {
+            on_edit(base, edited);
+        }
+    })
+}
+
+/// Like [`spawn_post_paste_observer`], additionally reporting the non-PII terminal
+/// [`ObserverSessionReport`] when the observer thread exits.
+pub fn spawn_post_paste_observer_with_outcome<F>(
+    target_hwnd: isize,
+    pasted_text: String,
+    is_current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    on_finish: F,
+) -> super::PostPasteObserverStatus
+where
+    F: FnOnce(Option<String>, Option<String>, super::ObserverSessionReport) + Send + 'static,
+{
+    use super::{ObserverSessionReport, PostPasteObserverStatus, PostPasteWatchOutcome};
     let needle = pasted_text.trim().to_string();
     if needle.is_empty() || !is_current() {
         return PostPasteObserverStatus::SkippedDisabled;
@@ -807,9 +1021,10 @@ where
             ObserverTarget::Win32Edit {
                 focus_hwnd,
                 baseline,
-                ..
+                control_class,
             } => {
-                run_post_paste_watch_loop(
+                let mut captured: Option<(Option<String>, String)> = None;
+                let (outcome, baseline_chars, edited_chars) = run_post_paste_watch_loop(
                     baseline,
                     WatchTiming::default(),
                     || is_current(),
@@ -821,47 +1036,107 @@ where
                             .map(|(_, text, _)| text)
                     },
                     |d| thread::sleep(d),
-                    on_edit,
+                    |b, e| captured = Some((b, e)),
                 );
+                let report = ObserverSessionReport {
+                    control_class,
+                    outcome,
+                    baseline_chars,
+                    edited_chars,
+                    uia_diag: None,
+                };
+                match captured {
+                    Some((b, e)) => on_finish(b, Some(e), report),
+                    None => on_finish(None, None, report),
+                }
             }
             ObserverTarget::UiAutomation { control_class } => {
                 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
                 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 
                 let Some(_com_guard) = ComApartmentGuard::init_mta() else {
+                    on_finish(
+                        None,
+                        None,
+                        ObserverSessionReport {
+                            control_class,
+                            outcome: PostPasteWatchOutcome::UiaBaselineNotFound,
+                            baseline_chars: 0,
+                            edited_chars: None,
+                            uia_diag: Some("com_init_failed".to_string()),
+                        },
+                    );
                     return;
                 };
                 let Ok(uia) = (unsafe {
                     CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                 }) else {
+                    on_finish(
+                        None,
+                        None,
+                        ObserverSessionReport {
+                            control_class,
+                            outcome: PostPasteWatchOutcome::UiaBaselineNotFound,
+                            baseline_chars: 0,
+                            edited_chars: None,
+                            uia_diag: Some("uia_cocreate_failed".to_string()),
+                        },
+                    );
                     return;
                 };
 
                 let walker = unsafe { uia.ControlViewWalker() }.ok();
                 let mut settled: Option<(windows::Win32::UI::Accessibility::IUIAutomationElement, String)> = None;
+                let mut last_diag = String::new();
                 for &delay_ms in UIA_SETTLE_DELAYS_MS {
                     if delay_ms > 0 {
                         thread::sleep(Duration::from_millis(delay_ms));
                     }
                     if !is_current() || !is_foreground_hwnd(target_hwnd) {
+                        on_finish(
+                            None,
+                            None,
+                            ObserverSessionReport {
+                                control_class,
+                                outcome: PostPasteWatchOutcome::IdleNoEdit,
+                                baseline_chars: 0,
+                                edited_chars: None,
+                                uia_diag: Some("cancelled_before_baseline".to_string()),
+                            },
+                        );
                         return;
                     }
-                    if let Some(found) = read_focused_uia_baseline(
+                    match read_focused_uia_baseline(
                         &uia,
                         walker.as_ref(),
                         target_hwnd,
                         &control_class,
                         &needle,
                     ) {
-                        settled = Some(found);
-                        break;
+                        Ok(found) => {
+                            settled = Some(found);
+                            break;
+                        }
+                        Err(diag) => last_diag = diag,
                     }
                 }
                 let Some((anchor_el, baseline)) = settled else {
+                    on_finish(
+                        None,
+                        None,
+                        ObserverSessionReport {
+                            control_class,
+                            outcome: PostPasteWatchOutcome::UiaBaselineNotFound,
+                            baseline_chars: 0,
+                            edited_chars: None,
+                            uia_diag: Some(last_diag),
+                        },
+                    );
                     return;
                 };
 
-                run_post_paste_watch_loop(
+                let mut captured: Option<(Option<String>, String)> = None;
+                let (outcome, baseline_chars, edited_chars) = run_post_paste_watch_loop(
                     baseline,
                     WatchTiming::default(),
                     || is_current(),
@@ -877,8 +1152,19 @@ where
                         )
                     },
                     |d| thread::sleep(d),
-                    on_edit,
+                    |b, e| captured = Some((b, e)),
                 );
+                let report = ObserverSessionReport {
+                    control_class,
+                    outcome,
+                    baseline_chars,
+                    edited_chars,
+                    uia_diag: None,
+                };
+                match captured {
+                    Some((b, e)) => on_finish(b, Some(e), report),
+                    None => on_finish(None, None, report),
+                }
             }
         });
 
@@ -1428,7 +1714,7 @@ mod tests {
         let poll_count_idle = Cell::new(0usize);
         let cap_idle = Rc::new(RefCell::new(None));
         let cap_idle_clone = Rc::clone(&cap_idle);
-        run_post_paste_watch_loop(
+        let out1 = run_post_paste_watch_loop(
             "Deploy to Sato.".to_string(),
             timing,
             || true,
@@ -1441,6 +1727,7 @@ mod tests {
             |_| {},
             move |b, e| *cap_idle_clone.borrow_mut() = Some((b, e)),
         );
+        assert_eq!(out1.0, crate::inject::PostPasteWatchOutcome::IdleNoEdit);
         assert_eq!(poll_count_idle.get(), 0);
         assert_eq!(*cap_idle.borrow(), None);
 
@@ -1458,7 +1745,7 @@ mod tests {
         ]);
         let cap_slide = Rc::new(RefCell::new(None));
         let cap_slide_clone = Rc::clone(&cap_slide);
-        run_post_paste_watch_loop(
+        let out2 = run_post_paste_watch_loop(
             "Deploy to Sato.\nUse Grock.".to_string(),
             timing,
             || true,
@@ -1472,6 +1759,7 @@ mod tests {
             |_| {},
             move |b, e| *cap_slide_clone.borrow_mut() = Some((b, e)),
         );
+        assert_eq!(out2.0, crate::inject::PostPasteWatchOutcome::FlushedOnSubmitEmpty);
         assert!(texts.borrow().is_empty(), "idle tick at 12s should skip poll");
         assert_eq!(
             *cap_slide.borrow(),
@@ -1491,7 +1779,7 @@ mod tests {
         ]);
         let cap_rev = Rc::new(RefCell::new(None));
         let cap_rev_clone = Rc::clone(&cap_rev);
-        run_post_paste_watch_loop(
+        let out3 = run_post_paste_watch_loop(
             "Deploy to Sato.".to_string(),
             timing,
             || true,
@@ -1505,6 +1793,7 @@ mod tests {
             |_| {},
             move |b, e| *cap_rev_clone.borrow_mut() = Some((b, e)),
         );
+        assert_eq!(out3.0, crate::inject::PostPasteWatchOutcome::RevertedToBaseline);
         assert_eq!(*cap_rev.borrow(), None);
 
         // Case 4: User edits and then a new dictation supersedes (is_current -> false) -> flushes pending edit.
@@ -1512,7 +1801,7 @@ mod tests {
         let sup_call = Cell::new(0usize);
         let cap_sup = Rc::new(RefCell::new(None));
         let cap_sup_clone = Rc::clone(&cap_sup);
-        run_post_paste_watch_loop(
+        let out4 = run_post_paste_watch_loop(
             "Use Grock.".to_string(),
             timing,
             || {
@@ -1530,6 +1819,7 @@ mod tests {
             |_| {},
             move |b, e| *cap_sup_clone.borrow_mut() = Some((b, e)),
         );
+        assert_eq!(out4.0, crate::inject::PostPasteWatchOutcome::FlushedOnSuperseded);
         assert_eq!(
             *cap_sup.borrow(),
             Some((Some("Use Grock.".to_string()), "Use Groq.".to_string()))
@@ -1539,7 +1829,7 @@ mod tests {
         let cap_tick = Cell::new(0u32);
         let cap_max = Rc::new(RefCell::new(None));
         let cap_max_clone = Rc::clone(&cap_max);
-        run_post_paste_watch_loop(
+        let out5 = run_post_paste_watch_loop(
             "Initial text".to_string(),
             WatchTiming {
                 poll_interval: Duration::from_secs(4),
@@ -1557,6 +1847,7 @@ mod tests {
             |_| {},
             move |b, e| *cap_max_clone.borrow_mut() = Some((b, e)),
         );
+        assert_eq!(out5.0, crate::inject::PostPasteWatchOutcome::FlushedOnTimeout);
         assert_eq!(
             *cap_max.borrow(),
             Some((Some("Initial text".to_string()), "Edited step 4".to_string()))
@@ -1567,7 +1858,7 @@ mod tests {
         let fg_input = Cell::new(77u32);
         let cap_fg = Rc::new(RefCell::new(None));
         let cap_fg_clone = Rc::clone(&cap_fg);
-        run_post_paste_watch_loop(
+        let out6 = run_post_paste_watch_loop(
             "Deploy to Sato.".to_string(),
             timing,
             || true,
@@ -1585,6 +1876,7 @@ mod tests {
             |_| {},
             move |b, e| *cap_fg_clone.borrow_mut() = Some((b, e)),
         );
+        assert_eq!(out6.0, crate::inject::PostPasteWatchOutcome::FlushedOnUnfocus);
         assert_eq!(
             *cap_fg.borrow(),
             Some((Some("Deploy to Sato.".to_string()), "Deploy to Sotto.".to_string()))
@@ -1595,7 +1887,7 @@ mod tests {
         let lost_polls = RefCell::new(vec![Some("Run cube control.".to_string()), None]);
         let cap_lost = Rc::new(RefCell::new(None));
         let cap_lost_clone = Rc::clone(&cap_lost);
-        run_post_paste_watch_loop(
+        let out7 = run_post_paste_watch_loop(
             "Run cube ctrl.".to_string(),
             timing,
             || true,
@@ -1609,6 +1901,7 @@ mod tests {
             |_| {},
             move |b, e| *cap_lost_clone.borrow_mut() = Some((b, e)),
         );
+        assert_eq!(out7.0, crate::inject::PostPasteWatchOutcome::FlushedOnElementLost);
         assert_eq!(
             *cap_lost.borrow(),
             Some((Some("Run cube ctrl.".to_string()), "Run cube control.".to_string()))
@@ -1629,6 +1922,245 @@ mod tests {
         assert_eq!(hits, 1);
         let learned: Vec<&str> = cfg.learned_suggestions.iter().map(|s| s.to.as_str()).collect();
         assert_eq!(learned, vec!["Sotto"]);
+
+        // Case 9: Editing then pausing past 12s idle window flushes via FlushedOnIdleWindow.
+        let idle_flush_ticks = Cell::new(0u32);
+        let cap_idle_flush = Rc::new(RefCell::new(None));
+        let cap_idle_flush_c = Rc::clone(&cap_idle_flush);
+        let out9 = run_post_paste_watch_loop(
+            "Check Sato docs.".to_string(),
+            timing,
+            || true,
+            || true,
+            || {
+                let t = idle_flush_ticks.get();
+                idle_flush_ticks.set(t + 1);
+                if t == 0 { Some(1) } else { Some(2) }
+            },
+            || Some("Check Sotto docs.".to_string()),
+            |_| {},
+            move |b, e| *cap_idle_flush_c.borrow_mut() = Some((b, e)),
+        );
+        assert_eq!(out9.0, crate::inject::PostPasteWatchOutcome::FlushedOnIdleWindow);
+        assert_eq!(
+            *cap_idle_flush.borrow(),
+            Some((Some("Check Sato docs.".to_string()), "Check Sotto docs.".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_chromium_uia_contenteditable_document_and_readonly_guards() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+            UIA_GroupControlTypeId,
+        };
+
+        // 1. Gemini/ProseMirror-style Chromium <div contenteditable="true">: Document + TextEditPattern, NO ValuePattern.
+        let gemini_doc = UiaNodeSnapshot {
+            control_type: UIA_DocumentControlTypeId.0,
+            is_enabled: true,
+            aria_role: "textbox".to_string(),
+            has_text_edit_pattern: true,
+            text_pattern_text: Some("Ask about NT34\rSecond line".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_uia_node_snapshot(&gemini_doc, "Chrome_WidgetWin_1").as_deref(),
+            Some("Ask about NT34\nSecond line")
+        );
+
+        // 2. Chromium rich-text Document with only AriaRole("textbox") + TextPattern (no TextEditPattern or ValuePattern).
+        let aria_textbox_doc = UiaNodeSnapshot {
+            control_type: UIA_DocumentControlTypeId.0,
+            is_enabled: true,
+            aria_role: "textbox".to_string(),
+            text_pattern_text: Some("Deploy to Sato.".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_uia_node_snapshot(&aria_textbox_doc, "Chrome_RenderWidgetHostHWND").as_deref(),
+            Some("Deploy to Sato.")
+        );
+
+        // 3. Chromium custom Group/Widget with role="textbox" and writable TextPattern.
+        let custom_aria_box = UiaNodeSnapshot {
+            control_type: UIA_GroupControlTypeId.0,
+            is_enabled: true,
+            aria_role: "SearchBox".to_string(),
+            text_pattern_text: Some("query t3 code".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_uia_node_snapshot(&custom_aria_box, "Chrome_WidgetWin_1").as_deref(),
+            Some("query t3 code")
+        );
+
+        // 4. Chromium Document where ValuePattern is empty/stale while TextPattern holds multiline text.
+        let doc_prefers_text_pattern = UiaNodeSnapshot {
+            control_type: UIA_DocumentControlTypeId.0,
+            is_enabled: true,
+            has_text_edit_pattern: true,
+            saw_writable_value: true,
+            value_is_readonly: Some(false),
+            value_text: Some("truncated".to_string()),
+            text_pattern_text: Some("Line 1\rLine 2".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_uia_node_snapshot(&doc_prefers_text_pattern, "Chrome_WidgetWin_1").as_deref(),
+            Some("Line 1\nLine 2")
+        );
+
+        // 5. Read-only web page <body> (Document without textbox role, writable ValuePattern, or TextEditPattern) -> skipped!
+        let readonly_webpage = UiaNodeSnapshot {
+            control_type: UIA_DocumentControlTypeId.0,
+            is_enabled: true,
+            aria_role: "document".to_string(),
+            text_pattern_text: Some("Article body text on website".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(read_uia_node_snapshot(&readonly_webpage, "Chrome_WidgetWin_1"), None);
+
+        // 6. Guards: aria-readonly=true, ValuePattern IsReadOnly=true, disabled, password, and >MAX_OBSERVER_TEXT_CHARS -> skipped!
+        assert!(aria_properties_is_readonly("multiline=true;readonly=true"));
+        assert!(!aria_properties_is_readonly("multiline=true;readonly=false"));
+
+        let ro_aria_doc = UiaNodeSnapshot {
+            aria_readonly: true,
+            ..gemini_doc.clone()
+        };
+        assert_eq!(read_uia_node_snapshot(&ro_aria_doc, "Chrome_WidgetWin_1"), None);
+
+        let ro_vp_edit = UiaNodeSnapshot {
+            control_type: UIA_EditControlTypeId.0,
+            is_enabled: true,
+            value_is_readonly: Some(true),
+            value_text: Some("readonly".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(read_uia_node_snapshot(&ro_vp_edit, "Chrome_WidgetWin_1"), None);
+
+        let disabled_combo = UiaNodeSnapshot {
+            control_type: UIA_ComboBoxControlTypeId.0,
+            is_enabled: false,
+            value_text: Some("disabled".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(read_uia_node_snapshot(&disabled_combo, "Chrome_WidgetWin_1"), None);
+
+        let pwd_edit = UiaNodeSnapshot {
+            control_type: UIA_EditControlTypeId.0,
+            is_enabled: true,
+            is_password: true,
+            value_text: Some("secret123".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(read_uia_node_snapshot(&pwd_edit, "Chrome_WidgetWin_1"), None);
+
+        let huge_doc = UiaNodeSnapshot {
+            text_pattern_text: Some("x".repeat(MAX_OBSERVER_TEXT_CHARS + 1)),
+            ..gemini_doc
+        };
+        assert_eq!(read_uia_node_snapshot(&huge_doc, "Chrome_WidgetWin_1"), None);
+
+        assert!(format_uia_focus_diagnostic(&readonly_webpage, 3).contains("role=document"));
+    }
+
+    #[test]
+    fn test_uia_real_element_from_handle_reads_edit_and_richedit_documents() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP,
+        };
+
+        struct HwndGuard(*mut std::ffi::c_void);
+        impl Drop for HwndGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        let _com_guard = ComApartmentGuard::init_mta().expect("MTA COM init");
+        let uia = unsafe {
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        }
+        .expect("CUIAutomation instantiation");
+
+        // 1. Real unshown Win32 EDIT window wrapped in real COM IUIAutomationElement (zero focus steal).
+        let edit_class: Vec<u16> = "EDIT\0".encode_utf16().collect();
+        let edit_text: Vec<u16> = "Chrome NT34 edit\0".encode_utf16().collect();
+        let edit_hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                edit_class.as_ptr(),
+                edit_text.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!edit_hwnd.is_null(), "unshown EDIT HWND must create cleanly");
+        let _edit_guard = HwndGuard(edit_hwnd);
+
+        let uia_edit = unsafe { uia.ElementFromHandle(HWND(edit_hwnd)) }
+            .expect("UIA ElementFromHandle must succeed on Win32 EDIT");
+        assert_eq!(
+            uia_read_node_text(&uia_edit, "Chrome_WidgetWin_1").as_deref(),
+            Some("Chrome NT34 edit")
+        );
+
+        // 2. Real unshown msftedit.dll RICHEDIT50W (UIA Document + TextPattern + TextEditPattern).
+        let msft = unsafe {
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryW(windows_sys::w!("msftedit.dll"))
+        };
+        assert!(!msft.is_null(), "msftedit.dll must load on Windows");
+        let rich_class: Vec<u16> = "RICHEDIT50W\0".encode_utf16().collect();
+        let rich_text: Vec<u16> = "First line\r\nSecond NT34 line\0".encode_utf16().collect();
+        // ES_MULTILINE (0x0004)
+        let rich_hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                rich_class.as_ptr(),
+                rich_text.as_ptr(),
+                WS_POPUP | 0x0004,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!rich_hwnd.is_null(), "unshown RICHEDIT50W HWND must create cleanly");
+        let _rich_guard = HwndGuard(rich_hwnd);
+
+        let uia_rich = unsafe { uia.ElementFromHandle(HWND(rich_hwnd)) }
+            .expect("UIA ElementFromHandle must succeed on RICHEDIT50W");
+        let rich_snap = collect_uia_node_snapshot(&uia_rich);
+        assert!(
+            rich_snap.has_text_edit_pattern || rich_snap.saw_writable_value,
+            "RICHEDIT50W UIA element should expose writable/editable pattern: {rich_snap:?}"
+        );
+        let read_back = uia_read_node_text(&uia_rich, "Chrome_WidgetWin_1")
+            .expect("uia_read_node_text must read multiline RICHEDIT50W document through UIA COM");
+        assert!(
+            read_back.contains("Second NT34 line"),
+            "unexpected UIA rich text read: {read_back:?}"
+        );
     }
 
     #[test]

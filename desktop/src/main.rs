@@ -1755,51 +1755,70 @@ fn maybe_observe_post_paste_correction(
         Arc::new(move || OBSERVER_GEN.load(Ordering::Relaxed) == watch_gen);
 
     let app_for_closure = app_name.clone();
-    let status = inject::spawn_post_paste_observer(
+    let app_for_outcome = app_name.clone();
+    let status = inject::spawn_post_paste_observer_with_outcome(
         target_hwnd,
         cleaned_text.clone(),
         is_current,
-        move |baseline, edited| {
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            match config::AppConfig::mutate_locked(|cfg| {
-                let changed = app_logic::record_correction_diff(
-                    cfg,
-                    &cleaned_text,
-                    baseline.as_deref(),
-                    &edited,
-                    &app_for_closure,
-                    now_ms,
-                );
-                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
-                (changed > 0, (changed, cfg.clone()))
-            }) {
-                Ok((changed, cfg)) => {
-                    if changed > 0 {
-                        println!(
-                            "[AutoLearn] Captured {} post-paste correction suggestion(s) from {}",
-                            changed, app_for_closure
-                        );
-                        telemetry::record_event(
-                            "auto_learn_captured",
-                            serde_json::json!({
-                                "source": "post_paste_observer",
-                                "source_app": app_for_closure,
-                                "suggestions_added": changed,
-                                "queue_len": cfg.learned_suggestions.len(),
-                            }),
-                        );
-                        let _ = slint::invoke_from_event_loop(move || {
-                            with_studio(|s| {
-                                sync_dictionary_ui(s, &cfg);
-                                sync_studio_dimensions(s, true);
+        move |baseline, edited_opt, report| {
+            let mut suggestions_added = 0usize;
+            let diff_detected = edited_opt.is_some();
+            if let Some(edited) = edited_opt {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                match config::AppConfig::mutate_locked(|cfg| {
+                    let changed = app_logic::record_correction_diff(
+                        cfg,
+                        &cleaned_text,
+                        baseline.as_deref(),
+                        &edited,
+                        &app_for_closure,
+                        now_ms,
+                    );
+                    LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+                    (changed > 0, (changed, cfg.clone()))
+                }) {
+                    Ok((changed, cfg)) => {
+                        suggestions_added = changed;
+                        if changed > 0 {
+                            println!(
+                                "[AutoLearn] Captured {} post-paste correction suggestion(s) from {}",
+                                changed, app_for_closure
+                            );
+                            telemetry::record_event(
+                                "auto_learn_captured",
+                                serde_json::json!({
+                                    "source": "post_paste_observer",
+                                    "source_app": app_for_closure,
+                                    "suggestions_added": changed,
+                                    "queue_len": cfg.learned_suggestions.len(),
+                                }),
+                            );
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_studio(|s| {
+                                    sync_dictionary_ui(s, &cfg);
+                                    sync_studio_dimensions(s, true);
+                                });
                             });
-                        });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[AutoLearn Error] Failed to persist suggestions: {}", e);
                     }
                 }
-                Err(e) => {
-                    eprintln!("[AutoLearn Error] Failed to persist suggestions: {}", e);
-                }
             }
+            telemetry::record_event(
+                "auto_learn_observer_outcome",
+                serde_json::json!({
+                    "outcome": report.outcome.as_label(),
+                    "control_class": report.control_class,
+                    "target_app": app_for_outcome,
+                    "baseline_chars": report.baseline_chars,
+                    "edited_chars": report.edited_chars,
+                    "diff_detected": diff_detected,
+                    "suggestions_added": suggestions_added,
+                    "uia_diag": report.uia_diag,
+                }),
+            );
         },
     );
     if !matches!(status, inject::PostPasteObserverStatus::SkippedDisabled) {

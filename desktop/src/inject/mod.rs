@@ -33,6 +33,46 @@ impl PostPasteObserverStatus {
     }
 }
 
+/// Terminal lifecycle outcome reported once when the bounded post-paste observer exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostPasteWatchOutcome {
+    UiaBaselineNotFound,
+    IdleNoEdit,
+    RevertedToBaseline,
+    FlushedOnIdleWindow,
+    FlushedOnSubmitEmpty,
+    FlushedOnUnfocus,
+    FlushedOnElementLost,
+    FlushedOnSuperseded,
+    FlushedOnTimeout,
+}
+
+impl PostPasteWatchOutcome {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::UiaBaselineNotFound => "uia_baseline_not_found",
+            Self::IdleNoEdit => "idle_no_edit",
+            Self::RevertedToBaseline => "reverted_to_baseline",
+            Self::FlushedOnIdleWindow => "flushed_on_idle_window",
+            Self::FlushedOnSubmitEmpty => "flushed_on_submit_empty",
+            Self::FlushedOnUnfocus => "flushed_on_unfocus",
+            Self::FlushedOnElementLost => "flushed_on_element_lost",
+            Self::FlushedOnSuperseded => "flushed_on_superseded",
+            Self::FlushedOnTimeout => "flushed_on_timeout",
+        }
+    }
+}
+
+/// Non-PII summary emitted once when a post-paste observer thread finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObserverSessionReport {
+    pub control_class: String,
+    pub outcome: PostPasteWatchOutcome,
+    pub baseline_chars: usize,
+    pub edited_chars: Option<usize>,
+    pub uia_diag: Option<String>,
+}
+
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -131,13 +171,31 @@ pub fn send_ctrl_v() -> Result<(), String> {
 
 #[cfg(not(target_os = "windows"))]
 pub fn spawn_post_paste_observer<F>(
-    _target_hwnd: isize,
-    _pasted_text: String,
-    _is_current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-    _on_edit: F,
+    target_hwnd: isize,
+    pasted_text: String,
+    is_current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    on_edit: F,
 ) -> PostPasteObserverStatus
 where
     F: FnOnce(Option<String>, String) + Send + 'static,
+{
+    spawn_post_paste_observer_with_outcome(target_hwnd, pasted_text, is_current, move |base, edited, report| {
+        if let Some(edited) = edited {
+            on_edit(base, edited);
+        }
+        let _ = report;
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn spawn_post_paste_observer_with_outcome<F>(
+    _target_hwnd: isize,
+    _pasted_text: String,
+    _is_current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    _on_finish: F,
+) -> PostPasteObserverStatus
+where
+    F: FnOnce(Option<String>, Option<String>, ObserverSessionReport) + Send + 'static,
 {
     // No-op on non-Windows targets (zero background activity / zero AT-SPI2 dependency).
     PostPasteObserverStatus::SkippedDisabled
