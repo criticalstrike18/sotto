@@ -79,18 +79,3 @@ pub const PILL_WIDTHS: [[f32; 3]; 5] = [
     [60.0, 64.0, 68.0],   // Success: Minimal / Ring / Double Pip
     [60.0, 60.0, 64.0],   // Error: Exclamation / Breath / Triangle Flash
 ];
-
-// --- Sharpness -----------------------------------------------------------------
-/// True when a logical-px length lands exactly on a physical pixel grid.
-pub fn is_crisp_at_scale(logical_px: f32, scale: f32) -> bool {
-    let phys = logical_px * scale;
-    (phys - phys.round()).abs() < 1e-4
-}
-
-/// Minimum pointer target edge, px (WCAG 2.2 AA §2.5.8).
-pub const MIN_TARGET_PX: f32 = 24.0;
-/// Copy button geometry in history_card.slint.
-pub const COPY_BUTTON_W: f32 = 72.0;
-pub const COPY_BUTTON_H: f32 = 24.0;
-/// Body text readability floor, px (transcript is 13.5px).
-pub const MIN_BODY_FONT_PX: f32 = 10.5;

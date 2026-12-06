@@ -64,7 +64,7 @@ fn is_trivial_english_word(lower_alnum: &str) -> bool {
 }
 
 fn normalize_newlines(s: &str) -> String {
-    s.replace("\r\n", "\n")
+    s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn strip_token_edges(raw: &str) -> &str {
@@ -651,6 +651,23 @@ pub fn builtin_auto_learn_eval_cases() -> Vec<AutoLearnEvalCase> {
             pasted: "Open https://old.example.com/a?x=1 and paste abcdef0123456789abcdef.",
             control_before: None,
             control_after: "Open https://new.example.com/b?y=2 and paste fedcba9876543210fedcba.",
+            expected: vec![],
+        },
+        AutoLearnEvalCase {
+            id: "al_uia_cr_multiline_composer_edit",
+            pasted: "Deploy to Sato.\nUse Grock.",
+            control_before: Some("Notes above\rDeploy to Sato.\rUse Grock.\rNotes below"),
+            control_after: "Notes above\rDeploy to Sotto.\rUse Groq.\rNotes below",
+            expected: vec![
+                (CorrectionKind::Vocabulary, "Sotto", "Sotto"),
+                (CorrectionKind::Vocabulary, "Groq", "Groq"),
+            ],
+        },
+        AutoLearnEvalCase {
+            id: "al_protected_common_word_and_false_friend_rejected",
+            pasted: "Check our spot portfolio today.",
+            control_before: None,
+            control_after: "Review our spot portfolio tomorrow.",
             expected: vec![],
         },
     ]

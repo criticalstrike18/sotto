@@ -57,62 +57,33 @@ fn approx(actual: f32, expected: f32, what: &str) {
 }
 
 #[test]
-fn test_stats_bar_rows_optically_centered() {
-    let s = studio();
-    s.set_history_count(3);
-
-    let bar = find_one(&s, "StudioWindow::stats-bar");
-    let chips = find_one(&s, "StudioWindow::chips-row");
-    let actions = find_one(&s, "StudioWindow::actions-row");
-
-    let bar_pos = bar.absolute_position();
-    let bar_size = bar.size();
-    approx(bar_size.height, 44.0, "stats bar height");
-
-    for (name, row) in [("chips", chips), ("actions", actions)] {
-        let pos = row.absolute_position();
-        let size = row.size();
-        approx(
-            pos.y + size.height / 2.0,
-            bar_pos.y + bar_size.height / 2.0,
-            &format!("{name} row centered in bar"),
-        );
-    }
-}
-
-#[test]
-fn test_purge_button_inside_bar() {
-    let s = studio();
-    s.set_history_count(5);
-
-    let bar = find_one(&s, "StudioWindow::stats-bar");
-    let purge = find_one(&s, "StudioWindow::purge-btn");
-
-    let bar_pos = bar.absolute_position();
-    let bar_size = bar.size();
-    let purge_pos = purge.absolute_position();
-    let purge_size = purge.size();
-
-    assert!(purge_size.width > 0.0 && purge_size.height > 0.0, "purge must have size");
-    approx(
-        purge_pos.y + purge_size.height / 2.0,
-        bar_pos.y + bar_size.height / 2.0,
-        "purge centered in bar",
-    );
-    assert!(
-        purge_pos.x >= bar_pos.x - 1.0
-            && purge_pos.x + purge_size.width <= bar_pos.x + bar_size.width + 1.0,
-        "purge must stay inside the bar horizontally"
-    );
-}
-
-#[test]
-fn test_purge_armed_buttons_inside_bar() {
+fn test_purge_button_states_inside_bar() {
     let s = studio();
     s.set_history_count(5);
     s.set_provider_chip_text("Groq whisper-large-v3-turbo".into());
-    s.set_purge_confirm_armed(true);
 
+    {
+        let bar = find_one(&s, "StudioWindow::stats-bar");
+        let purge = find_one(&s, "StudioWindow::purge-btn");
+        let bar_pos = bar.absolute_position();
+        let bar_size = bar.size();
+        let purge_pos = purge.absolute_position();
+        let purge_size = purge.size();
+
+        assert!(purge_size.width > 0.0 && purge_size.height > 0.0, "purge must have size");
+        approx(
+            purge_pos.y + purge_size.height / 2.0,
+            bar_pos.y + bar_size.height / 2.0,
+            "purge centered in bar",
+        );
+        assert!(
+            purge_pos.x >= bar_pos.x - 1.0
+                && purge_pos.x + purge_size.width <= bar_pos.x + bar_size.width + 1.0,
+            "purge must stay inside the bar horizontally"
+        );
+    }
+
+    s.set_purge_confirm_armed(true);
     for (w, h) in [(760u32, 600u32), (1040u32, 840u32)] {
         s.window().set_size(slint::PhysicalSize::new(w, h));
         let bar = find_one(&s, "StudioWindow::stats-bar");
@@ -148,19 +119,30 @@ fn test_purge_armed_buttons_inside_bar() {
 }
 
 #[test]
-fn test_scrollbar_thumb_inside_track() {
+fn test_history_scrollbar_track_and_gutter() {
     let s = studio();
-    let items: Vec<HistoryItem> = (0..8)
-        .map(|i| item(i, &"A reasonably long dictation transcript. ".repeat(6)))
-        .collect();
+    s.window().set_size(slint::PhysicalSize::new(1040, 840));
+    let items: Vec<HistoryItem> = (0..10).map(|i| item(i, &"A reasonably long dictation transcript. ".repeat(4))).collect();
     s.set_history_items(ModelRc::from(Rc::new(VecModel::from(items))));
-    s.set_history_count(8);
-    // Force scrollable state regardless of backend metrics.
+    s.set_history_count(10);
     s.set_history_content_height(3000.0);
+
+    let container = find_one(&s, "StudioWindow::history-container");
+    let cpos = container.absolute_position();
+    let csize = container.size();
+    let gutter = find_one(&s, "StudioWindow::scroll-gutter");
+    let gpos = gutter.absolute_position();
+    let gsize = gutter.size();
+
+    approx(gsize.width, 22.0, "gutter width");
+    approx(
+        gpos.x + gsize.width,
+        cpos.x + csize.width,
+        "gutter pinned to container right edge",
+    );
 
     let track = find_one(&s, "StudioWindow::scrollbar-track");
     let thumb = find_one(&s, "StudioWindow::scrollbar-thumb");
-
     let track_pos = track.absolute_position();
     let track_size = track.size();
     let thumb_pos = thumb.absolute_position();
@@ -177,30 +159,23 @@ fn test_scrollbar_thumb_inside_track() {
         track_pos.x + track_size.width / 2.0,
         "thumb centered in track",
     );
-}
-
-#[test]
-fn test_tab_bar_present_and_sized() {
-    let s = studio();
-    let tabs = find_one(&s, "StudioWindow::studio-tabs");
-    let size = tabs.size();
-    approx(size.height, 36.0, "tab bar height");
-    assert!(size.width >= 400.0, "tab bar must fit three tabs");
-
-    let logo = find_one(&s, "StudioWindow::brand-logo");
-    let lpos = logo.absolute_position();
-    let lsize = logo.size();
-    let tpos = tabs.absolute_position();
     assert!(
-        lsize.width >= 90.0 && lsize.width <= 180.0,
-        "integrated brand lockup width must fit SVG mark + Sotto wordmark cleanly, got {}",
-        lsize.width
+        track_pos.x >= gpos.x - 1.0 && track_pos.x + track_size.width <= gpos.x + gsize.width + 1.0,
+        "track must stay inside the gutter"
     );
-    approx(lsize.height, 36.0, "brand logo height matches tab bar");
-    assert!(
-        lpos.x + lsize.width < tpos.x,
-        "brand logo must stay clear to the left of studio tabs"
-    );
+
+    let mut it = ElementHandle::find_by_element_id(&s, "HistoryCard::copy-btn");
+    let mut count = 0;
+    while let Some(btn) = it.next() {
+        let pos = btn.absolute_position();
+        let size = btn.size();
+        assert!(
+            pos.x + size.width <= gpos.x + 1.0,
+            "card content must not reach into the gutter"
+        );
+        count += 1;
+    }
+    assert!(count > 0, "must find card buttons");
 }
 
 #[test]
@@ -264,24 +239,19 @@ fn test_last_card_reachable_at_max_scroll() {
 
 #[test]
 fn test_estimator_calibrated_against_layout() {
-    // The content-height estimator must match laid-out card heights, or the
-    // list drifts (cutoff when short, void when tall). History: base 78
-    // clipped tails (-3px/card); base 83 + line 19 voided them (+5px/card).
-    // Calibrated truth: single-line = 81px, 3-line = 115px, at 1040px.
-    // Multi-width: residuals must stay within ±2px/card at 760/1040/1440.
-    for width in [760u32, 1040u32, 1440u32] {
-        let s = studio();
-        s.window().set_size(slint::PhysicalSize::new(width, 840));
-        let long_body = "The first thing I'm going to do is to make a video of the video. I'm going to show you how to use the video. I am now at the end of the day. ";
-        let items: Vec<HistoryItem> = vec![
-            item(0, "Short one."),
-            item(1, "Short two."),
-            item(2, &long_body.repeat(3)),
-            item(3, &long_body.repeat(3)),
-        ];
-        s.set_history_items(ModelRc::from(Rc::new(VecModel::from(items))));
-        s.set_history_count(4);
+    let s = studio();
+    let long_body = "The first thing I'm going to do is to make a video of the video. I'm going to show you how to use the video. I am now at the end of the day. ";
+    let items: Vec<HistoryItem> = vec![
+        item(0, "Short one."),
+        item(1, "Short two."),
+        item(2, &long_body.repeat(3)),
+        item(3, &long_body.repeat(3)),
+    ];
+    s.set_history_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    s.set_history_count(4);
 
+    for width in [760u32, 1040u32, 1440u32] {
+        s.window().set_size(slint::PhysicalSize::new(width, 840));
         let cards = ElementHandle::find_by_element_type_name(&s, "HistoryCard");
         let heights: Vec<f32> = cards.collect::<Vec<_>>().iter().map(|c| c.size().height).collect();
         assert_eq!(heights.len(), 4, "all four cards must lay out at {width}px");
@@ -296,14 +266,12 @@ fn test_estimator_calibrated_against_layout() {
             est(&long_body.repeat(3)),
         ];
 
-        // Order-independent aggregate: total rendered vs total estimated.
         let measured: f32 = heights.iter().sum();
         let predicted: f32 = expected.iter().sum();
         assert!(
             (measured - predicted).abs() <= 8.0,
             "at {width}px: estimator total {predicted:.0} must match laid-out total {measured:.0} (±2px/card)"
         );
-        // Single-line cards pin the base constant exactly (the two shortest).
         let mut ordered = heights.clone();
         ordered.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for h in ordered.iter().take(2) {
@@ -314,67 +282,45 @@ fn test_estimator_calibrated_against_layout() {
         }
     }
 }
-#[test]
-fn test_scrollbar_gutter_clearance() {
-    // The scrollbar lives in a dedicated 22px gutter: track inside gutter,
-    // gutter pinned to the container's right edge, and no card content
-    // (copy buttons = rightmost card elements) may reach into it.
-    let s = studio();
-    s.window().set_size(slint::PhysicalSize::new(1040, 840));
-    let items: Vec<HistoryItem> = (0..10).map(|i| item(i, "A normal dictation note for gutter clearance.")).collect();
-    s.set_history_items(ModelRc::from(Rc::new(VecModel::from(items))));
-    s.set_history_count(10);
-    s.set_history_content_height(3000.0);
-
-    let container = find_one(&s, "StudioWindow::history-container");
-    let cpos = container.absolute_position();
-    let csize = container.size();
-    let gutter = find_one(&s, "StudioWindow::scroll-gutter");
-    let gpos = gutter.absolute_position();
-    let gsize = gutter.size();
-
-    approx(gsize.width, 22.0, "gutter width");
-    approx(
-        gpos.x + gsize.width,
-        cpos.x + csize.width,
-        "gutter pinned to container right edge",
-    );
-
-    let track = find_one(&s, "StudioWindow::scrollbar-track");
-    let tpos = track.absolute_position();
-    let tsize = track.size();
-    assert!(
-        tpos.x >= gpos.x - 1.0 && tpos.x + tsize.width <= gpos.x + gsize.width + 1.0,
-        "track must stay inside the gutter"
-    );
-
-    let mut it = ElementHandle::find_by_element_id(&s, "HistoryCard::copy-btn");
-    let mut count = 0;
-    while let Some(btn) = it.next() {
-        let pos = btn.absolute_position();
-        let size = btn.size();
-        assert!(
-            pos.x + size.width <= gpos.x + 1.0,
-            "card content must not reach into the gutter"
-        );
-        count += 1;
-    }
-    assert!(count > 0, "must find card buttons");
-}
 
 #[test]
-fn test_chrome_stable_across_sizes() {
+fn test_studio_chrome_and_tabs_geometry() {
     let s = studio();
     s.set_history_count(4);
     for (w, h) in [(760u32, 600u32), (1440u32, 900u32)] {
         s.window().set_size(slint::PhysicalSize::new(w, h));
         let bar = find_one(&s, "StudioWindow::stats-bar");
-        approx(bar.size().height, 44.0, &format!("bar height at {w}x{h}"));
+        let bar_pos = bar.absolute_position();
+        let bar_size = bar.size();
+        approx(bar_size.height, 44.0, &format!("bar height at {w}x{h}"));
+        for (name, row) in [
+            ("chips", find_one(&s, "StudioWindow::chips-row")),
+            ("actions", find_one(&s, "StudioWindow::actions-row")),
+        ] {
+            let pos = row.absolute_position();
+            let size = row.size();
+            approx(
+                pos.y + size.height / 2.0,
+                bar_pos.y + bar_size.height / 2.0,
+                &format!("{name} row centered in bar at {w}x{h}"),
+            );
+        }
+
         let tabs = find_one(&s, "StudioWindow::studio-tabs");
         approx(tabs.size().height, 36.0, &format!("tab height at {w}x{h}"));
-        // Viewport formulas must match actual Slint container heights:
-        // Tab 0 history-container = h - 156 (CHROME_RESERVED_PX)
-        // Tab 1/2 content containers = h - 100 (CONTENT_CHROME_RESERVED_PX)
+        assert!(tabs.size().width >= 400.0, "tab bar must fit tabs at {w}x{h}");
+
+        let logo = find_one(&s, "StudioWindow::brand-logo");
+        let lpos = logo.absolute_position();
+        let lsize = logo.size();
+        assert!(
+            lsize.width >= 90.0 && lsize.width <= 180.0,
+            "integrated brand lockup width out of bounds: {}",
+            lsize.width
+        );
+        approx(lsize.height, 36.0, &format!("brand logo height at {w}x{h}"));
+        assert!(lpos.x + lsize.width < tabs.absolute_position().x);
+
         approx(
             s.get_history_viewport_height(),
             h as f32 - sotto_desktop::smooth_scroll::CHROME_RESERVED_PX,
@@ -506,94 +452,6 @@ fn test_no_excess_void_on_customization_tab_at_max_scroll() {
 }
 
 #[test]
-fn test_virtualized_history_matches_full_list_geometry() {
-    use sotto_desktop::smooth_scroll::{
-        chars_per_line_for, compute_history_layout, compute_virtual_window, VIRTUAL_CUSHION_PX,
-    };
-
-    let make_items = || -> Vec<HistoryItem> {
-        (0..80)
-            .map(|i| {
-                let text = if i % 5 == 0 {
-                    format!("Item #{i}: longer multi-line dictation transcript to test variable heights cleanly across virtualization slices.")
-                } else {
-                    format!("Item #{i}: short dictation.")
-                };
-                item(i, &text)
-            })
-            .collect()
-    };
-
-    // Baseline: non-virtualized full list
-    let full = studio();
-    full.window().set_size(slint::PhysicalSize::new(1040, 840));
-    let full_items = make_items();
-    let full_cpl = chars_per_line_for(1040, full.window().scale_factor().max(1.0));
-    let layout = compute_history_layout(
-        full_items.iter().map(|it| it.transcript.as_str()),
-        full_cpl,
-    );
-    let view_h = full.get_history_viewport_height();
-    full.set_history_items(ModelRc::from(Rc::new(VecModel::from(full_items))));
-    full.set_history_count(80);
-    full.set_history_content_height(layout.total_content_h.max(view_h));
-
-    // Virtualized: renders only slice + spacers
-    let virt = studio();
-    virt.window().set_size(slint::PhysicalSize::new(1040, 840));
-    let virt_items = make_items();
-    virt.set_history_virtualized(true);
-    virt.set_history_count(80);
-    virt.set_history_content_height(layout.total_content_h.max(view_h));
-
-    let max_scroll = (layout.total_content_h - view_h).max(0.0);
-    for scroll_y in [0.0f32, 1400.0, max_scroll] {
-        full.set_history_viewport_y(-scroll_y);
-        virt.set_history_viewport_y(-scroll_y);
-
-        let win = compute_virtual_window(&layout, scroll_y, view_h, VIRTUAL_CUSHION_PX)
-            .expect("virtual window must exist");
-        let slice = virt_items[win.first_idx..=win.last_idx].to_vec();
-        virt.set_top_spacer_height(win.top_spacer);
-        virt.set_bottom_spacer_height(win.bottom_spacer);
-        virt.set_visible_history_items(ModelRc::from(Rc::new(VecModel::from(slice))));
-
-        let full_cards: Vec<(f32, f32)> = ElementHandle::find_by_element_type_name(&full, "HistoryCard")
-            .map(|c| (c.absolute_position().y, c.size().height))
-            .collect();
-        let virt_cards: Vec<(f32, f32)> = ElementHandle::find_by_element_type_name(&virt, "HistoryCard")
-            .map(|c| (c.absolute_position().y, c.size().height))
-            .collect();
-
-        // Virtualized DOM holds far fewer HistoryCard widgets than 80.
-        assert!(
-            virt_cards.len() <= 24,
-            "at scroll={scroll_y}: virtualized mode must render <= 24 cards, rendered {}",
-            virt_cards.len()
-        );
-        // Every visible card in full_cards inside the viewport must appear at the matching Y in virt_cards.
-        let container = find_one(&full, "StudioWindow::history-container");
-        let ctop = container.absolute_position().y;
-        let cbot = ctop + container.size().height;
-        let visible_full: Vec<_> = full_cards
-            .iter()
-            .filter(|(y, h)| *y + *h >= ctop + 1.0 && *y <= cbot - 1.0)
-            .copied()
-            .collect();
-        assert!(!visible_full.is_empty(), "expected visible cards at scroll={scroll_y}");
-        for (fy, fh) in visible_full {
-            let found_match = virt_cards
-                .iter()
-                .any(|(vy, vh)| (vy - fy).abs() <= 2.0 && (vh - fh).abs() <= 1.0);
-            assert!(
-                found_match,
-                "at scroll={scroll_y}: full card at y={fy:.1} h={fh:.1} missing or shifted in virtualized view ({virt_cards:?})"
-            );
-        }
-    }
-}
-
-#[test]
 fn test_providers_scrollbar_inside_container_when_scrollable() {
     let s = studio();
     s.window().set_size(slint::PhysicalSize::new(760, 600));
@@ -638,9 +496,17 @@ fn test_virtualized_vs_full_mixed_transcripts_and_resizes() {
         .map(|i| item(i, samples[i as usize % samples.len()]))
         .collect();
 
+    let full = studio();
+    full.set_history_items(ModelRc::from(Rc::new(VecModel::from(items_vec.clone()))));
+    full.set_history_count(120);
+
+    let virt = studio();
+    virt.set_history_virtualized(true);
+    virt.set_history_count(120);
+
     for &(w, h) in &[(760u32, 600u32), (1040u32, 840u32), (1440u32, 900u32)] {
-        let full = studio();
         full.window().set_size(slint::PhysicalSize::new(w, h));
+        virt.window().set_size(slint::PhysicalSize::new(w, h));
         let scale = full.window().scale_factor().max(1.0);
         let cpl = chars_per_line_for(w, scale);
         let layout = compute_history_layout(
@@ -648,14 +514,7 @@ fn test_virtualized_vs_full_mixed_transcripts_and_resizes() {
             cpl,
         );
         let view_h = full.get_history_viewport_height();
-        full.set_history_items(ModelRc::from(Rc::new(VecModel::from(items_vec.clone()))));
-        full.set_history_count(120);
         full.set_history_content_height(layout.total_content_h.max(view_h));
-
-        let virt = studio();
-        virt.window().set_size(slint::PhysicalSize::new(w, h));
-        virt.set_history_virtualized(true);
-        virt.set_history_count(120);
         virt.set_history_content_height(layout.total_content_h.max(view_h));
 
         let max_scroll = (layout.total_content_h - view_h).max(0.0);
@@ -683,11 +542,11 @@ fn test_virtualized_vs_full_mixed_transcripts_and_resizes() {
                 .map(|c| (c.absolute_position().y, c.size().height))
                 .collect();
             assert!(
-                !virt_cards.is_empty(),
-                "at {w}x{h} scroll={scroll_y}: virtual slice must render visible cards"
+                virt_cards.len() <= 28 && !virt_cards.is_empty(),
+                "at {w}x{h} scroll={scroll_y}: unexpected virtualized card count {}",
+                virt_cards.len()
             );
 
-            // Invariant 1: Zero blank gaps in viewport (allowing up to one ROW_SPACING gap at container clip boundaries).
             let first = virt_cards.first().unwrap();
             assert!(
                 first.0 <= ctop + ROW_SPACING + 1.0,
@@ -719,7 +578,6 @@ fn test_virtualized_vs_full_mixed_transcripts_and_resizes() {
                 );
             }
 
-            // Invariant 2: At desktop & wide sizes (1040, 1440), full & virtualized line up closely.
             if w >= 1040 {
                 let full_vis: Vec<(f32, f32)> = ElementHandle::find_by_element_type_name(&full, "HistoryCard")
                     .map(|c| (c.absolute_position().y, c.size().height))
@@ -922,10 +780,11 @@ fn test_empty_history_hides_purge_and_long_cards_stay_within_width() {
 
 #[test]
 fn test_customization_cards_stack_and_align_across_viewport_sizes() {
+    let s = studio();
+    s.set_active_tab(2);
     for (w, h) in [(760, 600), (1040, 840)] {
-        let s = studio();
         s.window().set_size(slint::PhysicalSize::new(w, h));
-        s.set_active_tab(2);
+        s.set_custom_viewport_y(0.0);
 
         let container = find_one(&s, "StudioWindow::custom_container");
         let cx = container.absolute_position().x;
@@ -1025,17 +884,20 @@ fn test_local_panel_clean_alignment_and_bounds() {
         ]
     };
 
+    let s = studio();
+    s.set_active_tab(1);
+    s.set_provider_id("local".into());
+    s.set_local_company("nvidia".into());
+    s.set_local_hardware_summary("RTX 3050 Laptop · 4.0 GB VRAM · TensorRT-RTX".into());
+    s.set_local_section_title("NVIDIA MODELS · ENGLISH".into());
+    s.set_local_models(ModelRc::from(Rc::new(VecModel::from(sample_models()))));
+    s.set_local_action_label("Download & Warm Up · 1.17 GB".into());
+
     for (w, h) in [(760, 600), (1040, 840)] {
-        let s = studio();
         s.window().set_size(slint::PhysicalSize::new(w, h));
-        s.set_active_tab(1);
-        s.set_provider_id("local".into());
-        s.set_local_company("nvidia".into());
-        s.set_local_hardware_summary("RTX 3050 Laptop · 4.0 GB VRAM · TensorRT-RTX".into());
-        s.set_local_section_title("NVIDIA MODELS · ENGLISH".into());
-        s.set_local_models(ModelRc::from(Rc::new(VecModel::from(sample_models()))));
+        s.set_providers_viewport_y(0.0);
         s.set_local_selected_ready(false);
-        s.set_local_action_label("Download & Warm Up · 1.17 GB".into());
+        s.set_local_downloading(false);
 
         let container = find_one(&s, "StudioWindow::providers_container");
         let cx = container.absolute_position().x;
@@ -1110,20 +972,21 @@ fn test_local_panel_clean_alignment_and_bounds() {
 
 #[test]
 fn test_about_tab_cards_and_ota_states_fit_cleanly() {
+    let s = studio();
+    s.set_active_tab(3);
+    s.set_about_version("0.1.3-staging.42".into());
+    s.set_about_channel_badge("Staging CI • Telemetry On".into());
+    s.set_about_is_staging(true);
+    s.set_about_git_sha("abc1234".into());
+    s.set_about_build_utc("2026-12-03T12:00Z".into());
+    s.set_about_backend("RTX 3050 · TensorRT".into());
+    s.set_about_update_state("available".into());
+    s.set_about_latest_version("0.1.3-staging.43".into());
+    s.set_about_release_notes("Channel OTA support and whisper decoding fixes.".into());
+    s.set_about_release_url("https://github.com/criticalstrike18/sotto/releases/tag/staging-latest".into());
+
     for &(w, h) in &[(760u32, 600u32), (1040u32, 840u32), (1440u32, 900u32)] {
-        let s = studio();
         s.window().set_size(slint::PhysicalSize::new(w, h));
-        s.set_active_tab(3);
-        s.set_about_version("0.1.3-staging.42".into());
-        s.set_about_channel_badge("Staging CI • Telemetry On".into());
-        s.set_about_is_staging(true);
-        s.set_about_git_sha("abc1234".into());
-        s.set_about_build_utc("2026-12-03T12:00Z".into());
-        s.set_about_backend("RTX 3050 · TensorRT".into());
-        s.set_about_update_state("available".into());
-        s.set_about_latest_version("0.1.3-staging.43".into());
-        s.set_about_release_notes("Channel OTA support and whisper decoding fixes.".into());
-        s.set_about_release_url("https://github.com/criticalstrike18/sotto/releases/tag/staging-latest".into());
 
         let container = find_one(&s, "StudioWindow::about_container");
         let cx = container.absolute_position().x;

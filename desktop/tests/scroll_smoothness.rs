@@ -155,8 +155,9 @@ fn test_high_res_trackpad_deltas_proportional() {
 fn test_direction_reversal_mid_flight_no_snap() {
     let mut e = test_engine();
     e.on_wheel_accelerated_dt(-240.0, 1.0);
-    std::thread::sleep(Duration::from_millis(50));
-    let _ = e.tick();
+    for _ in 0..4 {
+        let _ = e.tick_dt(0.016);
+    }
     let mid = e.current_y();
     assert!(mid < -1.0, "must have started moving down, at {mid}");
     e.on_wheel_accelerated_dt(120.0, 1.0); // reverse one notch mid-flight
@@ -171,10 +172,9 @@ fn test_direction_reversal_mid_flight_no_snap() {
 fn test_stall_dt_clamp_no_teleport() {
     let mut e = test_engine();
     e.on_wheel_accelerated_dt(-120.0, 1.0);
-    // Simulate blocked UI thread (200ms stall, see SCROLL_ISSUES.md Issue 1).
-    std::thread::sleep(Duration::from_millis(200));
+    // Simulate a blocked UI thread (>50ms clamp threshold) to exercise real Instant::now clamping.
+    std::thread::sleep(Duration::from_millis(65));
     let y_after_stall = e.tick().unwrap_or(e.current_y());
-    // dt clamped to 0.05 => factor = 1-exp(-15*0.05) ≈ 0.53 => step ≈ 63px max.
     let step = y_after_stall.abs();
     assert!(step < 90.0, "post-stall step must be clamped (no teleport), got {step}");
     assert!(y_after_stall > -120.0, "must not snap instantly to target after stall");
@@ -250,4 +250,138 @@ fn test_micro_jitter_deadband_rejection() {
     e.on_wheel_accelerated_dt(0.1, 1.0); // palm noise below JITTER_DEADBAND_PX
     assert_eq!(e.target_y(), 0.0);
     assert!(!e.is_animating());
+}
+
+#[test]
+fn test_animation_is_frame_rate_independent_and_idle_at_rest() {
+    fn run_dt(frame: Duration) -> f32 {
+        let mut e = test_engine();
+        e.on_wheel_accelerated_dt(-360.0, 1.0);
+        let _ = pump_to_settle(&mut e, frame, Duration::from_secs(3));
+        assert!(!e.is_animating());
+        for _ in 0..25 {
+            assert!(e.tick_dt(frame.as_secs_f32()).is_none(), "settled engine must emit zero ticks");
+        }
+        e.current_y()
+    }
+    let at_8ms = run_dt(Duration::from_millis(8));
+    let at_16ms = run_dt(Duration::from_millis(16));
+    assert!((at_8ms - at_16ms).abs() < 1.0, "8ms vs 16ms diverged: {at_8ms} vs {at_16ms}");
+    assert!((at_8ms - -360.0).abs() < 0.5);
+}
+
+#[test]
+fn test_shrinking_content_reclamps_and_zero_content_lock() {
+    use sotto_desktop::smooth_scroll::{compute_content_height, compute_visible_height, MIN_VISIBLE_PX};
+
+    assert_eq!(compute_content_height(&[], 10.0), 0.0);
+    assert!((compute_content_height(&[150.0], 10.0) - 150.0).abs() < 0.01);
+    assert!((compute_content_height(&[100.0, 100.0], -5.0) - 200.0).abs() < 0.01);
+    assert!((compute_visible_height(150.0, 220.0, MIN_VISIBLE_PX) - MIN_VISIBLE_PX).abs() < 0.01);
+
+    let mut empty = SmoothScrollEngine::new();
+    empty.set_dimensions(400.0, 600.0);
+    assert_eq!(empty.progress(), 0.0);
+    assert_eq!(empty.max_scroll_limit(), 0.0);
+    empty.on_wheel_accelerated_dt(-120.0, 1.0);
+    assert_eq!(empty.target_y(), 0.0);
+
+    let mut e = test_engine();
+    e.on_wheel_accelerated_dt(-10000.0, 1.0);
+    let _ = pump_to_settle(&mut e, Duration::from_millis(8), Duration::from_secs(2));
+    assert!((e.current_y() - -1400.0).abs() < 0.5);
+
+    e.set_dimensions(800.0, 600.0);
+    assert!(e.target_y() >= -200.5, "target must re-clamp to -200, got {}", e.target_y());
+    let _ = pump_to_settle(&mut e, Duration::from_millis(8), Duration::from_secs(2));
+    assert!((e.current_y() - -200.0).abs() < 1.0);
+}
+
+#[test]
+fn test_large_list_settle_and_anchor_scroll_stability() {
+    use sotto_desktop::smooth_scroll::{compute_content_height, CARD_BASE_HEIGHT, ROW_SPACING};
+
+    let heights = vec![140.0f32; 200];
+    let content_h = compute_content_height(&heights, 10.0);
+    let mut e = SmoothScrollEngine::new();
+    e.set_dimensions(content_h, 600.0);
+    e.on_wheel_accelerated_dt(-1200.0, 1.0);
+    let (frames, _) = pump_to_settle(&mut e, Duration::from_millis(16), Duration::from_secs(2));
+    assert!(frames * 16 < 1500 && frames < 120);
+    assert!((e.current_y() - -1200.0).abs() < 0.5);
+
+    let mut eng = SmoothScrollEngine::new();
+    eng.set_dimensions(3000.0, 600.0);
+    eng.scroll_to(-500.0);
+    let _ = pump_to_settle(&mut eng, Duration::from_millis(16), Duration::from_secs(2));
+    assert!((eng.current_y() - -500.0).abs() < 1.0);
+
+    let inserted_h = CARD_BASE_HEIGHT + ROW_SPACING;
+    eng.shift_anchor(-inserted_h);
+    assert!((eng.current_y() - -(500.0 + inserted_h)).abs() < 1.0);
+    assert!(!eng.is_animating(), "shift_anchor must not trigger an unwanted glide");
+}
+
+#[test]
+fn test_estimator_table_cpls_gestures_and_aspect_ratios() {
+    use sotto_desktop::smooth_scroll::{
+        chars_per_line_for, compute_content_height, compute_visible_height,
+        estimate_card_height, gesture_pan_delta, CARD_BASE_HEIGHT, LINE_HEIGHT_PX,
+        LIST_BOTTOM_PADDING, LIST_OVERSCROLL_PX, ROW_SPACING,
+    };
+
+    assert!((estimate_card_height("hello", 40) - CARD_BASE_HEIGHT).abs() < 0.01);
+    assert!((estimate_card_height("", 40) - CARD_BASE_HEIGHT).abs() < 0.01);
+    assert!((estimate_card_height("a\nb\nc", 40) - (CARD_BASE_HEIGHT + 2.0 * LINE_HEIGHT_PX)).abs() < 0.01);
+    assert!((estimate_card_height(&"x".repeat(100), 40) - (CARD_BASE_HEIGHT + 2.0 * LINE_HEIGHT_PX)).abs() < 0.01);
+    assert!((estimate_card_height(&"\u{65e5}".repeat(30), 15) - (CARD_BASE_HEIGHT + 3.0 * LINE_HEIGHT_PX)).abs() < 0.01);
+    assert!(estimate_card_height("hello", 0) > 0.0);
+
+    let wrapped = estimate_card_height(
+        "The quick brown fox jumps over the lazy dog and types words in the dictation studio.",
+        25,
+    );
+    assert!(wrapped >= CARD_BASE_HEIGHT + 3.0 * LINE_HEIGHT_PX);
+
+    assert_eq!(chars_per_line_for(1440, 1.0), 205);
+    assert!(chars_per_line_for(0, 1.0) >= 15);
+    assert!(chars_per_line_for(800, 0.0) >= 15);
+
+    let mut last = (0, 0);
+    assert_eq!(gesture_pan_delta((10, -5), &mut last, true), (0.0, 0.0));
+    assert_eq!(gesture_pan_delta((10, 25), &mut last, false), (0.0, 30.0));
+    assert_eq!(gesture_pan_delta((4, -25), &mut last, false), (-6.0, -50.0));
+
+    let transcript = "Dictation test with several realistic sentences to check resizing behavior across multiple screen sizes.";
+    let mut last_cpl = usize::MAX;
+    let mut last_height = 0.0f32;
+    for w in [1920, 1440, 1040, 900, 760] {
+        let cpl = chars_per_line_for(w, 1.0);
+        let h = estimate_card_height(transcript, cpl);
+        assert!(cpl <= last_cpl && h >= last_height);
+        last_cpl = cpl;
+        last_height = h;
+    }
+
+    let sample_transcripts = [
+        "First dictation note.",
+        "Second note: The quick brown fox jumps over the lazy dog and produces smooth voice text.",
+        "Third note: Short reply.",
+        "Fourth note: Comprehensive report on audio streaming latency and whisper transcription accuracy on Windows 11.",
+        "Fifth note: Final item at the bottom of the list.",
+    ];
+    for (w, h) in [(760, 600), (1040, 840), (1920, 1080), (800, 1200)] {
+        let cpl = chars_per_line_for(w, 1.0);
+        let heights: Vec<f32> = sample_transcripts.iter().map(|t| estimate_card_height(t, cpl)).collect();
+        let content_h = compute_content_height(&heights, ROW_SPACING);
+        let total_content_h = content_h + LIST_BOTTOM_PADDING + LIST_OVERSCROLL_PX;
+        let visible_h = compute_visible_height(h as f32, 156.0, 100.0);
+
+        let mut scroller = SmoothScrollEngine::new();
+        scroller.set_dimensions(total_content_h, visible_h);
+        scroller.scroll_to_bottom();
+        let max_scroll = (total_content_h - visible_h).max(0.0);
+        assert!((scroller.target_y() - (-max_scroll)).abs() < 0.001);
+        assert!(total_content_h - content_h >= 16.0 + LIST_OVERSCROLL_PX);
+    }
 }

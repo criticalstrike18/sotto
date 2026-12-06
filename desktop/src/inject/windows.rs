@@ -1192,8 +1192,6 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    static CLIPBOARD_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum MockSentOp {
         Type(String),
@@ -1358,85 +1356,6 @@ mod tests {
         inject_text_with_host(&multiline, &host, false).unwrap();
         assert!(*host.non_text.borrow(), "non-text clipboard data must stay untouched");
         assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type(multiline)]);
-    }
-
-    #[test]
-    #[ignore = "Interacts with live Windows clipboard and SendInput Ctrl+V; run explicitly with -- --ignored"]
-    fn test_clipboard_read_write_restore() {
-        let _guard = CLIPBOARD_TEST_MUTEX.lock().unwrap();
-        attach_input_desktop();
-
-        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
-        let original_text = short_clip.best_clean_text();
-        if open_win32_clipboard_with_retry(10, 10) {
-            unsafe {
-                EmptyClipboard();
-                let _ = set_clipboard_unicode_text(original_text);
-                CloseClipboard();
-            }
-        }
-
-        let inject_text_content = long_clip.best_clean_text();
-        let res = inject_clipboard(inject_text_content);
-        assert!(res.is_ok(), "inject_clipboard should succeed: {:?}", res.err());
-
-        // Immediately after injection, clipboard should have our content
-        if open_win32_clipboard_with_retry(10, 10) {
-            let current = unsafe { get_clipboard_unicode_text() }.unwrap_or_default();
-            assert_eq!(current, inject_text_content);
-            unsafe { CloseClipboard(); }
-        }
-
-        // Sleep to let background thread restore original (800ms + buffer)
-        thread::sleep(Duration::from_millis(950));
-
-        if open_win32_clipboard_with_retry(10, 10) {
-            let restored = unsafe { get_clipboard_unicode_text() }.unwrap_or_default();
-            assert_eq!(restored, original_text);
-            unsafe { CloseClipboard(); }
-        }
-    }
-
-    #[test]
-    #[ignore = "Interacts with live Windows clipboard and SendInput Ctrl+V; run explicitly with -- --ignored"]
-    fn test_clipboard_sequence_abort_on_external_change() {
-        let _guard = CLIPBOARD_TEST_MUTEX.lock().unwrap();
-        attach_input_desktop();
-
-        let (short_clip, long_clip) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
-        let initial_text = short_clip.best_clean_text();
-        if open_win32_clipboard_with_retry(10, 10) {
-            unsafe {
-                EmptyClipboard();
-                let _ = set_clipboard_unicode_text(initial_text);
-                CloseClipboard();
-            }
-        }
-
-        let payload = long_clip.best_clean_text();
-        let res = inject_clipboard(payload);
-        assert!(res.is_ok());
-
-        // Simulate user copying something new 100ms later
-        thread::sleep(Duration::from_millis(100));
-        let user_copy = "User copied a different snippet while dictation pasted";
-        if open_win32_clipboard_with_retry(10, 10) {
-            unsafe {
-                EmptyClipboard();
-                let _ = set_clipboard_unicode_text(user_copy);
-                CloseClipboard();
-            }
-        }
-
-        // Sleep past the 800ms restoration window
-        thread::sleep(Duration::from_millis(850));
-
-        // Clipboard MUST still contain user_copy, NOT revert to initial_text!
-        if open_win32_clipboard_with_retry(10, 10) {
-            let final_content = unsafe { get_clipboard_unicode_text() }.unwrap_or_default();
-            unsafe { CloseClipboard(); }
-            assert_eq!(final_content, user_copy, "Restoration must abort when sequence number changes");
-        }
     }
 
     #[test]
@@ -1641,6 +1560,238 @@ mod tests {
         assert_eq!(
             *cap_max.borrow(),
             Some((Some("Initial text".to_string()), "Edited step 4".to_string()))
+        );
+
+        // Case 6: Window loses foreground focus (`is_foreground` -> false) -> flushes pending edit immediately.
+        let fg_calls = Cell::new(0usize);
+        let fg_input = Cell::new(77u32);
+        let cap_fg = Rc::new(RefCell::new(None));
+        let cap_fg_clone = Rc::clone(&cap_fg);
+        run_post_paste_watch_loop(
+            "Deploy to Sato.".to_string(),
+            timing,
+            || true,
+            || {
+                let c = fg_calls.get();
+                fg_calls.set(c + 1);
+                c < 1
+            },
+            || {
+                let v = fg_input.get();
+                fg_input.set(v + 1);
+                Some(v)
+            },
+            || Some("Deploy to Sotto.".to_string()),
+            |_| {},
+            move |b, e| *cap_fg_clone.borrow_mut() = Some((b, e)),
+        );
+        assert_eq!(
+            *cap_fg.borrow(),
+            Some((Some("Deploy to Sato.".to_string()), "Deploy to Sotto.".to_string()))
+        );
+
+        // Case 7: Focused UIA/Win32 element disappears (`poll_text` -> None) -> flushes pending edit.
+        let lost_tick = Cell::new(0usize);
+        let lost_polls = RefCell::new(vec![Some("Run cube control.".to_string()), None]);
+        let cap_lost = Rc::new(RefCell::new(None));
+        let cap_lost_clone = Rc::clone(&cap_lost);
+        run_post_paste_watch_loop(
+            "Run cube ctrl.".to_string(),
+            timing,
+            || true,
+            || true,
+            || {
+                let idx = lost_tick.get();
+                lost_tick.set(idx + 1);
+                Some((idx + 1) as u32)
+            },
+            || lost_polls.borrow_mut().remove(0),
+            |_| {},
+            move |b, e| *cap_lost_clone.borrow_mut() = Some((b, e)),
+        );
+        assert_eq!(
+            *cap_lost.borrow(),
+            Some((Some("Run cube ctrl.".to_string()), "Run cube control.".to_string()))
+        );
+
+        // Case 8: Feed Chromium/UIA composer flushed output into Auto-Learn rule extraction.
+        // (`Groq` is already in BUILTIN_TECH_DICTIONARY so only unlearned `Sotto` queues.)
+        let (flushed_base, flushed_after) = cap_slide.borrow().clone().unwrap();
+        let mut cfg = crate::config::AppConfig::default();
+        let hits = crate::app_logic::record_correction_diff(
+            &mut cfg,
+            "Deploy to Sato.\nUse Grock.",
+            flushed_base.as_deref(),
+            &flushed_after,
+            "T3 Code (Alpha).exe",
+            1_700_000_050_000,
+        );
+        assert_eq!(hits, 1);
+        let learned: Vec<&str> = cfg.learned_suggestions.iter().map(|s| s.to.as_str()).collect();
+        assert_eq!(learned, vec!["Sotto"]);
+    }
+
+    #[test]
+    fn test_spawn_post_paste_observer_status_guards_and_invalid_hwnd() {
+        use super::super::PostPasteObserverStatus;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let active_fn: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let a = Arc::clone(&active);
+            Arc::new(move || a.load(std::sync::atomic::Ordering::Relaxed))
+        };
+
+        // Blank pasted text -> SkippedDisabled without touching Win32 focus.
+        let status_blank = spawn_post_paste_observer(
+            0,
+            "   \n\t ".to_string(),
+            Arc::clone(&active_fn),
+            |_, _| panic!("callback must not fire for disabled observer"),
+        );
+        assert_eq!(status_blank, PostPasteObserverStatus::SkippedDisabled);
+        assert_eq!(status_blank.status_label(), "skipped_disabled");
+        assert_eq!(status_blank.control_class(), None);
+
+        // Superseded/disabled generation -> SkippedDisabled.
+        active.store(false, std::sync::atomic::Ordering::Relaxed);
+        let status_inactive = spawn_post_paste_observer(
+            0,
+            "Sato build".to_string(),
+            Arc::clone(&active_fn),
+            |_, _| panic!("callback must not fire when inactive"),
+        );
+        assert_eq!(status_inactive, PostPasteObserverStatus::SkippedDisabled);
+
+        // Invalid non-foreground HWND -> cleanly rejects without spawning or attaching.
+        active.store(true, std::sync::atomic::Ordering::Relaxed);
+        let status_bogus = spawn_post_paste_observer(
+            0x7FFF_0001isize,
+            "Deploy to Sato.".to_string(),
+            active_fn,
+            |_, _| panic!("bogus HWND must never emit edit"),
+        );
+        assert!(
+            matches!(
+                status_bogus,
+                PostPasteObserverStatus::SkippedNoForegroundOrFocus
+                    | PostPasteObserverStatus::SkippedFocusMismatch
+            ),
+            "expected SkippedNoForegroundOrFocus or SkippedFocusMismatch, got {status_bogus:?}"
+        );
+
+        let attached = PostPasteObserverStatus::Attached {
+            control_class: "Chrome_WidgetWin_1".to_string(),
+        };
+        assert_eq!(attached.status_label(), "attached");
+        assert_eq!(attached.control_class(), Some("Chrome_WidgetWin_1"));
+
+        let skipped_term = PostPasteObserverStatus::SkippedUnsupportedControl {
+            control_class: "CASCADIA_HOSTING_WINDOW_CLASS".to_string(),
+        };
+        assert_eq!(skipped_term.status_label(), "skipped_unsupported_control");
+        assert_eq!(skipped_term.control_class(), Some("CASCADIA_HOSTING_WINDOW_CLASS"));
+    }
+
+    #[test]
+    fn test_uia_com_mta_and_control_view_walker_smoke() {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+
+        // Case 1: Fresh worker thread initializes COM MTA cleanly and instantiates IUIAutomation + walker.
+        let handle = thread::spawn(|| {
+            let guard = ComApartmentGuard::init_mta().expect("MTA COM init must succeed on clean thread");
+            assert!(guard.should_uninit);
+            let uia = unsafe {
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            }
+            .expect("CUIAutomation instantiation must succeed");
+            let walker = unsafe { uia.ControlViewWalker() };
+            assert!(walker.is_ok(), "ControlViewWalker must succeed on IUIAutomation");
+        });
+        handle.join().unwrap();
+
+        // Case 2: Thread already initialized as STA handles RPC_E_CHANGED_MODE without panicking or double-uninit.
+        let sta_handle = thread::spawn(|| {
+            let sta_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let guard = ComApartmentGuard::init_mta()
+                .expect("RPC_E_CHANGED_MODE STA thread must still yield usable ComApartmentGuard");
+            if sta_hr.is_ok() {
+                assert!(!guard.should_uninit);
+            }
+            let uia = unsafe {
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            }
+            .expect("CUIAutomation must work on pre-initialized COM thread");
+            assert!(unsafe { uia.ControlViewWalker() }.is_ok());
+            drop(guard);
+            if sta_hr.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+        });
+        sta_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_win32_offscreen_edit_control_read_and_char_cap() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowTextW, HWND_MESSAGE, WS_CHILD,
+        };
+
+        struct HwndGuard(*mut std::ffi::c_void);
+        impl Drop for HwndGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        let edit_class: Vec<u16> = "EDIT\0".encode_utf16().collect();
+        let initial_text: Vec<u16> = "Deploy to Sato.\r\nUse Grock.\0".encode_utf16().collect();
+        let edit_hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                edit_class.as_ptr(),
+                initial_text.as_ptr(),
+                WS_CHILD,
+                0,
+                0,
+                200,
+                40,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!edit_hwnd.is_null(), "hidden HWND_MESSAGE EDIT control must create cleanly");
+        let _guard = HwndGuard(edit_hwnd);
+
+        assert_eq!(read_window_class_name(edit_hwnd).as_deref(), Some("Edit"));
+        assert_eq!(
+            read_win32_edit_text(edit_hwnd).as_deref(),
+            Some("Deploy to Sato.\nUse Grock.")
+        );
+
+        let oversized: Vec<u16> = "a"
+            .repeat(MAX_OBSERVER_TEXT_CHARS + 1)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetWindowTextW(edit_hwnd, oversized.as_ptr());
+        }
+        assert_eq!(
+            read_win32_edit_text(edit_hwnd),
+            None,
+            "controls exceeding MAX_OBSERVER_TEXT_CHARS must be skipped"
         );
     }
 

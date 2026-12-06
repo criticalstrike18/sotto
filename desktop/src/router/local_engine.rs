@@ -2523,6 +2523,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Loads live %APPDATA%\\Sotto ONNX/TensorRT model; run explicitly with -- --ignored"]
     fn test_live_installed_local_model_warmup_and_transcribe() {
         if std::env::var_os("SOTTO_SKIP_LOCAL_STT_SMOKE").is_some() {
             println!("[LIVE TEST] Skipped via SOTTO_SKIP_LOCAL_STT_SMOKE");

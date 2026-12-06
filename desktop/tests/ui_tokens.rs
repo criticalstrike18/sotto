@@ -190,3 +190,70 @@ fn test_theme_tokens_match_spec() {
     let ratio = ui_quality::contrast_ratio(ink, card).expect("contrast computable");
     assert!(ratio >= 7.0, "live ink/card contrast must stay AAA, got {ratio:.2}");
 }
+
+#[test]
+fn test_wcag_aa_contrast_across_dark_surfaces_and_pill() {
+    for (name, fg, bg, min_ratio) in [
+        ("hero on studio card", ui_quality::INK_PRIMARY, ui_quality::CARD_BG, 4.5),
+        ("body on studio card", ui_quality::INK_BODY, ui_quality::CARD_BG, 4.5),
+        ("secondary on chrome", ui_quality::INK_SECONDARY, ui_quality::CHROME_BG, 4.5),
+        ("muted on chrome", ui_quality::INK_MUTED, ui_quality::CHROME_BG, 4.5),
+        ("save button ink on bg", ui_quality::SAVE_BTN_INK, ui_quality::SAVE_BTN_BG, 7.0),
+        ("accent on card", ui_quality::ACCENT, ui_quality::CARD_BG, 4.5),
+        ("success on card", ui_quality::SUCCESS, ui_quality::CARD_BG, 4.5),
+        ("pill ink on vignette", ui_quality::INK_PRIMARY, "#090a0c", 7.0),
+    ] {
+        let ratio = ui_quality::contrast_ratio(fg, bg).unwrap_or_else(|| panic!("bad hex in {name}"));
+        assert!(
+            ratio >= min_ratio,
+            "{name}: contrast {ratio:.2} < required {min_ratio:.1} ({fg} on {bg})"
+        );
+    }
+
+    // Pill border contrast against dark stage canvases (IDE, Slate, OLED)
+    for mode in 0..=2 {
+        let bg = ui_quality::stage_bg(mode);
+        let ratio = ui_quality::contrast_ratio(ui_quality::INK_PRIMARY, bg).unwrap();
+        assert!(ratio >= 10.0, "stage mode {mode} ink contrast too low: {ratio:.2}");
+    }
+}
+
+#[test]
+fn test_svg_branding_and_desktop_icon_wiring() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hud = std::fs::read_to_string(manifest_dir.join("ui/hud.slint")).expect("read hud.slint");
+    let build_rs = std::fs::read_to_string(manifest_dir.join("build.rs")).expect("read build.rs");
+    let tray_rs = std::fs::read_to_string(manifest_dir.join("src/tray.rs")).expect("read tray.rs");
+    let readme = std::fs::read_to_string(manifest_dir.join("../README.md")).expect("read README.md");
+
+    for asset in [
+        "assets/icons/sotto-dark.svg",
+        "assets/icons/sotto-light.svg",
+        "assets/icons/sotto-mark-dark.svg",
+        "assets/icons/sotto-mark-light.svg",
+        "assets/icons/sotto-tray-dark.svg",
+        "assets/icons/sotto-wordmark.svg",
+        "assets/icons/sotto.ico",
+        "assets/icons/sotto-tray-dark-16.png",
+        "assets/icons/sotto-tray-dark-32.png",
+        "assets/icons/sotto-tray-light-16.png",
+        "assets/icons/sotto-tray-light-32.png",
+    ] {
+        assert!(manifest_dir.join(asset).exists(), "missing branding asset: {asset}");
+    }
+
+    assert!(!hud.contains("\"Sotto Studio\""), "Studio header should show Sotto lockup instead of Studio label");
+    assert!(hud.contains("brand-logo := HorizontalLayout"), "Studio header brand-logo should be a transparent inline lockup without a boxed background");
+    assert!(hud.contains("sotto-tray-dark.svg"), "Studio header should render integrated transparent SVG waveform mark");
+    assert!(hud.contains("\"Sotto\"") && hud.contains("sotto-wordmark.svg"), "Studio header should use crisp vector SVG wordmark for Sotto");
+    assert!(hud.contains("sotto-mark-dark.svg"), "Window icon should use Sotto mark SVG");
+
+    assert!(build_rs.contains("assets/icons/sotto.ico"), "Windows resource icon missing from build.rs");
+    assert!(build_rs.contains("tauri_winres::WindowsResource"), "Windows resource compiler missing");
+
+    assert!(tray_rs.contains("SystemUsesLightTheme"), "Tray icon must adapt to Windows light/dark taskbar theme");
+    assert!(tray_rs.contains("WM_SETTINGCHANGE"), "Tray must refresh icon when Windows theme toggles");
+
+    assert!(readme.contains("prefers-color-scheme: dark") && readme.contains("sotto-dark.svg"));
+    assert!(readme.contains("prefers-color-scheme: light") && readme.contains("sotto-light.svg"));
+}

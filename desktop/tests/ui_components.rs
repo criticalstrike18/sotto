@@ -15,13 +15,17 @@
 //
 // Backend: headless Slint testing backend (no windows, CI-safe).
 
+mod support;
+
+use i_slint_backend_testing::{ElementHandle, ElementRoot};
+use slint::{ComponentHandle, Model};
 use sotto_desktop::components::{
     HistoryCard, KeyField, Keycap, KeycapCombo, KeycapSize, KeycapTone, ModelRow, ProviderCard,
     SectionHeader, SottoSwitch, StatChip, TabBar,
 };
-use sotto_desktop::{app_icon, FloatingPillWindow};
-use slint::Model;
+use sotto_desktop::{app_icon, FloatingPillWindow, StudioWindow};
 use std::sync::{Arc, Mutex};
+use support::ui_quality::PILL_WIDTHS;
 
 thread_local! {
     static BACKEND_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -78,7 +82,7 @@ fn test_stat_chip_defaults_and_roundtrip() {
 }
 
 #[test]
-fn test_stat_chip_baseline_alignment() {
+fn test_stat_chip_geometry_and_query_agreement() {
     ensure_testing_backend();
     let c = StatChip::new().expect("StatChip must instantiate");
     c.set_icon("🔒".into());
@@ -89,15 +93,6 @@ fn test_stat_chip_baseline_alignment() {
     // Both optically centered in the 26px pill.
     approx(c.get_icon_y() + c.get_icon_h() / 2.0, 13.0, "icon cy");
     approx(c.get_label_y() + c.get_label_h() / 2.0, 13.0, "label cy");
-}
-
-#[test]
-fn test_element_handle_geometry_agrees_with_hooks() {
-    use i_slint_backend_testing::ElementHandle;
-    ensure_testing_backend();
-    let c = StatChip::new().expect("StatChip must instantiate");
-    c.set_icon("🔒".into());
-    c.set_label("SQLite WAL Local".into());
 
     let mut iq = ElementHandle::find_by_element_id(&c, "StatChip::icon-text");
     let icon = iq.next().expect("icon-text must be findable");
@@ -109,10 +104,8 @@ fn test_element_handle_geometry_agrees_with_hooks() {
     let isz = icon.size();
     let lsz = label.size();
 
-    // Same alignment facts as the hook test, through the query API:
     approx(ip.y, lp.y, "query: icon-y == label-y");
     approx(isz.height, lsz.height, "query: icon-h == label-h");
-    // ...and the query API agrees with the self-report hooks:
     approx(c.get_icon_y(), ip.y, "hook == query (icon y)");
     approx(c.get_label_y(), lp.y, "hook == query (label y)");
 }
@@ -476,41 +469,140 @@ fn test_history_card_inline_edit_preserves_resting_height_and_routes_callbacks()
 // listening variant (regression: the text rendered top-aligned, ~4px high).
 // ============================================================================
 
-fn pill_timer_geometry(opt: i32, timer_id: &str, row_id: &str) {
-    use i_slint_backend_testing::ElementHandle;
+#[test]
+fn test_pill_timer_centered_across_listening_variants() {
     ensure_testing_backend();
     let pill = FloatingPillWindow::new().expect("FloatingPillWindow must instantiate");
     pill.set_active_state(1); // Listening
-    pill.set_opt_listening(opt);
     pill.set_timer_text("0:07".into());
 
-    let mut tq = ElementHandle::find_by_element_id(&pill, timer_id);
-    let timer = tq.next().unwrap_or_else(|| panic!("timer must exist: {timer_id}"));
-    let mut rq = ElementHandle::find_by_element_id(&pill, row_id);
-    let row = rq.next().unwrap_or_else(|| panic!("row must exist: {row_id}"));
+    for (opt, timer_id, row_id) in [
+        (0, "VoicePill::pill-timer-a", "VoicePill::listen-row-a"),
+        (2, "VoicePill::pill-timer-c", "VoicePill::listen-row-c"),
+    ] {
+        pill.set_opt_listening(opt);
+        let timer = ElementHandle::find_by_element_id(&pill, timer_id)
+            .next()
+            .unwrap_or_else(|| panic!("timer must exist: {timer_id}"));
+        let row = ElementHandle::find_by_element_id(&pill, row_id)
+            .next()
+            .unwrap_or_else(|| panic!("row must exist: {row_id}"));
 
-    let tpos = timer.absolute_position();
-    let tsize = timer.size();
-    let rpos = row.absolute_position();
-    let rsize = row.size();
+        let tpos = timer.absolute_position();
+        let tsize = timer.size();
+        let rpos = row.absolute_position();
+        let rsize = row.size();
 
-    // Fixed 20px text box (the mechanism) optically centered in the row.
-    approx(tsize.height, 20.0, &format!("{timer_id} fixed height"));
-    approx(
-        tpos.y + tsize.height / 2.0,
-        rpos.y + rsize.height / 2.0,
-        &format!("{timer_id} centered in row"),
-    );
+        approx(tsize.height, 20.0, &format!("{timer_id} fixed height"));
+        approx(
+            tpos.y + tsize.height / 2.0,
+            rpos.y + rsize.height / 2.0,
+            &format!("{timer_id} centered in row"),
+        );
+    }
 }
 
 #[test]
-fn test_pill_timer_centered_option_a() {
-    pill_timer_geometry(0, "VoicePill::pill-timer-a", "VoicePill::listen-row-a");
+fn test_studio_and_pill_initial_defaults() {
+    ensure_testing_backend();
+    let pill = FloatingPillWindow::new().expect("FloatingPillWindow must instantiate");
+    assert_eq!(pill.get_active_state(), 0);
+    assert_eq!(pill.get_opt_idle(), 0);
+    assert_eq!(pill.get_opt_listening(), 0);
+    assert_eq!(pill.get_opt_transcribe(), 0);
+    assert_eq!(pill.get_opt_success(), 0);
+    assert_eq!(pill.get_opt_error(), 0);
+    assert_eq!(pill.get_timer_text().as_str(), "0:00");
+    assert!(pill.get_surface_opacity() > 0.0 && pill.get_surface_opacity() <= 1.0);
+
+    let studio = StudioWindow::new().expect("StudioWindow must instantiate");
+    assert_eq!(studio.get_active_tab(), 0);
+    assert_eq!(studio.get_active_state(), 0);
+    assert_eq!(studio.get_history_count(), 0);
+    assert!(!studio.get_purge_confirm_armed());
+    assert_eq!(studio.get_trigger_primary_display().as_str(), "F8");
+    assert_eq!(studio.get_cancel_primary_display().as_str(), "Esc");
+    assert_eq!(studio.get_provider_id().as_str(), "groq");
 }
 
 #[test]
-fn test_pill_timer_centered_option_c() {
-    pill_timer_geometry(2, "VoicePill::pill-timer-c", "VoicePill::listen-row-c");
+fn test_floating_pill_all_state_variant_geometry_fits_transparent_host() {
+    ensure_testing_backend();
+    let pill = FloatingPillWindow::new().expect("FloatingPillWindow must instantiate");
+    let root_size = pill.root_element().size();
+    let host_w = root_size.width;
+    let host_h = root_size.height;
+    assert!((host_w - 140.0).abs() < 1.0 && (host_h - 60.0).abs() < 1.0, "host window size changed: {host_w}x{host_h}");
+    pill.window().set_size(slint::PhysicalSize::new(140, 60));
+
+    for state in 0..5i32 {
+        pill.set_active_state(state);
+        for opt in 0..3i32 {
+            match state {
+                0 => pill.set_opt_idle(opt),
+                1 => pill.set_opt_listening(opt),
+                2 => pill.set_opt_transcribe(opt),
+                3 => pill.set_opt_success(opt),
+                _ => pill.set_opt_error(opt),
+            }
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+
+            let handle = ElementHandle::find_by_element_id(&pill, "FloatingPillWindow::pill")
+                .next()
+                .expect("FloatingPillWindow::pill must exist");
+            let pos = handle.absolute_position();
+            let size = handle.size();
+            let expected_w = PILL_WIDTHS[state as usize][opt as usize];
+
+            assert!(
+                (size.width - expected_w).abs() < 1.0,
+                "state={state} opt={opt}: pill width expected {expected_w}, got {}",
+                size.width
+            );
+            assert!(
+                (size.height - 44.0).abs() < 1.0,
+                "state={state} opt={opt}: pill height expected 44, got {}",
+                size.height
+            );
+            assert!(pos.x >= 8.0 && pos.x + size.width <= host_w - 8.0, "pill clipped horizontally at state={state} opt={opt}");
+            assert!(pos.y >= 4.0 && pos.y + size.height <= host_h - 4.0, "pill clipped vertically at state={state} opt={opt}");
+        }
+    }
+}
+
+#[test]
+fn test_studio_stage_preview_pill_centers_inside_stage_box_across_states() {
+    ensure_testing_backend();
+    let studio = StudioWindow::new().expect("StudioWindow must instantiate");
+    studio.window().set_size(slint::PhysicalSize::new(1040, 840));
+    studio.set_active_tab(2);
+    studio.set_custom_viewport_y(0.0);
+
+    let stage = ElementHandle::find_by_element_id(&studio, "StudioWindow::stage-box")
+        .next()
+        .expect("StudioWindow::stage-box must exist");
+    let stage_pos = stage.absolute_position();
+    let stage_size = stage.size();
+    let stage_center_x = stage_pos.x + stage_size.width * 0.5;
+    let stage_body_center_y = stage_pos.y + 34.0 + (stage_size.height - 34.0) * 0.5;
+
+    for state in 0..=4i32 {
+        studio.set_active_state(state);
+        studio.set_bg_mode(state % 4);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+
+        let pill = ElementHandle::find_by_element_id(&studio, "VoicePill::root")
+            .next()
+            .expect("VoicePill::root inside Studio stage must be visible");
+        let ppos = pill.absolute_position();
+        let psize = pill.size();
+        let pill_cx = ppos.x + psize.width * 0.5;
+        let pill_cy = ppos.y + psize.height * 0.5;
+        assert!(
+            (pill_cx - stage_center_x).abs() <= 1.5 && (pill_cy - stage_body_center_y).abs() <= 1.5,
+            "state={state}: preview pill not centered in stage-box ({pill_cx:.1},{pill_cy:.1} vs {stage_center_x:.1},{stage_body_center_y:.1})"
+        );
+    }
 }
 
 // ============================================================================

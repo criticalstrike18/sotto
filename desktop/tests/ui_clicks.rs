@@ -12,6 +12,10 @@ use i_slint_backend_testing::ElementHandle;
 use slint::platform::PointerEventButton;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use sotto_desktop::components::{HistoryCard, KeyField, ModelRow, ProviderCard, TabBar};
+#[cfg(target_os = "windows")]
+use sotto_desktop::hotkey::{
+    classify_record_button, HotkeyManager, TriggerBinding, MOUSE_TRIGGER_FORWARD,
+};
 use sotto_desktop::{
     ApiKeyItem, DictionaryEntryItem, FloatingPillWindow, HistoryItem, LanguageItem,
     LearnedSuggestionItem, StudioWindow,
@@ -499,6 +503,35 @@ fn test_all_click_paths() {
         pill.on_toggle_suite(move || *pr_c.borrow_mut() += 1);
         click("VoicePill::touch (left)", ElementHandle::find_by_element_id(&pill, "VoicePill::touch").next()).await;
         right_click("VoicePill::touch (right)", ElementHandle::find_by_element_id(&pill, "VoicePill::touch").next()).await;
+
+        #[cfg(target_os = "windows")]
+        let retarget_seen: Vec<i32> = {
+            const WM_XBUTTONDOWN_MSG: u32 = 0x020B;
+            studio.show().expect("Studio must show headless");
+            studio.set_active_tab(2);
+            studio.set_custom_viewport_y(-600.0);
+            let slots: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+            let slots_c = Rc::clone(&slots);
+            studio.on_start_recording_key(move |slot| {
+                slots_c.borrow_mut().push(slot);
+                HotkeyManager::set_record_hook(Some(std::sync::Arc::new(|_, _, _| {})));
+            });
+            click("StudioWindow::rec_p_touch (retarget p)", ElementHandle::find_by_element_id(&studio, "StudioWindow::rec_p_touch").next()).await;
+            studio.set_is_recording_key(true);
+            studio.set_recording_slot(0);
+            click("StudioWindow::rec_s_touch (retarget s)", ElementHandle::find_by_element_id(&studio, "StudioWindow::rec_s_touch").next()).await;
+            studio.set_recording_slot(1);
+            let btn = classify_record_button(WM_XBUTTONDOWN_MSG, 2)
+                .expect("WM_XBUTTONDOWN button 2 must classify as Mouse Forward");
+            assert_eq!(btn, MOUSE_TRIGGER_FORWARD);
+            assert!(TriggerBinding::normalized(0, None, Some(btn)).is_valid());
+            HotkeyManager::set_record_hook(None);
+            let out = slots.borrow().clone();
+            out
+        };
+
+        #[cfg(target_os = "windows")]
+        assert_eq!(retarget_seen, vec![0, 1], "clicking primary then secondary Record must arm 0 then retarget to 1 without canceling");
 
         slint::quit_event_loop().unwrap();
     })

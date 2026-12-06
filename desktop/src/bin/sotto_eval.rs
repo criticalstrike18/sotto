@@ -563,6 +563,16 @@ fn main() -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
         }
+        if report.false_positives > 0 || report.false_negatives > 0 {
+            return Err(format!(
+                "Auto-learn precision eval regressed: TP={} FP={} FN={} (precision={:.2}%, recall={:.2}%)",
+                report.true_positives,
+                report.false_positives,
+                report.false_negatives,
+                report.precision_pct,
+                report.recall_pct
+            ));
+        }
         return Ok(());
     }
 

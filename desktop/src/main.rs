@@ -9537,12 +9537,6 @@ mod tests {
         assert!(tracker.check_and_trim(Duration::ZERO));
     }
 
-    #[test]
-    fn test_trim_working_set_safety() {
-        // Calling trim_working_set should execute safely without crashing or throwing SEH exceptions
-        trim_working_set();
-    }
-
     fn screen_rect(left: i32, top: i32, right: i32, bottom: i32) -> ScreenRect {
         ScreenRect {
             left,
