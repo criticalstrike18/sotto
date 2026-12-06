@@ -806,6 +806,19 @@ fn test_window_context_session_vocab_browser_venue_and_units() {
         processor.process_local_with_window_context("Say to Sato check 650 MD.", Some(&notepad), Some(2500)),
         "Say to Sato check 650 MD."
     );
+
+    // 7. Regression guard for real Chrome telemetry: common verbs in tab title ("Applied")
+    // must never force Title-Case onto lowercase prose, while proper nouns ("Cognition") still match.
+    let jobs_chrome = AppWindowContext::new("Google Chrome", Some("Jobs Applied - Cognition - Google Chrome"));
+    let (jobs_out, jobs_report) = processor.process_local_with_window_context_observed(
+        "I applied to cognition yesterday.",
+        Some(&jobs_chrome),
+        Some(2900),
+    );
+    assert_eq!(jobs_out, "I applied to Cognition yesterday.");
+    assert_eq!(jobs_report.phonetic_session_matched, 1);
+    assert_eq!(jobs_report.context_session_terms, vec!["Cognition".to_string()]);
+    assert_eq!(jobs_report.matched_terms, vec!["session:Cognition".to_string()]);
 }
 
 #[test]
@@ -1253,4 +1266,54 @@ fn test_step3_auto_learn_closed_loop_history_and_post_paste_updates_runtime() {
     assert!(app_logic::remove_dictionary_entry(&mut cfg, "", "evals"));
     app_logic::sync_dictionary_runtime(&cfg, &processor, Some(&mut transcriber));
     assert_eq!(processor.vocabulary_terms(), vec!["Sotto".to_string()]);
+}
+
+#[test]
+fn test_observed_pipeline_and_prompt_biasing_telemetry_end_to_end() {
+    use sotto_desktop::{app_logic, config::AppConfig};
+
+    let mut cfg = AppConfig::default();
+    assert_eq!(
+        app_logic::record_correction_diff(
+            &mut cfg,
+            "Deploy Sato build.",
+            None,
+            "Deploy Sotto build.",
+            "Code.exe",
+            1_700_000_100_000,
+        ),
+        1
+    );
+    let sid = cfg.learned_suggestions[0].id.clone();
+    assert!(app_logic::accept_learned_suggestion(&mut cfg, &sid).is_some());
+
+    let processor = PostProcessor::new(cfg.to_post_process_options());
+    let mut transcriber = Transcriber::new(
+        "groq",
+        Some("gsk_telemetry_test".to_string()),
+        None,
+        None,
+        None,
+    );
+    app_logic::sync_dictionary_runtime(&cfg, &processor, Some(&mut transcriber));
+
+    let ctx = AppWindowContext::new(
+        "Google Chrome",
+        Some("Jobs Applied - Cognition - Google Chrome"),
+    );
+    let snapshot = transcriber.clone().with_window_context(Some(&ctx));
+    assert_eq!(snapshot.prompt_biasing_counts(), (1, 1));
+
+    let (cleaned, report) = processor.process_local_with_window_context_observed(
+        "I applied to cognition using Sato with 650 MD of RAM.",
+        Some(&ctx),
+        Some(4800),
+    );
+    assert_eq!(cleaned, "I applied to Cognition using Sotto with 650 MB of RAM.");
+    assert_eq!(report.phonetic_saved_matched, 1);
+    assert_eq!(report.phonetic_session_matched, 1);
+    assert_eq!(report.storage_typos_repaired, 1);
+    assert_eq!(report.context_session_terms, vec!["Cognition".to_string()]);
+    assert!(report.matched_terms.contains(&"Sotto".to_string()));
+    assert!(report.matched_terms.contains(&"session:Cognition".to_string()));
 }

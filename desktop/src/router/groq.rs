@@ -146,6 +146,10 @@ impl GroqClient {
         self.key_pool.remove_key(key);
     }
 
+    pub fn prompt_biasing_counts(&self) -> (usize, usize) {
+        (self.vocabulary_terms.len(), self.session_terms.len())
+    }
+
     pub fn primary_key(&self) -> Option<String> {
         self.key_pool.primary_key()
     }

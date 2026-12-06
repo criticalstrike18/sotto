@@ -72,6 +72,18 @@ pub enum ContextSubVenue {
     General,
 }
 
+impl ContextSubVenue {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Developer => "developer",
+            Self::Chat => "chat",
+            Self::Email => "email",
+            Self::SystemMonitor => "system_monitor",
+            Self::General => "general",
+        }
+    }
+}
+
 /// Scrubs notification badges, URLs, query parameters, emails, and token-like
 /// secrets from a Win32 window title while preserving readable page/file names.
 pub fn sanitize_window_title(raw: &str) -> Option<String> {
@@ -382,5 +394,11 @@ mod tests {
         assert_eq!(vs_code.classify_sub_venue(), ContextSubVenue::Developer);
         assert!(vs_code.is_audio_dsp_context("Enable the 80 Hz HPF plus ADC."));
         assert!(!vs_code.is_audio_dsp_context("Read the 12-bit ADC voltage on pin 3."));
+
+        let jobs_tab = AppWindowContext::new("Google Chrome", Some("Jobs Applied - Cognition - Google Chrome"));
+        let jobs_terms = jobs_tab.extract_session_terms();
+        assert!(jobs_terms.contains(&"Cognition".to_string()), "terms={jobs_terms:?}");
+        assert!(!jobs_terms.iter().any(|t| t.eq_ignore_ascii_case("applied")));
+        assert!(!jobs_terms.iter().any(|t| t.eq_ignore_ascii_case("jobs")));
     }
 }

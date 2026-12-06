@@ -295,6 +295,115 @@ mod tests {
     }
 }
 
+/// Mouse trigger selection: 1 = Back (XBUTTON1), 2 = Forward (XBUTTON2), 3 = Middle.
+pub const MOUSE_TRIGGER_BACK: i32 = 1;
+pub const MOUSE_TRIGGER_FORWARD: i32 = 2;
+pub const MOUSE_TRIGGER_MIDDLE: i32 = 3;
+
+/// Win32 virtual-key codes matching the mouse trigger slots above.
+pub const VK_XBUTTON1: u32 = 0x05;
+pub const VK_XBUTTON2: u32 = 0x06;
+pub const VK_MBUTTON_TRIG: u32 = 0x04;
+
+/// Converts a Win32 virtual key code to a friendly string name.
+pub fn vk_to_string(vk: u32) -> String {
+    match vk {
+        0x11 | 0xA2 | 0xA3 => "Ctrl".to_string(),
+        0x10 | 0xA0 | 0xA1 => "Shift".to_string(),
+        0x12 | 0xA4 | 0xA5 => "Alt".to_string(),
+        0x5B | 0x5C => "Win".to_string(),
+        0x5D => "Menu".to_string(),
+        0x14 => "Caps Lock".to_string(),
+        0x90 => "Num Lock".to_string(),
+        0x91 => "Scroll Lock".to_string(),
+        0x2C => "Print Screen".to_string(),
+        0x13 => "Pause".to_string(),
+        0xFF | 0x88 | 0xDF => "Fn".to_string(),
+        0x70 => "F1".to_string(),
+        0x71 => "F2".to_string(),
+        0x72 => "F3".to_string(),
+        0x73 => "F4".to_string(),
+        0x74 => "F5".to_string(),
+        0x75 => "F6".to_string(),
+        0x76 => "F7".to_string(),
+        0x77 => "F8".to_string(),
+        0x78 => "F9".to_string(),
+        0x79 => "F10".to_string(),
+        0x7A => "F11".to_string(),
+        0x7B => "F12".to_string(),
+        0x7C..=0x87 => format!("F{}", 13 + (vk - 0x7C)),
+        0x20 => "Space".to_string(),
+        0x0D => "Enter".to_string(),
+        0x09 => "Tab".to_string(),
+        0x08 => "Backspace".to_string(),
+        0x1B => "Esc".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x21 => "PageUp".to_string(),
+        0x22 => "PageDown".to_string(),
+        0x25 => "Left".to_string(),
+        0x26 => "Up".to_string(),
+        0x27 => "Right".to_string(),
+        0x28 => "Down".to_string(),
+        0xC0 => "`".to_string(),
+        0xBC => ",".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xBA => ";".to_string(),
+        0xDE => "'".to_string(),
+        0xDB => "[".to_string(),
+        0xDD => "]".to_string(),
+        0xDC => "\\".to_string(),
+        0xBD => "-".to_string(),
+        0xBB => "=".to_string(),
+        0x41..=0x5A => (char::from_u32(vk).unwrap_or('?')).to_string(),
+        0x30..=0x39 => (char::from_u32(vk).unwrap_or('?')).to_string(),
+        _ => format!("Key 0x{:02X}", vk),
+    }
+}
+
+/// Human-readable name for a mouse trigger slot.
+pub fn mouse_trigger_display(button: i32) -> String {
+    match button {
+        MOUSE_TRIGGER_BACK => "Mouse Back".to_string(),
+        MOUSE_TRIGGER_FORWARD => "Mouse Forward".to_string(),
+        MOUSE_TRIGGER_MIDDLE => "Mouse Middle".to_string(),
+        _ => "Off".to_string(),
+    }
+}
+
+/// Win32 virtual-key code for a mouse trigger slot (None when off).
+pub fn mouse_trigger_vk(button: i32) -> Option<u32> {
+    match button {
+        MOUSE_TRIGGER_BACK => Some(VK_XBUTTON1),
+        MOUSE_TRIGGER_FORWARD => Some(VK_XBUTTON2),
+        MOUSE_TRIGGER_MIDDLE => Some(VK_MBUTTON_TRIG),
+        _ => None,
+    }
+}
+
+/// Formats modifiers and key into standard human-readable format (e.g. "Ctrl + Shift + Space").
+pub fn format_hotkey(modifiers: u32, vk: u32) -> String {
+    let mut parts = Vec::new();
+    if (modifiers & 0x0002) != 0 && !matches!(vk, 0x11 | 0xA2 | 0xA3) {
+        parts.push("Ctrl");
+    }
+    if (modifiers & 0x0001) != 0 && !matches!(vk, 0x12 | 0xA4 | 0xA5) {
+        parts.push("Alt");
+    }
+    if (modifiers & 0x0004) != 0 && !matches!(vk, 0x10 | 0xA0 | 0xA1) {
+        parts.push("Shift");
+    }
+    if (modifiers & 0x0008) != 0 && !matches!(vk, 0x5B | 0x5C) {
+        parts.push("Win");
+    }
+    let key_str = vk_to_string(vk);
+    parts.push(&key_str);
+    parts.join(" + ")
+}
+
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
@@ -328,6 +437,7 @@ impl HotkeyManager {
 
     pub fn set_mode(&self, _mode: HotkeyMode) {}
     pub fn set_recording(&self, _recording: bool) {}
+    pub fn set_cancel_armed(&self, _armed: bool) {}
     pub fn apply_bindings(
         &self,
         _primary: &TriggerBinding,
@@ -339,72 +449,13 @@ impl HotkeyManager {
     pub fn mode(&self) -> HotkeyMode { HotkeyMode::Toggle }
 
     pub fn set_record_hook(_f: Option<std::sync::Arc<dyn Fn(u32, Option<u32>, i32) + Send + Sync + 'static>>) {}
-    pub fn current_mod_mask() -> u32 { 0 }
 }
+
+#[cfg(not(target_os = "windows"))]
+pub fn current_mod_mask() -> u32 { 0 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn mouse_hook_status() -> i32 { 0 }
-
-#[cfg(not(target_os = "windows"))]
-pub fn mouse_trigger_display(button: i32) -> String {
-    match button {
-        1 => "Mouse Back".to_string(),
-        2 => "Mouse Forward".to_string(),
-        3 => "Mouse Middle".to_string(),
-        _ => "Off".to_string(),
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn mouse_trigger_vk(button: i32) -> Option<u32> {
-    match button {
-        1 => Some(0x05),
-        2 => Some(0x06),
-        3 => Some(0x04),
-        _ => None,
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn vk_to_string(vk: u32) -> String {
-    match vk {
-        0x11 | 0xA2 | 0xA3 => "Ctrl".to_string(),
-        0x10 | 0xA0 | 0xA1 => "Shift".to_string(),
-        0x12 | 0xA4 | 0xA5 => "Alt".to_string(),
-        0x5B | 0x5C => "Win".to_string(),
-        0x5D => "Menu".to_string(),
-        0x14 => "Caps Lock".to_string(),
-        0x90 => "Num Lock".to_string(),
-        0x91 => "Scroll Lock".to_string(),
-        0x2C => "Print Screen".to_string(),
-        0x13 => "Pause".to_string(),
-        0xFF | 0x88 | 0xDF => "Fn".to_string(),
-        0x20 => "Space".to_string(),
-        0x1B => "Esc".to_string(),
-        0x7C..=0x87 => format!("F{}", 13 + (vk - 0x7C)),
-        0x77 => "F8".to_string(),
-        _ => format!("Key 0x{:02X}", vk),
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn format_hotkey(modifiers: u32, vk: u32) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if (modifiers & 0x0002) != 0 && !matches!(vk, 0x11 | 0xA2 | 0xA3) {
-        parts.push("Ctrl".to_string());
-    }
-    if (modifiers & 0x0001) != 0 && !matches!(vk, 0x12 | 0xA4 | 0xA5) {
-        parts.push("Alt".to_string());
-    }
-    if (modifiers & 0x0004) != 0 && !matches!(vk, 0x10 | 0xA0 | 0xA1) {
-        parts.push("Shift".to_string());
-    }
-    if (modifiers & 0x0008) != 0 && !matches!(vk, 0x5B | 0x5C) {
-        parts.push("Win".to_string());
-    }
-    parts.push(vk_to_string(vk));
-    parts.join(" + ")
-}
 
 #[cfg(not(target_os = "windows"))]
 pub fn is_key_down(_vk: u16) -> bool {

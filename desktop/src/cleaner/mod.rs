@@ -17,12 +17,12 @@ pub use auto_learn::{
 };
 pub use context::{sanitize_window_title, AppWindowContext, ContextSubVenue};
 pub use dictionary::{
-    extract_vocabulary_terms, DictionaryEngine, DictionaryEntry, BUILTIN_PHONETIC_VOCAB,
-    BUILTIN_TECH_DICTIONARY,
+    extract_vocabulary_terms, DictionaryEngine, DictionaryEntry, DictionaryMatchStats,
+    BUILTIN_PHONETIC_VOCAB, BUILTIN_TECH_DICTIONARY,
 };
-pub use formatter::{NumberAndSymbolFormatter, VenueCategory, VenueFormatter};
+pub use formatter::{NumberAndSymbolFormatter, UnitFormatStats, VenueCategory, VenueFormatter};
 pub use output_guard::{guard_llm_output, OutputGuardReason};
-pub use pipeline::{PostProcessMode, PostProcessOptions, PostProcessor};
+pub use pipeline::{PostProcessMode, PostProcessOptions, PostProcessReport, PostProcessor};
 pub use sanitizer::{
     is_hallucination, is_rate_hallucination, sanitize_transcript, SottoSanitizer,
     HALLUCINATION_DENYLIST, MAX_HUMAN_WORDS_PER_SEC, MIN_WORDS_FOR_RATE_CHECK,

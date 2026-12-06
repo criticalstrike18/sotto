@@ -23,6 +23,7 @@ use ort::value::{DynValue, Tensor, TensorElementType};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -153,6 +154,8 @@ fn should_reload_for_request(
 pub struct LocalSttEngine {
     inner: Arc<Mutex<EngineInner>>,
     load_lock: Arc<Mutex<()>>,
+    loaded_flag: Arc<AtomicBool>,
+    gpu_resident: Arc<AtomicBool>,
 }
 
 impl LocalSttEngine {
@@ -175,14 +178,11 @@ impl LocalSttEngine {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.loaded.is_some())
-            .unwrap_or(false)
+        self.loaded_flag.load(Ordering::Relaxed)
     }
 
     pub fn loaded_summary(&self) -> Option<(String, PrecisionTier, ExecutionBackend)> {
-        self.inner.lock().ok().and_then(|g| {
+        self.inner.try_lock().ok().and_then(|g| {
             g.loaded
                 .as_ref()
                 .map(|m| (m.model_id.clone(), m.precision, m.backend))
@@ -190,15 +190,11 @@ impl LocalSttEngine {
     }
 
     pub fn has_gpu_resident_model(&self) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|g| g.loaded.as_ref().map(|m| m.backend != ExecutionBackend::Cpu))
-            .unwrap_or(false)
+        self.gpu_resident.load(Ordering::Relaxed)
     }
 
     pub fn last_error(&self) -> Option<String> {
-        self.inner.lock().ok().and_then(|g| g.last_error.clone())
+        self.inner.try_lock().ok().and_then(|g| g.last_error.clone())
     }
 
     /// Deep-idle compaction (e.g. after 5 minutes): drops lightweight CPU
@@ -206,7 +202,7 @@ impl LocalSttEngine {
     /// GPU encoder weights warm so subsequent dictation wakes up in milliseconds.
     pub fn compact_cpu_if_idle(&self, idle_timeout: Duration) -> bool {
         let (dropped_prep, dropped_dec) = {
-            let Ok(mut guard) = self.inner.lock() else {
+            let Ok(mut guard) = self.inner.try_lock() else {
                 return false;
             };
             let Some(loaded) = guard.loaded.as_mut() else {
@@ -234,7 +230,7 @@ impl LocalSttEngine {
     /// `idle_timeout` has elapsed since last transcription or warmup.
     pub fn unload_if_idle(&self, idle_timeout: Duration) -> bool {
         let evicted = {
-            let Ok(mut guard) = self.inner.lock() else {
+            let Ok(mut guard) = self.inner.try_lock() else {
                 return false;
             };
             let Some(loaded) = guard.loaded.as_ref() else {
@@ -243,7 +239,12 @@ impl LocalSttEngine {
             if loaded.last_used.elapsed() < idle_timeout {
                 return false;
             }
-            guard.loaded.take()
+            let prev = guard.loaded.take();
+            if prev.is_some() {
+                self.loaded_flag.store(false, Ordering::Relaxed);
+                self.gpu_resident.store(false, Ordering::Relaxed);
+            }
+            prev
         };
         if let Some(evicted) = evicted {
             println!(
@@ -267,7 +268,12 @@ impl LocalSttEngine {
             let Ok(mut guard) = self.inner.lock() else {
                 return false;
             };
-            guard.loaded.take()
+            let prev = guard.loaded.take();
+            if prev.is_some() {
+                self.loaded_flag.store(false, Ordering::Relaxed);
+                self.gpu_resident.store(false, Ordering::Relaxed);
+            }
+            prev
         };
         if let Some(m) = evicted {
             drop(m);
@@ -332,7 +338,7 @@ impl LocalSttEngine {
             ));
         }
 
-        let resolved_backend = resolve_installed_runtime_backend(requested_backend).ok_or_else(|| {
+        let runtime_pkg = resolve_installed_runtime_backend(requested_backend).ok_or_else(|| {
             format!(
                 "{} runtime is not installed yet.",
                 requested_backend.short_label()
@@ -352,7 +358,7 @@ impl LocalSttEngine {
                     Some(m)
                         if m.model_id == model_spec.id
                             && m.precision == precision
-                            && m.backend == resolved_backend =>
+                            && m.backend == requested_backend =>
                     {
                         needs_resume = m.preprocessor.is_none() || m.decoder.is_none();
                         m.last_used = Instant::now();
@@ -363,7 +369,7 @@ impl LocalSttEngine {
             };
             if already_ready {
                 if needs_resume {
-                    let (env, _) = ensure_ort_environment(resolved_backend)?;
+                    let (env, _) = ensure_ort_environment(runtime_pkg)?;
                     if let Ok(mut guard) = self.inner.lock() {
                         if let Some(m) = guard.loaded.as_mut() {
                             ensure_cpu_sessions_loaded(&env, m)?;
@@ -377,10 +383,10 @@ impl LocalSttEngine {
                         "Ready · {} {} ({} warmed)",
                         model_spec.display_name,
                         precision.label(),
-                        resolved_backend.short_label()
+                        requested_backend.short_label()
                     ),
                 );
-                return Ok(resolved_backend);
+                return Ok(requested_backend);
             }
         }
 
@@ -389,12 +395,12 @@ impl LocalSttEngine {
             Some(serde_json::json!({
                 "model": model_spec.id,
                 "precision": precision.id(),
-                "requested_backend": resolved_backend.short_label(),
+                "requested_backend": requested_backend.short_label(),
             })),
         );
 
-        report(91, &format!("Loading {} runtime...", resolved_backend.short_label()));
-        let (env, loaded_runtime_family) = ensure_ort_environment(resolved_backend)?;
+        report(91, &format!("Loading {} runtime...", requested_backend.short_label()));
+        let (env, loaded_runtime_family) = ensure_ort_environment(runtime_pkg)?;
         trace.mark_and_emit(
             "local_setup_step",
             "warmup_ort_env_loaded",
@@ -404,7 +410,12 @@ impl LocalSttEngine {
         // Release previously loaded model first so VRAM is reclaimed before loading the next one.
         let evicted_prev = if let Ok(mut guard) = self.inner.lock() {
             guard.last_error = None;
-            guard.loaded.take()
+            let prev = guard.loaded.take();
+            if prev.is_some() {
+                self.loaded_flag.store(false, Ordering::Relaxed);
+                self.gpu_resident.store(false, Ordering::Relaxed);
+            }
+            prev
         } else {
             None
         };
@@ -451,7 +462,7 @@ impl LocalSttEngine {
 
         let intra_threads = cpu_intra_threads();
         let candidates = backend_fallback_candidates(
-            resolved_backend,
+            requested_backend,
             loaded_runtime_family,
             is_runtime_ready(ExecutionBackend::Cuda),
         );
@@ -581,7 +592,7 @@ impl LocalSttEngine {
                             serde_json::json!({
                                 "model": model_spec.id,
                                 "precision": precision.id(),
-                                "requested": resolved_backend.short_label(),
+                                "requested": requested_backend.short_label(),
                                 "active": candidate_backend.short_label(),
                                 "reason": last_attempt_err,
                             }),
@@ -595,6 +606,9 @@ impl LocalSttEngine {
                     let _ = pass_rec;
                     if let Ok(mut guard) = self.inner.lock() {
                         guard.loaded = Some(loaded);
+                        self.loaded_flag.store(true, Ordering::Relaxed);
+                        self.gpu_resident
+                            .store(candidate_backend != ExecutionBackend::Cpu, Ordering::Relaxed);
                         guard.last_error = None;
                         if candidate_backend == ExecutionBackend::Cpu && idx > 0 {
                             guard.gpu_fallback_until = Some((
@@ -2138,7 +2152,11 @@ fn decode_canary_aed(
         )?;
 
         let logits = extract_float_array_3d(logits_val, "canary.logits")?;
-        let seq_pos = logits.shape()[1].saturating_sub(1);
+        let shape = logits.shape();
+        if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
+            return Err("Canary decoder returned empty logits".to_string());
+        }
+        let seq_pos = shape[1] - 1;
         let row = logits.slice(s![0, seq_pos, ..]);
         let next_tok = argmax_f32_iter(row.iter().copied());
 
@@ -2243,6 +2261,12 @@ fn load_vocab_txt(path: &Path) -> Result<(Vec<String>, HashMap<String, usize>, u
     }
 
     let max_id = entries.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    if max_id > 1_000_000 {
+        return Err(format!(
+            "Vocab file {:?} has excessive token id {}",
+            path, max_id
+        ));
+    }
     let mut vocab = vec![String::new(); max_id + 1];
     for (id, tok) in entries {
         vocab[id] = tok;
@@ -2303,6 +2327,9 @@ pub fn decode_wav_to_f32_16k_mono(wav_bytes: &[u8]) -> Result<Vec<f32>, String> 
 
         if chunk_id == b"fmt " && chunk_len >= 16 && data_end >= data_start + 16 {
             channels = u16::from_le_bytes([wav_bytes[data_start + 2], wav_bytes[data_start + 3]]);
+            if channels == 0 {
+                return Err("Invalid WAV channel count: 0".to_string());
+            }
             sample_rate = u32::from_le_bytes([
                 wav_bytes[data_start + 4],
                 wav_bytes[data_start + 5],
@@ -2312,11 +2339,14 @@ pub fn decode_wav_to_f32_16k_mono(wav_bytes: &[u8]) -> Result<Vec<f32>, String> 
             bits_per_sample =
                 u16::from_le_bytes([wav_bytes[data_start + 14], wav_bytes[data_start + 15]]);
         } else if chunk_id == b"data" {
+            if channels == 0 {
+                return Err("Invalid WAV channel count: 0".to_string());
+            }
             if bits_per_sample != 16 {
                 return Err(format!("Unsupported local STT WAV bit depth: {}", bits_per_sample));
             }
             let payload = &wav_bytes[data_start..data_end];
-            let frame_bytes = (channels.max(1) as usize) * 2;
+            let frame_bytes = (channels as usize) * 2;
             let num_frames = payload.len() / frame_bytes;
             let mut out = Vec::with_capacity(num_frames);
             for frame in payload.chunks_exact(frame_bytes) {
@@ -2649,5 +2679,46 @@ mod tests {
 
         let auto_err = build_canary_prompt_ids(&vocab, "auto").unwrap_err();
         assert!(auto_err.contains("<|auto|>"));
+    }
+
+    #[test]
+    fn test_cpu_requested_with_trt_loaded_stays_cpu() {
+        assert_eq!(
+            backend_fallback_candidates(ExecutionBackend::Cpu, ExecutionBackend::TensorRtRtx, true),
+            vec![ExecutionBackend::Cpu]
+        );
+        assert_eq!(
+            backend_fallback_candidates(ExecutionBackend::Cpu, ExecutionBackend::Cuda, true),
+            vec![ExecutionBackend::Cpu]
+        );
+    }
+
+    #[test]
+    fn test_decode_wav_rejects_zero_channels() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&0u16.to_le_bytes()); // channels = 0
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        let err = decode_wav_to_f32_16k_mono(&wav).unwrap_err();
+        assert!(err.contains("channel count: 0"));
+    }
+
+    #[test]
+    fn test_idle_helpers_do_not_block_while_inner_locked() {
+        let engine = LocalSttEngine::new();
+        let _guard = engine.inner.lock().unwrap();
+        assert!(!engine.compact_cpu_if_idle(Duration::ZERO));
+        assert!(!engine.unload_if_idle(Duration::ZERO));
+        assert!(!engine.is_loaded());
+        assert!(!engine.has_gpu_resident_model());
     }
 }

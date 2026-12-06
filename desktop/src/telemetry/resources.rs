@@ -40,6 +40,24 @@ pub fn capture_resource_snapshot_fast() -> ResourceSnapshot {
     capture_resource_snapshot_impl(false)
 }
 
+/// Captures lightweight process memory and CPU time only (no GPU/NVML/DXGI queries).
+pub fn capture_process_resource_snapshot() -> ResourceSnapshot {
+    let (ram_ws_mb, ram_private_mb, ram_peak_ws_mb, system_ram_avail_mb, cpu_time_ms) =
+        sample_process_mem_and_cpu();
+    ResourceSnapshot {
+        ram_ws_mb,
+        ram_private_mb,
+        ram_peak_ws_mb,
+        system_ram_avail_mb,
+        cpu_time_ms,
+        cpu_pct: None,
+        gpu_vram_used_mb: None,
+        gpu_vram_total_mb: None,
+        gpu_proc_vram_mb: None,
+        gpu_util_pct: None,
+    }
+}
+
 fn capture_resource_snapshot_impl(include_dxgi: bool) -> ResourceSnapshot {
     let (ram_ws_mb, ram_private_mb, ram_peak_ws_mb, system_ram_avail_mb, cpu_time_ms) =
         sample_process_mem_and_cpu();

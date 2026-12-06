@@ -21,9 +21,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
-    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_USER, WNDCLASSW,
+    SetForegroundWindow, TrackPopupMenu, UnregisterClassW, HICON, IDI_APPLICATION, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_USER, WNDCLASSW,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,12 +194,17 @@ impl SystemTray {
         F: Fn(TrayAction) + Send + Sync + 'static,
     {
         // 1. Register hidden message window class
-        let class_name: Vec<u16> = "SottoTrayMessageWndClass\0".encode_utf16().collect();
+        static NEXT_TRAY_CLASS_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let class_id = NEXT_TRAY_CLASS_ID.fetch_add(1, Ordering::Relaxed);
+        let class_name: Vec<u16> = format!("SottoTrayMessageWndClass_{class_id}\0")
+            .encode_utf16()
+            .collect();
         let wnd_class = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(tray_window_proc::<F>),
             cbClsExtra: 0,
-            cbWndExtra: std::mem::size_of::<*const Arc<F>>() as i32,
+            cbWndExtra: 0,
             hInstance: std::ptr::null_mut(),
             hIcon: std::ptr::null_mut(),
             hCursor: std::ptr::null_mut(),
@@ -207,7 +213,10 @@ impl SystemTray {
             lpszClassName: class_name.as_ptr(),
         };
 
-        RegisterClassW(&wnd_class);
+        if RegisterClassW(&wnd_class) == 0 {
+            eprintln!("[System Tray] Failed to register tray window class");
+            return;
+        }
 
         // 2. Create message-only / hidden window
         let hwnd = CreateWindowExW(
@@ -226,6 +235,7 @@ impl SystemTray {
         );
 
         if hwnd.is_null() {
+            UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut());
             eprintln!("[System Tray] Failed to create tray message window");
             return;
         }
@@ -278,6 +288,7 @@ impl SystemTray {
         hwnd_slot.store(0, Ordering::SeqCst);
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyWindow(hwnd);
+        UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut());
         let state = Box::from_raw(state_box);
         if state.h_icon_owned && !state.h_icon.is_null() {
             DestroyIcon(state.h_icon);
@@ -412,9 +423,9 @@ pub struct SystemTray;
 impl SystemTray {
     pub fn new<F>(_action_handler: F) -> Result<Self, String>
     where
-        F: FnMut(TrayAction) + 'static,
+        F: Fn(TrayAction) + Send + Sync + 'static,
     {
-        Ok(Self)
+        Err("System tray is only supported on Windows".to_string())
     }
 
     pub fn shutdown(&self) {}
@@ -424,10 +435,21 @@ impl SystemTray {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn test_tray_manager_initialization() {
         let tray_res = SystemTray::new(|_| {});
         assert!(tray_res.is_ok(), "SystemTray initialization should succeed");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_tray_manager_initialization() {
+        let tray_res = SystemTray::new(|_| {});
+        assert!(
+            tray_res.is_err(),
+            "SystemTray initialization should return Err on unsupported platforms"
+        );
     }
 
     #[cfg(target_os = "windows")]

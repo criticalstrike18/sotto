@@ -269,6 +269,18 @@ pub fn synthetic_fallback_clips() -> Vec<EvalClipFixture> {
             reference_clean: "Tune the AGC threshold before normalization runs.".to_string(),
             wav_path: None,
         },
+        EvalClipFixture {
+            id: "fallback_ctx_applied_guard".to_string(),
+            wav_relpath: String::new(),
+            duration_ms: 2800,
+            kind: "context".to_string(),
+            target_app: "Google Chrome".to_string(),
+            window_title: Some("Jobs Applied - Cognition - Google Chrome".to_string()),
+            baseline_raw: "I applied to cognition.".to_string(),
+            reference_raw: "I applied to Cognition.".to_string(),
+            reference_clean: "I applied to Cognition.".to_string(),
+            wav_path: None,
+        },
     ]
 }
 

@@ -7,7 +7,8 @@
 // audio pipelines never block on disk I/O and zero buffers remain in RAM.
 
 use super::resources::{
-    capture_resource_snapshot, capture_resource_snapshot_fast, round_tenth, ResourceSnapshot,
+    capture_process_resource_snapshot, capture_resource_snapshot, capture_resource_snapshot_fast,
+    round_tenth, ResourceSnapshot,
 };
 use crate::audio::wav::{encode_pcm16_to_wav, parse_wav_header};
 use serde::Serialize;
@@ -71,7 +72,7 @@ pub struct StepTrace {
 impl StepTrace {
     pub fn start(initial_step: &str, detail: Option<Value>) -> Self {
         let now_ms = unix_timestamp_ms();
-        let snap = capture_resource_snapshot();
+        let snap = capture_resource_snapshot_fast();
         Self::start_with_snapshot(now_ms, snap, initial_step, detail)
     }
 
@@ -117,7 +118,7 @@ impl StepTrace {
 
     pub fn mark(&mut self, step: &str, detail: Option<Value>) -> TelemetryStepRecord {
         let now_ms = unix_timestamp_ms();
-        let mut snap = capture_resource_snapshot();
+        let mut snap = capture_process_resource_snapshot();
         let elapsed_ms = now_ms.saturating_sub(self.started_ms) as u64;
         let step_duration_ms = now_ms.saturating_sub(self.last_ms) as u64;
         let threads = logical_cpu_count().max(1) as f64;
@@ -244,6 +245,13 @@ pub struct TelemetryRunRecord {
     pub error: Option<String>,
     pub wav_bytes: Option<Vec<u8>>,
     pub steps: Vec<TelemetryStepRecord>,
+    pub post_process_report: Option<crate::cleaner::PostProcessReport>,
+    pub dictionary_custom_count: usize,
+    pub dictionary_vocab_count: usize,
+    pub cloud_prompt_vocab_count: usize,
+    pub cloud_prompt_session_count: usize,
+    pub auto_learn_enabled: bool,
+    pub auto_learn_queue_count: usize,
 }
 
 #[derive(Serialize)]
@@ -313,6 +321,14 @@ struct TelemetryRunRow<'a> {
     char_count: usize,
     error: Option<&'a str>,
     recording_file: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleaner: Option<&'a crate::cleaner::PostProcessReport>,
+    dictionary_custom_count: usize,
+    dictionary_vocab_count: usize,
+    cloud_prompt_vocab_count: usize,
+    cloud_prompt_session_count: usize,
+    auto_learn_enabled: bool,
+    auto_learn_queue_count: usize,
     steps: &'a [TelemetryStepRecord],
 }
 
@@ -827,6 +843,13 @@ fn writer_loop(
                     char_count,
                     error: record.error.as_deref(),
                     recording_file: recording_file.as_deref(),
+                    cleaner: record.post_process_report.as_ref(),
+                    dictionary_custom_count: record.dictionary_custom_count,
+                    dictionary_vocab_count: record.dictionary_vocab_count,
+                    cloud_prompt_vocab_count: record.cloud_prompt_vocab_count,
+                    cloud_prompt_session_count: record.cloud_prompt_session_count,
+                    auto_learn_enabled: record.auto_learn_enabled,
+                    auto_learn_queue_count: record.auto_learn_queue_count,
                     steps: &record.steps,
                 };
                 if let Ok(line) = serde_json::to_string(&run_row) {
@@ -1009,6 +1032,13 @@ mod tests {
             error: None,
             wav_bytes,
             steps: Vec::new(),
+            post_process_report: None,
+            dictionary_custom_count: 0,
+            dictionary_vocab_count: 0,
+            cloud_prompt_vocab_count: 0,
+            cloud_prompt_session_count: 0,
+            auto_learn_enabled: true,
+            auto_learn_queue_count: 0,
         }
     }
 
@@ -1146,6 +1176,57 @@ mod tests {
             .count();
         assert_eq!(wav_count, 2, "must cap kept wav files at max_recordings_count");
         assert!(dir.join("runs.1.jsonl").exists(), "jsonl must rotate past byte threshold");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_cleaner_context_vocab_and_auto_learn_fields() {
+        let dir = temp_dir("cleaner_fields");
+        let rec = TelemetryRecorder::for_dir(dir.clone(), true);
+
+        let mut run = sample_run(None, "success", "I applied to Cognition for 650 MB on Sotto.");
+        run.raw_transcript = "I applied to cognition for six hundred fifty megabytes on Sato.".to_string();
+        run.dictionary_custom_count = 2;
+        run.dictionary_vocab_count = 1;
+        run.cloud_prompt_vocab_count = 1;
+        run.cloud_prompt_session_count = 1;
+        run.auto_learn_enabled = true;
+        run.auto_learn_queue_count = 3;
+        run.post_process_report = Some(crate::cleaner::PostProcessReport {
+            context_sub_venue: "general".to_string(),
+            context_has_title: true,
+            context_memory_compute: false,
+            context_audio_dsp: false,
+            context_session_terms: vec!["Cognition".to_string()],
+            venue_applied: "general".to_string(),
+            units_normalized: 1,
+            storage_typos_repaired: 0,
+            custom_rules_matched: 0,
+            builtin_dict_matched: 0,
+            phonetic_saved_matched: 1,
+            phonetic_session_matched: 1,
+            audio_dsp_disambiguated: 0,
+            matched_terms: vec!["Sotto".to_string(), "session:Cognition".to_string()],
+            llm_guard_reason: None,
+        });
+
+        rec.record_run(run);
+        rec.flush();
+
+        let runs = fs::read_to_string(dir.join("runs.jsonl")).unwrap();
+        let row: Value = serde_json::from_str(runs.lines().next().unwrap()).unwrap();
+        assert_eq!(row["dictionary_custom_count"].as_u64(), Some(2));
+        assert_eq!(row["dictionary_vocab_count"].as_u64(), Some(1));
+        assert_eq!(row["cloud_prompt_vocab_count"].as_u64(), Some(1));
+        assert_eq!(row["cloud_prompt_session_count"].as_u64(), Some(1));
+        assert_eq!(row["auto_learn_enabled"].as_bool(), Some(true));
+        assert_eq!(row["auto_learn_queue_count"].as_u64(), Some(3));
+        assert_eq!(row["cleaner"]["context_sub_venue"].as_str(), Some("general"));
+        assert_eq!(row["cleaner"]["context_has_title"].as_bool(), Some(true));
+        assert_eq!(row["cleaner"]["units_normalized"].as_u64(), Some(1));
+        assert_eq!(row["cleaner"]["phonetic_saved_matched"].as_u64(), Some(1));
+        assert_eq!(row["cleaner"]["phonetic_session_matched"].as_u64(), Some(1));
+        assert_eq!(row["cleaner"]["context_session_terms"][0].as_str(), Some("Cognition"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

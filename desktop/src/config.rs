@@ -6,6 +6,19 @@ use crate::hotkey::TriggerBinding;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn default_telemetry_enabled() -> bool {
+    cfg!(feature = "local-telemetry")
+}
+
+fn default_local_company() -> String {
+    "nvidia".to_string()
+}
 
 fn default_true() -> bool {
     true
@@ -415,6 +428,7 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        let _guard = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         Self::load_from_path(&Self::config_path())
     }
 
@@ -424,12 +438,50 @@ impl AppConfig {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Serialization error: {}", e))?;
-        fs::write(path, json).map_err(|e| format!("Write error: {}", e))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
+        if let Err(e) = fs::write(&tmp_path, json.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Write error: {}", e));
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Rename error: {}", e));
+        }
         Ok(())
     }
 
     pub fn save(&self) -> Result<(), String> {
+        let _guard = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         self.save_to_path(&Self::config_path())
+    }
+
+    /// Serializes read-modify-write config updates under `CONFIG_LOCK`.
+    pub fn update_locked<F, R>(f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        Self::mutate_locked(|cfg| (true, f(cfg)))
+    }
+
+    /// Serializes conditional read-modify-write config updates under `CONFIG_LOCK`,
+    /// saving atomically only when the closure returns `(true, _)`.
+    pub fn mutate_locked<F, R>(f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut Self) -> (bool, R),
+    {
+        let _guard = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let path = Self::config_path();
+        let mut cfg = Self::load_from_path(&path);
+        let (dirty, res) = f(&mut cfg);
+        if dirty {
+            cfg.save_to_path(&path)?;
+        }
+        Ok(res)
     }
 }
 
@@ -608,12 +660,4 @@ mod tests {
         assert_eq!(decoded.learned_suggestions.len(), 1);
         assert_eq!(decoded.learned_suggestions[0].hits, 2);
     }
-}
-
-fn default_telemetry_enabled() -> bool {
-    cfg!(feature = "local-telemetry")
-}
-
-fn default_local_company() -> String {
-    "nvidia".to_string()
 }

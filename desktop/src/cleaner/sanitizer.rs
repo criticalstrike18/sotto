@@ -57,6 +57,12 @@ static RE_FILLERS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(um+|uh+|uhm+|ah+|er+m*|hmm+)\b[,;.]?\s*").unwrap()
 });
 
+/// Returns true when a regex match starts directly after a hyphen (e.g., `"Mm-hmm."` / `"uh-huh"`),
+/// so hyphenated backchannels are never sliced into dangling `"Mm-"` fragments.
+#[inline]
+fn is_hyphen_joined(text: &str, byte_idx: usize) -> bool {
+    byte_idx > 0 && text.as_bytes()[byte_idx - 1] == b'-'
+}
 /// Precompiled regex to collapse consecutive whitespaces into a single space.
 static RE_SPACES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[ \t]{2,}").unwrap()
@@ -321,7 +327,10 @@ impl SottoSanitizer {
             .map(|m| m.start() == 0)
             .unwrap_or(false);
         let capitalize_start = starts_with_edge_punct || starts_with_filler;
-        let has_trigger_word = starts_with_filler || RE_FILLERS.is_match(target);
+        let has_trigger_word = starts_with_filler
+            || RE_FILLERS
+                .find_iter(target)
+                .any(|m| !is_hyphen_joined(target, m.start()));
 
         let mut has_stutter = false;
         let mut prev_word: Option<&str> = None;
@@ -342,8 +351,15 @@ impl SottoSanitizer {
         }
 
         // Transformation Pipeline:
-        // 1. Remove verbal fillers
-        let step1 = RE_FILLERS.replace_all(target, "");
+        // 1. Remove standalone verbal fillers while preserving hyphenated compounds like "Mm-hmm."
+        let step1 = RE_FILLERS.replace_all(target, |caps: &regex::Captures<'_>| {
+            let m = caps.get(0).unwrap();
+            if is_hyphen_joined(target, m.start()) {
+                &target[m.start()..m.end()]
+            } else {
+                ""
+            }
+        });
 
         // 2. Deduplicate consecutive stutters in O(N) token pass
         let tokens: Vec<&str> = step1.split_whitespace().collect();
@@ -433,6 +449,14 @@ mod tests {
         let input2 = "ah, this is hmm quite good.";
         let output2 = sanitize_transcript(input2);
         assert_eq!(output2, "This is quite good.");
+
+        let backchannel = "I don't understand that Mm-hmm.";
+        assert!(matches!(SottoSanitizer::clean(backchannel), Cow::Borrowed(_)));
+        assert_eq!(sanitize_transcript(backchannel), backchannel);
+        assert_eq!(
+            sanitize_transcript("Uh it seems fine, Mm-hmm."),
+            "It seems fine, Mm-hmm."
+        );
     }
 
     #[test]

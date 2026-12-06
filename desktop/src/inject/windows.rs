@@ -9,14 +9,14 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    keybd_event, GetLastInputInfo, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic,
-    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, GUITHREADINFO, SMTO_ABORTIFHUNG,
-    SW_RESTORE, WM_GETTEXT, WM_GETTEXTLENGTH,
+    IsWindow, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, GUITHREADINFO,
+    SMTO_ABORTIFHUNG, SW_RESTORE, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 
 #[link(name = "user32")]
@@ -30,6 +30,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GlobalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GlobalSize(h_mem: *mut std::ffi::c_void) -> usize;
 }
 
 const CF_UNICODETEXT: u32 = 13;
@@ -39,18 +40,32 @@ const CF_UNICODETEXT: u32 = 13;
 /// may run on a secondary desktop context where SendInput is blocked with
 /// ERROR_ACCESS_DENIED (5). Attaching to OpenInputDesktop grants interactive input rights.
 pub fn attach_input_desktop() {
+    struct DesktopHandle(isize);
+
+    impl Drop for DesktopHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseDesktop(self.0);
+                }
+            }
+        }
+    }
+
     thread_local! {
-        static CURRENT_DESK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        static CURRENT_DESK: std::cell::RefCell<DesktopHandle> =
+            const { std::cell::RefCell::new(DesktopHandle(0)) };
     }
 
     CURRENT_DESK.with(|cell| {
-        if cell.get() == 0 {
+        let mut handle = cell.borrow_mut();
+        if handle.0 == 0 {
             unsafe {
                 let desk = OpenInputDesktop(0, 0, 0x01FF); // GENERIC_ALL
                 if desk != 0 {
                     let ok = SetThreadDesktop(desk);
                     if ok != 0 {
-                        cell.set(desk);
+                        handle.0 = desk;
                     } else {
                         CloseDesktop(desk);
                     }
@@ -83,6 +98,9 @@ pub fn transfer_foreground_focus(target_hwnd: isize) {
         return;
     }
     unsafe {
+        if IsWindow(target_hwnd as _) == 0 {
+            return;
+        }
         let current_hwnd = GetForegroundWindow();
         if current_hwnd as isize == target_hwnd {
             return;
@@ -285,42 +303,56 @@ pub fn inject_text(text: &str) -> Result<(), String> {
     inject_text_with_target(text, 0)
 }
 
-/// Reads the current text buffer from a focused classic Win32 text control (`Edit`,
-/// `RichEdit`, `Scintilla`) using `SendMessageTimeoutW` without enabling heavyweight
-/// Chromium/UIA accessibility trees. Returns `None` for Chromium/Electron/terminals/
-/// elevated windows or buffers larger than 16 KB.
-fn read_focused_edit_control_snapshot(target_hwnd: isize) -> Option<(isize, String)> {
+const MAX_OBSERVER_TEXT_CHARS: usize = 16_384;
+const OBSERVER_POLL_INTERVAL: Duration = Duration::from_millis(800);
+const OBSERVER_IDLE_WINDOW: Duration = Duration::from_secs(12);
+const OBSERVER_MAX_DURATION: Duration = Duration::from_secs(60);
+const UIA_SETTLE_DELAYS_MS: &[u64] = &[0, 120, 250];
+const UIA_MAX_ANCESTOR_HOPS: usize = 4;
+
+fn last_input_tick_ms() -> Option<u32> {
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut lii) } != 0 {
+        Some(lii.dwTime)
+    } else {
+        None
+    }
+}
+
+fn normalize_observer_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn text_contains_normalized(haystack: &str, needle: &str) -> bool {
+    let norm_needle = normalize_observer_newlines(needle);
+    let trimmed = norm_needle.trim();
+    !trimmed.is_empty() && normalize_observer_newlines(haystack).contains(trimmed)
+}
+
+fn is_foreground_hwnd(target_hwnd: isize) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_null() {
-            return None;
-        }
-        if target_hwnd != 0 && (fg as isize) != target_hwnd {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        let tid = GetWindowThreadProcessId(fg, &mut pid);
-        if tid == 0 {
-            return None;
-        }
-        let mut gti = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(tid, &mut gti) == 0 || gti.hwndFocus.is_null() {
-            return None;
-        }
-        let focus_hwnd = gti.hwndFocus;
-        let mut class_buf = [0u16; 64];
-        let class_len = GetClassNameW(focus_hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        if class_len <= 0 {
-            return None;
-        }
-        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-        if !super::is_supported_win32_edit_class(&class_name) {
-            return None;
-        }
+        !fg.is_null() && (target_hwnd == 0 || (fg as isize) == target_hwnd)
+    }
+}
 
+fn read_window_class_name(hwnd: *mut std::ffi::c_void) -> Option<String> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut class_buf = [0u16; 64];
+    let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+    if class_len <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&class_buf[..class_len as usize]))
+}
+
+fn read_win32_edit_text(focus_hwnd: *mut std::ffi::c_void) -> Option<String> {
+    unsafe {
         let mut text_len: usize = 0;
         if SendMessageTimeoutW(
             focus_hwnd,
@@ -331,10 +363,12 @@ fn read_focused_edit_control_snapshot(target_hwnd: isize) -> Option<(isize, Stri
             60,
             &mut text_len,
         ) == 0
-            || text_len == 0
-            || text_len > 16_384
+            || text_len > MAX_OBSERVER_TEXT_CHARS
         {
             return None;
+        }
+        if text_len == 0 {
+            return Some(String::new());
         }
 
         let mut buf = vec![0u16; text_len + 1];
@@ -348,69 +382,507 @@ fn read_focused_edit_control_snapshot(target_hwnd: isize) -> Option<(isize, Stri
             80,
             &mut copied,
         ) == 0
-            || copied == 0
         {
             return None;
         }
         let end = copied.min(buf.len().saturating_sub(1));
-        Some((focus_hwnd as isize, String::from_utf16_lossy(&buf[..end])))
+        Some(normalize_observer_newlines(&String::from_utf16_lossy(&buf[..end])))
     }
 }
 
-/// Observes a just-pasted Win32 text control for up to ~12s on a one-shot bounded
-/// thread **only** if a classic editable control echoed the pasted text right after paste.
-/// Chromium/Electron/terminal targets exit in `<0.1ms` with zero threads and zero idle RAM.
+fn probe_win32_focused_text(
+    target_hwnd: isize,
+    expected_focus_hwnd: Option<isize>,
+) -> Result<(isize, String, String), super::PostPasteObserverStatus> {
+    use super::PostPasteObserverStatus;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return Err(PostPasteObserverStatus::SkippedNoForegroundOrFocus);
+        }
+        if target_hwnd != 0 && (fg as isize) != target_hwnd {
+            return Err(PostPasteObserverStatus::SkippedFocusMismatch);
+        }
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(fg, &mut pid);
+        if tid == 0 {
+            return Err(PostPasteObserverStatus::SkippedNoForegroundOrFocus);
+        }
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gti) == 0 || gti.hwndFocus.is_null() {
+            return Err(PostPasteObserverStatus::SkippedNoForegroundOrFocus);
+        }
+        let focus_hwnd = gti.hwndFocus;
+        if let Some(expected) = expected_focus_hwnd {
+            if (focus_hwnd as isize) != expected {
+                return Err(PostPasteObserverStatus::SkippedFocusMismatch);
+            }
+        }
+        let class_name = read_window_class_name(focus_hwnd)
+            .ok_or(PostPasteObserverStatus::SkippedNoForegroundOrFocus)?;
+        if !super::is_supported_win32_edit_class(&class_name) {
+            return Err(PostPasteObserverStatus::SkippedUnsupportedControl {
+                control_class: class_name,
+            });
+        }
+        let text = read_win32_edit_text(focus_hwnd)
+            .ok_or(PostPasteObserverStatus::SkippedNotEchoed)?;
+        Ok((focus_hwnd as isize, text, class_name))
+    }
+}
+
+enum ObserverTarget {
+    Win32Edit {
+        focus_hwnd: isize,
+        control_class: String,
+        baseline: String,
+    },
+    UiAutomation {
+        control_class: String,
+    },
+}
+
+fn resolve_observer_target(
+    target_hwnd: isize,
+    needle: &str,
+) -> Result<ObserverTarget, super::PostPasteObserverStatus> {
+    use super::{classify_post_paste_control, is_supported_uia_edit_class, PostPasteControlBackend, PostPasteObserverStatus};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return Err(PostPasteObserverStatus::SkippedNoForegroundOrFocus);
+        }
+        if target_hwnd != 0 && (fg as isize) != target_hwnd {
+            return Err(PostPasteObserverStatus::SkippedFocusMismatch);
+        }
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(fg, &mut pid);
+        if tid == 0 {
+            return Err(PostPasteObserverStatus::SkippedNoForegroundOrFocus);
+        }
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let gti_ok = GetGUIThreadInfo(tid, &mut gti) != 0;
+        let focus_hwnd = if gti_ok && !gti.hwndFocus.is_null() {
+            gti.hwndFocus
+        } else if let Some(fg_class) = read_window_class_name(fg).filter(|c| is_supported_uia_edit_class(c)) {
+            return Ok(ObserverTarget::UiAutomation {
+                control_class: fg_class,
+            });
+        } else {
+            return Err(PostPasteObserverStatus::SkippedNoForegroundOrFocus);
+        };
+
+        let class_name = read_window_class_name(focus_hwnd)
+            .ok_or(PostPasteObserverStatus::SkippedNoForegroundOrFocus)?;
+
+        match classify_post_paste_control(&class_name) {
+            Some(PostPasteControlBackend::Win32GetText) => {
+                let baseline = read_win32_edit_text(focus_hwnd)
+                    .filter(|t| text_contains_normalized(t, needle))
+                    .ok_or(PostPasteObserverStatus::SkippedNotEchoed)?;
+                Ok(ObserverTarget::Win32Edit {
+                    focus_hwnd: focus_hwnd as isize,
+                    control_class: class_name,
+                    baseline,
+                })
+            }
+            Some(PostPasteControlBackend::UiAutomation) => Ok(ObserverTarget::UiAutomation {
+                control_class: class_name,
+            }),
+            None => Err(PostPasteObserverStatus::SkippedUnsupportedControl {
+                control_class: class_name,
+            }),
+        }
+    }
+}
+
+struct ComApartmentGuard {
+    should_uninit: bool,
+}
+
+impl ComApartmentGuard {
+    fn init_mta() -> Option<Self> {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        const RPC_E_CHANGED_MODE_HR: i32 = 0x8001_0106u32 as i32;
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Some(Self { should_uninit: true })
+        } else if hr.0 == RPC_E_CHANGED_MODE_HR {
+            Some(Self { should_uninit: false })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+fn uia_is_password(node: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> bool {
+    unsafe { node.CurrentIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false)
+}
+
+fn uia_read_node_text(
+    node: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    control_class: &str,
+) -> Option<String> {
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
+        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+    };
+
+    if uia_is_password(node) {
+        return None;
+    }
+
+    let ctype = unsafe { node.CurrentControlType() }.ok()?;
+    let mut saw_writable_value = false;
+    let mut value_text: Option<String> = None;
+
+    if let Ok(unk) = unsafe { node.GetCurrentPattern(UIA_ValuePatternId) } {
+        if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>() {
+            if unsafe { vp.CurrentIsReadOnly() }
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            saw_writable_value = true;
+            if let Ok(val) = unsafe { vp.CurrentValue() } {
+                let text = normalize_observer_newlines(&val.to_string());
+                if text.chars().count() > MAX_OBSERVER_TEXT_CHARS {
+                    return None;
+                }
+                if !text.is_empty() {
+                    value_text = Some(text);
+                }
+            }
+        }
+    }
+
+    let is_eligible_type = ctype == UIA_EditControlTypeId
+        || ctype == UIA_ComboBoxControlTypeId
+        || (ctype == UIA_DocumentControlTypeId
+            && (saw_writable_value || control_class.eq_ignore_ascii_case("RichEditD2DPT")));
+    if !is_eligible_type {
+        return None;
+    }
+
+    if let Some(text) = value_text {
+        return Some(text);
+    }
+
+    if let Ok(unk) = unsafe { node.GetCurrentPattern(UIA_TextPatternId) } {
+        if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
+            if let Ok(range) = unsafe { tp.DocumentRange() } {
+                if let Ok(bstr) = unsafe { range.GetText((MAX_OBSERVER_TEXT_CHARS + 1) as i32) } {
+                    let text = normalize_observer_newlines(&bstr.to_string());
+                    if text.chars().count() <= MAX_OBSERVER_TEXT_CHARS {
+                        return Some(text);
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    if saw_writable_value {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+fn read_focused_uia_baseline(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    walker: Option<&windows::Win32::UI::Accessibility::IUIAutomationTreeWalker>,
+    target_hwnd: isize,
+    control_class: &str,
+    needle: &str,
+) -> Option<(windows::Win32::UI::Accessibility::IUIAutomationElement, String)> {
+    if !is_foreground_hwnd(target_hwnd) {
+        return None;
+    }
+    let focused = unsafe { uia.GetFocusedElement() }.ok()?;
+    let mut cur = Some(focused);
+
+    for _ in 0..=UIA_MAX_ANCESTOR_HOPS {
+        let Some(node) = cur else {
+            break;
+        };
+        if uia_is_password(&node) {
+            return None;
+        }
+        if let Some(text) = uia_read_node_text(&node, control_class) {
+            if text_contains_normalized(&text, needle) {
+                return Some((node, text));
+            }
+        }
+        cur = walker.and_then(|w| unsafe { w.GetParentElement(&node) }.ok());
+    }
+    None
+}
+
+fn read_uia_anchor_text(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    walker: Option<&windows::Win32::UI::Accessibility::IUIAutomationTreeWalker>,
+    anchor: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    target_hwnd: isize,
+    control_class: &str,
+) -> Option<String> {
+    if !is_foreground_hwnd(target_hwnd) {
+        return None;
+    }
+    let focused = unsafe { uia.GetFocusedElement() }.ok()?;
+    if uia_is_password(&focused) {
+        return None;
+    }
+
+    let mut cur = Some(focused);
+    let mut still_in_anchor = false;
+    for _ in 0..=UIA_MAX_ANCESTOR_HOPS {
+        let Some(node) = cur else {
+            break;
+        };
+        if unsafe { uia.CompareElements(anchor, &node) }
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            still_in_anchor = true;
+            break;
+        }
+        cur = walker.and_then(|w| unsafe { w.GetParentElement(&node) }.ok());
+    }
+    if !still_in_anchor {
+        return None;
+    }
+    uia_read_node_text(anchor, control_class)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WatchTiming {
+    poll_interval: Duration,
+    idle_window: Duration,
+    max_duration: Duration,
+}
+
+impl Default for WatchTiming {
+    fn default() -> Self {
+        Self {
+            poll_interval: OBSERVER_POLL_INTERVAL,
+            idle_window: OBSERVER_IDLE_WINDOW,
+            max_duration: OBSERVER_MAX_DURATION,
+        }
+    }
+}
+
+fn run_post_paste_watch_loop<FCheck, FFg, FInput, FPoll, FSleep, FEdit>(
+    baseline: String,
+    timing: WatchTiming,
+    is_current: FCheck,
+    is_foreground: FFg,
+    mut input_tick: FInput,
+    mut poll_text: FPoll,
+    mut sleep_fn: FSleep,
+    on_edit: FEdit,
+) where
+    FCheck: Fn() -> bool,
+    FFg: Fn() -> bool,
+    FInput: FnMut() -> Option<u32>,
+    FPoll: FnMut() -> Option<String>,
+    FSleep: FnMut(Duration),
+    FEdit: FnOnce(Option<String>, String),
+{
+    let mut last_observed = baseline.clone();
+    let mut last_input = input_tick();
+    let mut recheck_next_tick = false;
+    let mut idle_elapsed = Duration::ZERO;
+    let mut total_elapsed = Duration::ZERO;
+
+    while total_elapsed < timing.max_duration && idle_elapsed < timing.idle_window {
+        sleep_fn(timing.poll_interval);
+        total_elapsed = total_elapsed.saturating_add(timing.poll_interval);
+        idle_elapsed = idle_elapsed.saturating_add(timing.poll_interval);
+
+        if !is_current() || !is_foreground() {
+            if last_observed != baseline {
+                on_edit(Some(baseline), last_observed);
+            }
+            return;
+        }
+
+        let cur_input = input_tick();
+        let input_changed = match (cur_input, last_input) {
+            (Some(cur), Some(prev)) => cur != prev,
+            _ => true,
+        };
+        if input_changed {
+            last_input = cur_input;
+        }
+
+        if !input_changed && !recheck_next_tick {
+            continue;
+        }
+        // Keep one trailing check after input so async Chromium commits/submits aren't missed.
+        recheck_next_tick = input_changed;
+
+        match poll_text() {
+            Some(latest) => {
+                if latest.trim().is_empty() {
+                    if last_observed != baseline {
+                        on_edit(Some(baseline), last_observed);
+                    }
+                    return;
+                }
+                if latest != last_observed {
+                    last_observed = latest;
+                    idle_elapsed = Duration::ZERO;
+                }
+            }
+            None => {
+                if last_observed != baseline {
+                    on_edit(Some(baseline), last_observed);
+                }
+                return;
+            }
+        }
+    }
+
+    if last_observed != baseline {
+        on_edit(Some(baseline), last_observed);
+    }
+}
+
+/// Observes a just-pasted text control using an input-gated sliding 12s inactivity
+/// window (capped at 60s) on a one-shot bounded thread. Uses zero-overhead `WM_GETTEXT`
+/// on classic Win32 controls and focused-element UI Automation (no tree walks) on
+/// Chromium/Electron, Win11 Notepad, and WinUI/XAML inputs. Skips reads completely on
+/// idle ticks when no keyboard or mouse input occurred.
 pub fn spawn_post_paste_observer<F>(
     target_hwnd: isize,
     pasted_text: String,
     is_current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     on_edit: F,
-) where
+) -> super::PostPasteObserverStatus
+where
     F: FnOnce(Option<String>, String) + Send + 'static,
 {
+    use super::PostPasteObserverStatus;
     let needle = pasted_text.trim().to_string();
     if needle.is_empty() || !is_current() {
-        return;
+        return PostPasteObserverStatus::SkippedDisabled;
     }
-    let Some((anchor_focus_hwnd, baseline)) = read_focused_edit_control_snapshot(target_hwnd)
-    else {
-        return;
+
+    let target = match resolve_observer_target(target_hwnd, &needle) {
+        Ok(target) => target,
+        Err(status) => return status,
     };
-    if !baseline.contains(&needle) {
-        return;
-    }
+
+    let attached_status = match &target {
+        ObserverTarget::Win32Edit { control_class, .. }
+        | ObserverTarget::UiAutomation { control_class } => PostPasteObserverStatus::Attached {
+            control_class: control_class.clone(),
+        },
+    };
 
     let _ = thread::Builder::new()
         .name("sotto-auto-learn-watch".to_string())
-        .spawn(move || {
-            let mut last_edited: Option<String> = None;
-            for _ in 0..10 {
-                thread::sleep(Duration::from_millis(1200));
-                if !is_current() {
+        .spawn(move || match target {
+            ObserverTarget::Win32Edit {
+                focus_hwnd,
+                baseline,
+                ..
+            } => {
+                run_post_paste_watch_loop(
+                    baseline,
+                    WatchTiming::default(),
+                    || is_current(),
+                    || is_foreground_hwnd(target_hwnd),
+                    last_input_tick_ms,
+                    || {
+                        probe_win32_focused_text(target_hwnd, Some(focus_hwnd))
+                            .ok()
+                            .map(|(_, text, _)| text)
+                    },
+                    |d| thread::sleep(d),
+                    on_edit,
+                );
+            }
+            ObserverTarget::UiAutomation { control_class } => {
+                use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+                use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+
+                let Some(_com_guard) = ComApartmentGuard::init_mta() else {
                     return;
-                }
-                match read_focused_edit_control_snapshot(target_hwnd) {
-                    Some((cur_focus, latest)) if cur_focus == anchor_focus_hwnd => {
-                        if latest != baseline {
-                            if last_edited.as_deref() == Some(latest.as_str()) {
-                                on_edit(Some(baseline), latest);
-                                return;
-                            }
-                            last_edited = Some(latest);
-                        }
+                };
+                let Ok(uia) = (unsafe {
+                    CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                }) else {
+                    return;
+                };
+
+                let walker = unsafe { uia.ControlViewWalker() }.ok();
+                let mut settled: Option<(windows::Win32::UI::Accessibility::IUIAutomationElement, String)> = None;
+                for &delay_ms in UIA_SETTLE_DELAYS_MS {
+                    if delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(delay_ms));
                     }
-                    _ => {
-                        if let Some(edited) = last_edited {
-                            on_edit(Some(baseline), edited);
-                        }
+                    if !is_current() || !is_foreground_hwnd(target_hwnd) {
                         return;
                     }
+                    if let Some(found) = read_focused_uia_baseline(
+                        &uia,
+                        walker.as_ref(),
+                        target_hwnd,
+                        &control_class,
+                        &needle,
+                    ) {
+                        settled = Some(found);
+                        break;
+                    }
                 }
-            }
-            if let Some(edited) = last_edited {
-                on_edit(Some(baseline), edited);
+                let Some((anchor_el, baseline)) = settled else {
+                    return;
+                };
+
+                run_post_paste_watch_loop(
+                    baseline,
+                    WatchTiming::default(),
+                    || is_current(),
+                    || is_foreground_hwnd(target_hwnd),
+                    last_input_tick_ms,
+                    || {
+                        read_uia_anchor_text(
+                            &uia,
+                            walker.as_ref(),
+                            &anchor_el,
+                            target_hwnd,
+                            &control_class,
+                        )
+                    },
+                    |d| thread::sleep(d),
+                    on_edit,
+                );
             }
         });
+
+    attached_status
 }
 
 unsafe fn set_clipboard_dword(format: u32, val: u32) {
@@ -462,12 +934,16 @@ unsafe fn get_clipboard_unicode_text() -> Option<String> {
     if hdata.is_null() {
         return None;
     }
+    let max_u16 = GlobalSize(hdata) / std::mem::size_of::<u16>();
+    if max_u16 == 0 {
+        return None;
+    }
     let ptr = GlobalLock(hdata) as *const u16;
     if ptr.is_null() {
         return None;
     }
     let mut len = 0;
-    while *ptr.add(len) != 0 {
+    while len < max_u16 && *ptr.add(len) != 0 {
         len += 1;
     }
     let slice = std::slice::from_raw_parts(ptr, len);
@@ -521,7 +997,9 @@ pub fn inject_type(text: &str) -> Result<(), String> {
 
     let mut inputs = Vec::with_capacity(utf16_chars.len() * 2);
     for &ch in &utf16_chars {
-        if ch == '\n' as u16 {
+        if ch == '\r' as u16 {
+            continue;
+        } else if ch == '\n' as u16 {
             // Carriage return / newline handling
             inputs.push(key_input_unicode(13, false));
             inputs.push(key_input_unicode(13, true));
@@ -529,6 +1007,9 @@ pub fn inject_type(text: &str) -> Result<(), String> {
             inputs.push(key_input_unicode(ch, false));
             inputs.push(key_input_unicode(ch, true));
         }
+    }
+    if inputs.is_empty() {
+        return Ok(());
     }
 
     let sent = unsafe {
@@ -966,6 +1447,201 @@ mod tests {
         assert!(!crate::inject::is_supported_win32_edit_class("Chrome_RenderWidgetHostHWND"));
         assert!(!crate::inject::is_supported_win32_edit_class("ConsoleWindowClass"));
         assert!(!crate::inject::is_supported_win32_edit_class(""));
+    }
+
+    #[test]
+    fn test_post_paste_control_classification_routes_chromium_uia_and_skips_terminals() {
+        use crate::inject::{classify_post_paste_control, PostPasteControlBackend};
+
+        assert_eq!(
+            classify_post_paste_control("Edit"),
+            Some(PostPasteControlBackend::Win32GetText)
+        );
+        assert_eq!(
+            classify_post_paste_control("Chrome_RenderWidgetHostHWND"),
+            Some(PostPasteControlBackend::UiAutomation)
+        );
+        assert_eq!(
+            classify_post_paste_control("Chrome_WidgetWin_1"),
+            Some(PostPasteControlBackend::UiAutomation)
+        );
+        assert_eq!(
+            classify_post_paste_control("RichEditD2DPT"),
+            Some(PostPasteControlBackend::UiAutomation)
+        );
+        assert_eq!(
+            classify_post_paste_control("MozillaWindowClass"),
+            Some(PostPasteControlBackend::UiAutomation)
+        );
+        assert_eq!(
+            classify_post_paste_control("Windows.UI.Input.InputSite.WindowClass"),
+            Some(PostPasteControlBackend::UiAutomation)
+        );
+        assert_eq!(classify_post_paste_control("ConsoleWindowClass"), None);
+        assert_eq!(
+            classify_post_paste_control("CASCADIA_HOSTING_WINDOW_CLASS"),
+            None
+        );
+        assert_eq!(classify_post_paste_control("TaskManagerWindow"), None);
+    }
+
+    #[test]
+    fn test_normalized_newline_echo_matching_handles_uia_cr_and_win32_crlf() {
+        assert!(text_contains_normalized(
+            "Header\r\nLine 1\rLine 2",
+            "Line 1\nLine 2"
+        ));
+        assert!(!text_contains_normalized("Header", "   "));
+    }
+
+    #[test]
+    fn test_watch_loop_input_gating_sliding_window_and_final_action_flush() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let timing = WatchTiming {
+            poll_interval: Duration::from_secs(4),
+            idle_window: Duration::from_secs(12),
+            max_duration: Duration::from_secs(32),
+        };
+
+        // Case 1: Zero user input over 12s -> 0 text polls and nothing emitted.
+        let poll_count_idle = Cell::new(0usize);
+        let cap_idle = Rc::new(RefCell::new(None));
+        let cap_idle_clone = Rc::clone(&cap_idle);
+        run_post_paste_watch_loop(
+            "Deploy to Sato.".to_string(),
+            timing,
+            || true,
+            || true,
+            || Some(100),
+            || {
+                poll_count_idle.set(poll_count_idle.get() + 1);
+                Some("Deploy to Sato.".to_string())
+            },
+            |_| {},
+            move |b, e| *cap_idle_clone.borrow_mut() = Some((b, e)),
+        );
+        assert_eq!(poll_count_idle.get(), 0);
+        assert_eq!(*cap_idle.borrow(), None);
+
+        // Case 2: Sliding 12s window extends across multiple spaced edits (including Enter newline),
+        // then flushes everything cleanly when the composer clears on submit ("").
+        // Ticks: 4s (input=200 -> fix 1), 8s (input=200 -> recheck), 12s (idle),
+        //        16s (input=300 -> newline + fix 2, past original 12s!), 20s (input=400 -> submit "")
+        let tick_idx = Cell::new(0usize);
+        let inputs = [Some(100), Some(200), Some(200), Some(200), Some(300), Some(400)];
+        let texts = RefCell::new(vec![
+            Some("Deploy to Sotto.".to_string()),
+            Some("Deploy to Sotto.".to_string()),
+            Some("Deploy to Sotto.\nUse Groq.".to_string()),
+            Some(String::new()),
+        ]);
+        let cap_slide = Rc::new(RefCell::new(None));
+        let cap_slide_clone = Rc::clone(&cap_slide);
+        run_post_paste_watch_loop(
+            "Deploy to Sato.\nUse Grock.".to_string(),
+            timing,
+            || true,
+            || true,
+            || {
+                let idx = tick_idx.get();
+                tick_idx.set(idx + 1);
+                inputs[idx]
+            },
+            || texts.borrow_mut().remove(0),
+            |_| {},
+            move |b, e| *cap_slide_clone.borrow_mut() = Some((b, e)),
+        );
+        assert!(texts.borrow().is_empty(), "idle tick at 12s should skip poll");
+        assert_eq!(
+            *cap_slide.borrow(),
+            Some((
+                Some("Deploy to Sato.\nUse Grock.".to_string()),
+                "Deploy to Sotto.\nUse Groq.".to_string()
+            ))
+        );
+
+        // Case 3: User edits and then reverts back to baseline -> must not emit.
+        let revert_tick = Cell::new(0usize);
+        let revert_inputs = [Some(10), Some(20), Some(30), Some(30), Some(30), Some(30)];
+        let revert_texts = RefCell::new(vec![
+            Some("Deploy to Sotto.".to_string()),
+            Some("Deploy to Sato.".to_string()),
+            Some("Deploy to Sato.".to_string()),
+        ]);
+        let cap_rev = Rc::new(RefCell::new(None));
+        let cap_rev_clone = Rc::clone(&cap_rev);
+        run_post_paste_watch_loop(
+            "Deploy to Sato.".to_string(),
+            timing,
+            || true,
+            || true,
+            || {
+                let idx = revert_tick.get();
+                revert_tick.set(idx + 1);
+                revert_inputs.get(idx).copied().flatten().or(Some(30))
+            },
+            || revert_texts.borrow_mut().remove(0),
+            |_| {},
+            move |b, e| *cap_rev_clone.borrow_mut() = Some((b, e)),
+        );
+        assert_eq!(*cap_rev.borrow(), None);
+
+        // Case 4: User edits and then a new dictation supersedes (is_current -> false) -> flushes pending edit.
+        let sup_tick = Cell::new(0usize);
+        let sup_call = Cell::new(0usize);
+        let cap_sup = Rc::new(RefCell::new(None));
+        let cap_sup_clone = Rc::clone(&cap_sup);
+        run_post_paste_watch_loop(
+            "Use Grock.".to_string(),
+            timing,
+            || {
+                let c = sup_call.get();
+                sup_call.set(c + 1);
+                c < 1
+            },
+            || true,
+            || {
+                let idx = sup_tick.get();
+                sup_tick.set(idx + 1);
+                if idx == 0 { Some(1) } else { Some(2) }
+            },
+            || Some("Use Groq.".to_string()),
+            |_| {},
+            move |b, e| *cap_sup_clone.borrow_mut() = Some((b, e)),
+        );
+        assert_eq!(
+            *cap_sup.borrow(),
+            Some((Some("Use Grock.".to_string()), "Use Groq.".to_string()))
+        );
+
+        // Case 5: Continuous edits hit max_duration cap and still flush latest observed edit.
+        let cap_tick = Cell::new(0u32);
+        let cap_max = Rc::new(RefCell::new(None));
+        let cap_max_clone = Rc::clone(&cap_max);
+        run_post_paste_watch_loop(
+            "Initial text".to_string(),
+            WatchTiming {
+                poll_interval: Duration::from_secs(4),
+                idle_window: Duration::from_secs(12),
+                max_duration: Duration::from_secs(12),
+            },
+            || true,
+            || true,
+            || {
+                let n = cap_tick.get() + 1;
+                cap_tick.set(n);
+                Some(n)
+            },
+            || Some(format!("Edited step {}", cap_tick.get())),
+            |_| {},
+            move |b, e| *cap_max_clone.borrow_mut() = Some((b, e)),
+        );
+        assert_eq!(
+            *cap_max.borrow(),
+            Some((Some("Initial text".to_string()), "Edited step 4".to_string()))
+        );
     }
 
     #[test]

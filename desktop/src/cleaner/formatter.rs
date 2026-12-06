@@ -33,6 +33,21 @@ impl VenueCategory {
             }
         }
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DeveloperVenue => "developer",
+            Self::ChatVenue => "chat",
+            Self::GeneralVenue => "general",
+        }
+    }
+}
+
+/// Compact counters for spoken unit normalization and context-guarded ASR unit repairs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UnitFormatStats {
+    pub units_normalized: usize,
+    pub storage_typos_repaired: usize,
 }
 
 fn parse_spoken_int_tokens(tokens: &[&str]) -> Option<i64> {
@@ -266,8 +281,16 @@ impl NumberAndSymbolFormatter {
     }
 
     pub fn format_with_context(text: &str, memory_compute_context: bool) -> String {
+        Self::format_with_context_observed(text, memory_compute_context).0
+    }
+
+    pub fn format_with_context_observed(
+        text: &str,
+        memory_compute_context: bool,
+    ) -> (String, UnitFormatStats) {
+        let mut stats = UnitFormatStats::default();
         if text.trim().is_empty() {
-            return text.to_string();
+            return (text.to_string(), stats);
         }
 
         let mut res = text.to_string();
@@ -308,6 +331,7 @@ impl NumberAndSymbolFormatter {
                     "hertz" => "Hz",
                     _ => unit_raw,
                 };
+                stats.units_normalized += 1;
                 format!("{} {}", val, unit)
             } else {
                 caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
@@ -327,6 +351,7 @@ impl NumberAndSymbolFormatter {
                         "gp" => "GB",
                         _ => unit_raw,
                     };
+                    stats.storage_typos_repaired += 1;
                     format!("{} {}", val, unit)
                 } else {
                     caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
@@ -352,7 +377,7 @@ impl NumberAndSymbolFormatter {
         res = RE_NEW_PARAGRAPH.replace_all(&res, "\n\n").into_owned();
         res = RE_NEWLINE.replace_all(&res, "\n").into_owned();
 
-        res
+        (res, stats)
     }
 }
 

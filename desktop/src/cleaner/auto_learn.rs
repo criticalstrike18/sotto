@@ -429,8 +429,10 @@ pub fn locate_and_extract_post_paste_diff(
                     .nth(pref)
                     .map(|(idx, _)| {
                         before_n[..idx]
-                            .rfind(char::is_whitespace)
-                            .map(|w| w + 1)
+                            .char_indices()
+                            .rev()
+                            .find(|(_, c)| c.is_whitespace())
+                            .map(|(w, c)| w + c.len_utf8())
                             .unwrap_or(0)
                     })
                     .unwrap_or(0);
@@ -454,7 +456,12 @@ pub fn locate_and_extract_post_paste_diff(
                             .unwrap_or(after_n.len())
                     })
                     .unwrap_or(after_n.len());
-                if exp_suf_b >= exp_pref && exp_suf_a >= exp_pref && after_n.len() >= exp_pref {
+                if exp_suf_b >= exp_pref
+                    && exp_suf_a >= exp_pref
+                    && after_n.len() >= exp_pref
+                    && before_n.is_char_boundary(exp_pref)
+                    && after_n.is_char_boundary(exp_pref)
+                {
                     let b_slice = &before_n[exp_pref..exp_suf_b];
                     let a_slice = &after_n[exp_pref..exp_suf_a];
                     return extract_correction_candidates(b_slice, a_slice);
@@ -780,5 +787,28 @@ mod tests {
         let added_post = merge_learned_suggestions(&mut queue2, &dict, &dismissed, &cands, "Code.exe", 300);
         assert_eq!(added_post, 0);
         assert!(queue2.is_empty());
+    }
+
+    #[test]
+    fn test_window_edit_handles_multibyte_whitespace_without_panicking() {
+        let pasted = "sato";
+        let before = "prefix\u{00A0}sato build!";
+        let after = "prefix\u{00A0}Sotto build?";
+        let cands = locate_and_extract_post_paste_diff(pasted, Some(before), after);
+        assert!(
+            cands.iter().any(|c| c.to == "Sotto" && c.sample_misheard.eq_ignore_ascii_case("sato")),
+            "expected Sotto (misheard sato) candidate with NBSP prefix, got {:?}",
+            cands
+        );
+
+        let pasted_cjk = "Sato";
+        let before_cjk = "メモ\u{3000}Sato build!";
+        let after_cjk = "メモ\u{3000}Sotto build?";
+        let cands_cjk = locate_and_extract_post_paste_diff(pasted_cjk, Some(before_cjk), after_cjk);
+        assert!(
+            cands_cjk.iter().any(|c| c.to == "Sotto" && c.sample_misheard.eq_ignore_ascii_case("sato")),
+            "expected Sotto (misheard Sato) candidate with ideographic space prefix, got {:?}",
+            cands_cjk
+        );
     }
 }

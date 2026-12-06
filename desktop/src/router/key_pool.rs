@@ -40,19 +40,18 @@ pub fn mask_key(key: &str) -> String {
     if trimmed.is_empty() {
         return "".to_string();
     }
-    if trimmed.len() <= 8 {
+    let char_count = trimmed.chars().count();
+    if char_count <= 8 {
         return "***".to_string();
     }
-    let prefix_len = if trimmed.starts_with("gsk_") {
-        4
-    } else if trimmed.starts_with("AIza") {
+    let prefix_len = if trimmed.starts_with("gsk_") || trimmed.starts_with("AIza") {
         4
     } else {
         3
     };
     let suffix_len = 4;
-    let prefix = &trimmed[..prefix_len];
-    let suffix = &trimmed[trimmed.len() - suffix_len..];
+    let prefix: String = trimmed.chars().take(prefix_len).collect();
+    let suffix: String = trimmed.chars().skip(char_count - suffix_len).collect();
     format!("{}...{}", prefix, suffix)
 }
 
@@ -93,7 +92,7 @@ impl KeyPool {
         if trimmed.is_empty() {
             return false;
         }
-        let mut lock = self.entries.write().unwrap();
+        let mut lock = self.entries.write().unwrap_or_else(|p| p.into_inner());
         if !lock.iter().any(|e| e.key == trimmed) {
             lock.push(KeyEntry {
                 key: trimmed,
@@ -109,7 +108,7 @@ impl KeyPool {
     /// Removes a key from the pool.
     pub fn remove_key(&self, key: &str) -> bool {
         let trimmed = key.trim();
-        let mut lock = self.entries.write().unwrap();
+        let mut lock = self.entries.write().unwrap_or_else(|p| p.into_inner());
         let initial_len = lock.len();
         lock.retain(|e| e.key != trimmed);
         lock.len() < initial_len
@@ -117,8 +116,8 @@ impl KeyPool {
 
     /// Replaces all keys in the pool while preserving request counts and cooldowns for existing keys.
     pub fn set_keys(&self, keys: Vec<String>) {
+        let mut lock = self.entries.write().unwrap_or_else(|p| p.into_inner());
         let mut new_entries = Vec::new();
-        let old_lock = self.entries.read().unwrap();
         for k in keys {
             let trimmed = k.trim().to_string();
             if trimmed.is_empty() {
@@ -127,7 +126,7 @@ impl KeyPool {
             if new_entries.iter().any(|e: &KeyEntry| e.key == trimmed) {
                 continue;
             }
-            if let Some(old) = old_lock.iter().find(|e| e.key == trimmed) {
+            if let Some(old) = lock.iter().find(|e| e.key == trimmed) {
                 new_entries.push(old.clone());
             } else {
                 new_entries.push(KeyEntry {
@@ -137,23 +136,29 @@ impl KeyPool {
                 });
             }
         }
-        drop(old_lock);
-        *self.entries.write().unwrap() = new_entries;
+        *lock = new_entries;
     }
 
     /// Returns the number of configured keys.
     pub fn len(&self) -> usize {
-        self.entries.read().unwrap().len()
+        self.entries.read().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Checks if the pool is empty.
     pub fn is_empty(&self) -> bool {
-        self.entries.read().unwrap().is_empty()
+        self.entries
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     }
 
     /// Returns the primary (first configured) key, if any.
     pub fn primary_key(&self) -> Option<String> {
-        self.entries.read().unwrap().first().map(|e| e.key.clone())
+        self.entries
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .first()
+            .map(|e| e.key.clone())
     }
 
     /// Selects the optimal key for the next request.
@@ -161,7 +166,7 @@ impl KeyPool {
     /// If all keys are in cooldown, picks the key whose cooldown expires soonest.
     pub fn get_next_key(&self) -> Option<String> {
         let now = Instant::now();
-        let lock = self.entries.read().unwrap();
+        let lock = self.entries.read().unwrap_or_else(|p| p.into_inner());
         if lock.is_empty() {
             return None;
         }
@@ -183,7 +188,7 @@ impl KeyPool {
 
     /// Marks a key as rate-limited (HTTP 429), putting it on temporary cooldown.
     pub fn mark_rate_limited(&self, key: &str, cooldown: Duration) {
-        let mut lock = self.entries.write().unwrap();
+        let mut lock = self.entries.write().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = lock.iter_mut().find(|e| e.key == key) {
             entry.cooldown_until = Some(Instant::now() + cooldown);
         }
@@ -191,7 +196,7 @@ impl KeyPool {
 
     /// Marks a successful request, incrementing usage and clearing cooldown.
     pub fn mark_success(&self, key: &str) {
-        let mut lock = self.entries.write().unwrap();
+        let mut lock = self.entries.write().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = lock.iter_mut().find(|e| e.key == key) {
             entry.total_requests = entry.total_requests.saturating_add(1);
             entry.cooldown_until = None;
@@ -201,7 +206,7 @@ impl KeyPool {
     /// Generates snapshots of all keys with masked display and cooldown status for UI rendering.
     pub fn get_statuses(&self) -> Vec<KeyStatus> {
         let now = Instant::now();
-        let lock = self.entries.read().unwrap();
+        let lock = self.entries.read().unwrap_or_else(|p| p.into_inner());
         lock.iter()
             .map(|e| {
                 let (is_rate_limited, cooldown_remaining_secs) = match e.cooldown_until {
@@ -230,6 +235,7 @@ mod tests {
         assert_eq!(mask_key("AIzaSyD1234567890XYZ"), "AIza...0XYZ");
         assert_eq!(mask_key("short"), "***");
         assert_eq!(mask_key(""), "");
+        assert_eq!(mask_key("key_αβγδεζ"), "key...γδεζ");
     }
 
     #[test]

@@ -136,6 +136,10 @@ impl GeminiClient {
         &self.language
     }
 
+    pub fn prompt_biasing_counts(&self) -> (usize, usize) {
+        (self.vocabulary_terms.len(), self.session_terms.len())
+    }
+
     #[cfg(test)]
     pub(crate) fn debug_session_context(&self) -> (Vec<String>, Option<String>) {
         (self.session_terms.clone(), self.session_context_label.clone())
@@ -318,7 +322,9 @@ impl GeminiClient {
                         last_err = "Gemini Rate Limit Exceeded (429). Rotating key...".to_string();
                         continue;
                     }
-                    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::BAD_REQUEST {
+                    if status == reqwest::StatusCode::UNAUTHORIZED
+                        || status == reqwest::StatusCode::FORBIDDEN
+                    {
                         eprintln!("[Gemini KeyPool] Key {} rejected ({})! Auto-rotating...", mask_key(&key), status);
                         self.key_pool.mark_rate_limited(&key, Duration::from_secs(3600));
                         last_err = format!("Gemini key rejected (HTTP {}). Rotating key...", status);
@@ -375,7 +381,7 @@ impl GeminiClient {
         model_name: Option<&str>,
         style: i32,
     ) -> Result<String, String> {
-        let key = self.require_key()?;
+        let _ = self.require_key()?;
         let model = model_name.unwrap_or(DEFAULT_GEMINI_LLM_MODEL);
         let venue_hint = venue.unwrap_or("General text editor");
         let system_prompt = if style == 1 {
@@ -416,10 +422,13 @@ impl GeminiClient {
             .clone()
             .unwrap_or_else(|| generate_endpoint(model));
 
-        // Retry transient 429/5xx capacity spikes (e.g. brief Gemini 503 overload) before failing.
+        // Retry transient 429/5xx capacity spikes or rotate invalid/rate-limited keys
+        // with short backoff so retries stay within PostProcessor's 1500ms timeout.
+        let max_attempts = self.key_pool.len().clamp(3, 5) as u64;
         let mut last_err = String::new();
         let mut parsed: Option<GeminiGenerateResponse> = None;
-        for attempt in 0..3u64 {
+        for attempt in 0..max_attempts {
+            let key = self.require_key()?;
             let response = self
                 .client
                 .post(&endpoint)
@@ -438,26 +447,41 @@ impl GeminiClient {
                             .json::<GeminiGenerateResponse>()
                             .await
                             .map_err(|e| format!("Failed to parse Gemini LLM response JSON: {}", e))?;
+                        self.key_pool.mark_success(&key);
                         parsed = Some(body);
                         break;
+                    }
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        self.key_pool.mark_rate_limited(&key, Duration::from_secs(60));
+                    } else if status == reqwest::StatusCode::UNAUTHORIZED
+                        || status == reqwest::StatusCode::FORBIDDEN
+                    {
+                        self.key_pool.mark_rate_limited(&key, Duration::from_secs(3600));
                     }
                     let body = resp
                         .text()
                         .await
                         .unwrap_or_else(|_| "Unknown server error".to_string());
                     last_err = format!("Gemini LLM error (HTTP {}): {}", status, truncate(&body, 250));
-                    if !is_transient_http_status(status) || attempt == 2 {
+                    let can_rotate = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::UNAUTHORIZED
+                        || status == reqwest::StatusCode::FORBIDDEN;
+                    let retryable = can_rotate || is_transient_http_status(status);
+                    if !retryable || attempt + 1 == max_attempts {
                         return Err(last_err);
+                    }
+                    if can_rotate && self.key_pool.len() > 1 {
+                        continue;
                     }
                 }
                 Err(e) => {
                     last_err = e;
-                    if attempt == 2 {
+                    if attempt + 1 == max_attempts {
                         return Err(last_err);
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(1000 * (attempt + 1))).await;
+            tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await;
         }
 
         let parsed = parsed.ok_or_else(|| {

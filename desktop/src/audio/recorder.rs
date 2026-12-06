@@ -408,6 +408,15 @@ fn onboard_device_score(name: &str) -> i32 {
     if score == 0 && n.contains("usb") {
         score += 1;
     }
+    // On Linux (ALSA/PulseAudio/PipeWire) and macOS, default CPAL inputs such as
+    // "default", "pipewire", "pulse", or vendor-branded internal mics lack Windows
+    // naming conventions ("Microphone Array", "Realtek"). Give any non-Bluetooth,
+    // non-virtual input device a baseline score of 1 so OnboardOnly / DualMicSplice
+    // remain usable cross-platform while preferring explicit array/built-in matches.
+    #[cfg(not(target_os = "windows"))]
+    if score == 0 && !n.trim().is_empty() {
+        score = 1;
+    }
     score
 }
 
@@ -2041,6 +2050,12 @@ mod tests {
         assert!(usb > 0);
         assert!(onboard_device_score("Headset (WH-1000XM4 Hands-Free AG Audio)") < 0);
         assert!(onboard_device_score("Stereo Mix (Realtek(R) Audio)") < 0);
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(onboard_device_score("default"), 1);
+            assert_eq!(onboard_device_score("pipewire"), 1);
+            assert!(array > onboard_device_score("pipewire"));
+        }
     }
 
     #[test]

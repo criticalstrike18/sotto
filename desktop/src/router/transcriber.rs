@@ -276,6 +276,24 @@ impl Transcriber {
         self.active_provider == PROVIDER_LOCAL
     }
 
+    /// Returns `(custom_vocab_terms_count, session_terms_count)` used for cloud ASR prompting,
+    /// or `(0, 0)` when the local engine is active.
+    pub fn prompt_biasing_counts(&self) -> (usize, usize) {
+        match self.active_provider.as_str() {
+            PROVIDER_GEMINI => self
+                .gemini
+                .as_ref()
+                .map(|g| g.prompt_biasing_counts())
+                .unwrap_or((0, 0)),
+            PROVIDER_LOCAL => (0, 0),
+            _ => self
+                .groq
+                .as_ref()
+                .map(|g| g.prompt_biasing_counts())
+                .unwrap_or((0, 0)),
+        }
+    }
+
     pub fn take_local_run_steps(&self) -> Vec<crate::telemetry::TelemetryStepRecord> {
         self.local_engine.take_last_inference_steps()
     }

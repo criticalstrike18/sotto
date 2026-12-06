@@ -134,52 +134,67 @@ pub const BUILTIN_PHONETIC_VOCAB: &[&str] = &[
 /// Sorted lowercase ASCII dictionary of frequent English words that guarded phonetic matching
 /// must never rewrite when appearing standalone (prevents `"say to"` / `"sort"` / `"valves"` false positives).
 static COMMON_ENGLISH_PROTECTED_WORDS: &[&str] = &[
-    "about", "above", "action", "active", "actual", "after", "again", "against", "always",
-    "another", "around", "auto", "back", "base", "because", "before", "below", "best", "better",
-    "between", "block", "board", "both", "build", "call", "came", "case", "change", "check",
-    "city", "clean", "clear", "click", "close", "cloud", "code", "come", "control", "copy", "core",
-    "could", "count", "course", "create", "current", "data", "default", "delete", "detail", "does",
-    "done", "down", "drop", "each", "early", "edit", "else", "empty", "enable", "engine", "enough",
-    "enter", "error", "even", "every", "exact", "example", "extra", "fail", "fast", "file",
-    "files", "filter", "final", "find", "first", "flow", "folder", "follow", "form", "format",
-    "getting", "give", "good", "great", "group", "grout", "grow", "growth", "guide", "hand", "handle", "happy", "hard", "have", "head", "help",
-    "here", "high", "hold", "home", "hour", "hours", "house", "however", "idea", "image", "import",
-    "include", "index", "info", "input", "inside", "install", "instead", "into", "issue", "issues",
-    "item", "items", "join", "just", "keep", "kind", "know", "known", "large", "last", "late",
-    "later", "launch", "layer", "learn", "least", "leave", "left", "less", "level", "life",
-    "light", "like", "line", "lines", "link", "list", "little", "live", "load", "local", "lock",
-    "long", "look", "loop", "lower", "made", "main", "make", "makes", "making", "many", "mark",
-    "match", "matter", "mean", "memory", "merge", "message", "method", "might", "mind", "minute",
-    "miss", "mode", "model", "models", "more", "most", "move", "much", "multiple", "must", "name",
-    "near", "need", "never", "next", "nice", "node", "noise", "none", "normal", "note", "notes",
-    "nothing", "notice", "number", "onto", "open", "option", "order", "other", "output", "over",
-    "overall", "page", "part", "parts", "pass", "past", "paste", "path", "pause", "peak",
-    "people", "percent", "place", "plan", "play", "please", "point", "polo", "pool", "port",
-    "post", "power", "press", "pretty", "print", "process", "project", "prompt", "public", "pull",
-    "push", "quick", "quite", "rate", "rather", "read", "ready", "real", "really", "reason",
-    "record", "recording", "release", "remain", "remove", "rename", "reply", "report", "request",
-    "reset", "result", "return", "review", "right", "rock", "role", "room", "root", "round",
-    "route", "rule", "rules", "running", "safe", "sake", "sale", "same", "sate", "save", "scale",
-    "scan", "screen", "script", "search", "seat", "second", "seconds", "seems", "select", "send",
-    "sense", "separate", "server", "session", "settle", "several", "share", "short", "should",
-    "show", "side", "sign", "silent", "simple", "since", "single", "site", "size", "skip", "slant",
-    "sleep", "small", "smart", "smooth", "snap", "snapshot", "soda", "sofa", "soft", "software",
-    "solo", "some", "someone", "something", "soon", "sorry", "sort", "sound", "source", "south",
-    "space", "speak", "special", "speech", "speed", "split", "stack", "stage", "stand", "standard",
-    "start", "state", "static", "status", "stay", "step", "steps", "still", "stop", "store",
-    "stream", "string", "strip", "strong", "struct", "study", "stuff", "style", "submit", "such",
-    "suit", "suite", "summary", "support", "sure", "swap", "switch", "sync", "system", "table",
-    "take", "talk", "target", "task", "tasks", "team", "tell", "term", "terms", "test", "tests",
-    "text", "than", "thank", "thanks", "that", "their", "them", "then", "there", "these", "they",
-    "thing", "things", "think", "third", "this", "those", "though", "thread", "three", "through",
-    "time", "timer", "times", "title", "today", "together", "token", "tokens", "tool", "total",
-    "touch", "track", "trade", "train", "transfer", "tree", "trigger", "true", "trying", "turn",
-    "turns", "twice", "type", "under", "unit", "units", "unless", "until", "update", "updates",
-    "upload", "usage", "user", "users", "using", "usual", "value", "values", "valve", "valves",
-    "verify", "version", "very", "view", "voice", "wait", "waiting", "want", "watch", "water",
-    "ways", "week", "well", "were", "what", "when", "where", "which", "while", "white", "whole",
-    "whose", "window", "windows", "with", "within", "without", "word", "words", "work", "worker",
-    "workers", "working", "works", "world", "would", "write", "wrong", "year", "years", "your",
+    "about", "above", "account", "action", "active", "activity", "actual", "after", "again",
+    "against", "always", "another", "applied", "apply", "applying", "approved", "archive",
+    "around", "asked", "asking", "auto", "back", "base", "because", "before", "below", "best",
+    "better", "between", "block", "blocked", "board", "both", "broken", "build", "building",
+    "call", "called", "calling", "came", "career", "careers", "case", "change", "changed",
+    "changes", "check", "checked", "checking", "city", "clean", "clear", "click", "clicked",
+    "close", "closed", "cloud", "code", "come", "coming", "completed", "control", "copy", "core",
+    "could", "count", "course", "create", "created", "creating", "current", "data", "default",
+    "delete", "deleted", "detail", "details", "does", "doing", "done", "down", "drafts", "drop",
+    "each", "early", "edit", "edited", "editing", "else", "empty", "enable", "engine", "enough",
+    "enter", "entered", "error", "even", "every", "exact", "example", "extra", "fail", "failed",
+    "failing", "fast", "features", "feeling", "file", "files", "filter", "final", "find",
+    "finding", "finished", "first", "fixed", "fixing", "flow", "folder", "folders", "follow",
+    "form", "format", "getting", "give", "given", "giving", "going", "good", "great", "group",
+    "grout", "grow", "growth", "guide", "hand", "handle", "happy", "hard", "have", "having",
+    "head", "help", "helped", "helping", "here", "high", "hiring", "history", "hold", "home",
+    "hour", "hours", "house", "however", "idea", "image", "import", "inbox", "include", "index",
+    "info", "input", "inside", "install", "instead", "into", "issue", "issues", "item", "items",
+    "jobs", "join", "joined", "just", "keep", "kind", "know", "knowing", "known", "large", "last",
+    "late", "later", "launch", "layer", "learn", "least", "leave", "left", "less", "level", "life",
+    "light", "like", "line", "lines", "link", "list", "little", "live", "load", "loaded",
+    "loading", "local", "lock", "locked", "long", "look", "looking", "loop", "lower", "made",
+    "main", "make", "makes", "making", "many", "mark", "match", "matter", "mean", "memory",
+    "merge", "merged", "merging", "message", "method", "might", "mind", "minute", "miss",
+    "missing", "mode", "model", "models", "more", "most", "move", "much", "multiple", "must",
+    "name", "near", "need", "needed", "needing", "never", "next", "nice", "node", "noise", "none",
+    "normal", "note", "notes", "nothing", "notice", "number", "onto", "open", "opened", "opening",
+    "option", "order", "other", "output", "over", "overall", "page", "pages", "part", "parts",
+    "pass", "passed", "passing", "past", "paste", "path", "pause", "peak", "pending", "people",
+    "percent", "perks", "pinned", "place", "plan", "play", "please", "point", "polo", "pool",
+    "port", "portfolio", "post", "posted", "posting", "power", "press", "pretty", "pricing", "print", "process",
+    "profile", "project", "prompt", "public", "pull", "pulled", "push", "pushed", "quick", "quite",
+    "rate", "rather", "read", "reading", "ready", "real", "really", "reason", "record",
+    "recording", "rejected", "release", "remain", "remove", "removed", "rename", "renamed",
+    "replied", "reply", "report", "request", "reset", "result", "results", "return", "review",
+    "reviews", "right", "rock", "role", "roles", "room", "root", "round", "route", "rule", "rules",
+    "running", "safe", "sake", "sale", "same", "sate", "save", "saved", "saving", "saying",
+    "scale", "scan", "screen", "screening", "script", "search", "searched", "searching", "seat",
+    "second", "seconds", "seeing", "seems", "select", "selected", "send", "sending", "sense",
+    "separate", "server", "session", "settle", "several", "share", "shared", "sheet", "sheets",
+    "short", "should", "show", "showing", "shown", "side", "sign", "silent", "simple", "since",
+    "single", "site", "size", "skip", "slant", "sleep", "small", "smart", "smooth", "snap",
+    "snapshot", "soda", "sofa", "soft", "software", "solo", "some", "someone", "something", "soon",
+    "sorry", "sort", "sound", "source", "south", "space", "speak", "special", "speech", "speed",
+    "split", "spot", "stack", "stage", "stand", "standard", "start", "started", "starting", "state",
+    "static", "status", "stay", "step", "steps", "still", "stop", "stopped", "store", "stream",
+    "string", "strip", "strong", "struct", "study", "stuff", "style", "submit", "submitted",
+    "such", "suit", "suite", "summary", "support", "sure", "swap", "switch", "sync", "synced",
+    "system", "table", "take", "taken", "taking", "talk", "target", "task", "tasks", "team",
+    "tell", "telling", "term", "terms", "test", "testing", "tests", "text", "than", "thank",
+    "thanks", "that", "their", "them", "then", "there", "these", "they", "thing", "things",
+    "think", "thinking", "third", "this", "those", "though", "thread", "three", "through", "time",
+    "timer", "times", "title", "today", "together", "token", "tokens", "told", "tool", "total",
+    "touch", "track", "tracker", "trade", "train", "transfer", "tree", "tried", "trigger", "true",
+    "trying", "turn", "turns", "twice", "type", "under", "unit", "units", "unless", "until",
+    "update", "updated", "updates", "upload", "usage", "user", "users", "using", "usual", "value",
+    "values", "valve", "valves", "verify", "version", "very", "view", "voice", "wait", "waiting",
+    "want", "wanted", "wanting", "watch", "water", "ways", "week", "well", "were", "what", "when",
+    "where", "which", "while", "white", "whole", "whose", "window", "windows", "with", "within",
+    "without", "word", "words", "work", "worked", "worker", "workers", "working", "works", "world",
+    "would", "write", "writing", "written", "wrong", "year", "years", "your",
 ];
 
 pub(crate) fn canonical_alnum_lower(s: &str) -> String {
@@ -322,6 +337,37 @@ pub(crate) fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
     prev[b.len()]
 }
 
+const MAX_OBSERVED_MATCH_TERMS: usize = 12;
+
+/// Compact per-run hit counters emitted by [`DictionaryEngine::apply_with_context_observed`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DictionaryMatchStats {
+    pub custom_rules_matched: usize,
+    pub builtin_dict_matched: usize,
+    pub phonetic_saved_matched: usize,
+    pub phonetic_session_matched: usize,
+    pub audio_dsp_disambiguated: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_terms: Vec<String>,
+}
+
+impl DictionaryMatchStats {
+    fn push_term(&mut self, label: String) {
+        if self.matched_terms.len() < MAX_OBSERVED_MATCH_TERMS
+            && !self.matched_terms.iter().any(|t| t == &label)
+        {
+            self.matched_terms.push(label);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VocabOrigin {
+    CustomSaved,
+    BuiltinPhonetic,
+    WindowSession,
+}
+
 #[derive(Clone)]
 struct VocabTarget {
     display: String,
@@ -329,11 +375,11 @@ struct VocabTarget {
     phonetic: String,
     skeleton: String,
     first_phoneme: char,
-    is_custom: bool,
+    origin: VocabOrigin,
 }
 
 impl VocabTarget {
-    fn new(display: &str, is_custom: bool) -> Option<Self> {
+    fn new(display: &str, origin: VocabOrigin) -> Option<Self> {
         let trimmed = display.trim();
         let alnum_lower = canonical_alnum_lower(trimmed);
         if trimmed.is_empty() || alnum_lower.len() < 4 || trimmed.split_whitespace().count() > 3 {
@@ -347,15 +393,19 @@ impl VocabTarget {
             phonetic,
             skeleton,
             first_phoneme,
-            is_custom,
+            origin,
         })
+    }
+
+    fn is_custom(&self) -> bool {
+        self.origin == VocabOrigin::CustomSaved
     }
 }
 
 /// Returns true when guarded phonetic matching for canonical vocabulary term `to`
 /// already resolves `from` without needing an extra brittle replacement rule.
 pub(crate) fn vocab_target_would_match(from: &str, to: &str) -> bool {
-    let Some(target) = VocabTarget::new(to, true) else {
+    let Some(target) = VocabTarget::new(to, VocabOrigin::CustomSaved) else {
         return false;
     };
     let spans = tokenize_word_spans(from);
@@ -478,6 +528,9 @@ fn score_vocab_candidate(
     if cand_alnum.len() < 4 {
         return None;
     }
+    if !target.is_custom() && all_protected {
+        return None;
+    }
     if cand_alnum == target.alnum_lower {
         return Some((0, 0, 0));
     }
@@ -512,7 +565,11 @@ fn score_vocab_candidate(
     }
 }
 
-fn apply_phonetic_vocab<'a>(text: &'a str, targets: &[VocabTarget]) -> Cow<'a, str> {
+fn apply_phonetic_vocab<'a>(
+    text: &'a str,
+    targets: &[VocabTarget],
+    stats: Option<&mut DictionaryMatchStats>,
+) -> Cow<'a, str> {
     if targets.is_empty() || text.trim().is_empty() {
         return Cow::Borrowed(text);
     }
@@ -521,6 +578,7 @@ fn apply_phonetic_vocab<'a>(text: &'a str, targets: &[VocabTarget]) -> Cow<'a, s
         return Cow::Borrowed(text);
     }
 
+    let mut stats = stats;
     let mut out = String::new();
     let mut copied_until = 0usize;
     let mut i = 0usize;
@@ -571,8 +629,8 @@ fn apply_phonetic_vocab<'a>(text: &'a str, targets: &[VocabTarget]) -> Cow<'a, s
                     let is_better = match best {
                         None => true,
                         Some((best_n, _, _, best_score, best_t)) => {
-                            (score.0, score.1, score.2, usize::from(!target.is_custom), usize::MAX - n)
-                                < (best_score.0, best_score.1, best_score.2, usize::from(!best_t.is_custom), usize::MAX - best_n)
+                            (score.0, score.1, score.2, usize::from(!target.is_custom()), usize::MAX - n)
+                                < (best_score.0, best_score.1, best_score.2, usize::from(!best_t.is_custom()), usize::MAX - best_n)
                         }
                     };
                     if is_better {
@@ -591,6 +649,22 @@ fn apply_phonetic_vocab<'a>(text: &'a str, targets: &[VocabTarget]) -> Cow<'a, s
                 out.push_str(&text[copied_until..start]);
                 out.push_str(&target.display);
                 copied_until = end;
+                if let Some(ref mut st) = stats {
+                    match target.origin {
+                        VocabOrigin::CustomSaved => {
+                            st.phonetic_saved_matched += 1;
+                            st.push_term(target.display.clone());
+                        }
+                        VocabOrigin::BuiltinPhonetic => {
+                            st.phonetic_saved_matched += 1;
+                            st.push_term(format!("builtin:{}", target.display));
+                        }
+                        VocabOrigin::WindowSession => {
+                            st.phonetic_session_matched += 1;
+                            st.push_term(format!("session:{}", target.display));
+                        }
+                    }
+                }
             }
             i += n;
         } else {
@@ -692,7 +766,7 @@ impl DictionaryEngine {
         let mut targets: Vec<VocabTarget> = Vec::new();
 
         for term in &vocab_terms {
-            if let Some(t) = VocabTarget::new(term, true) {
+            if let Some(t) = VocabTarget::new(term, VocabOrigin::CustomSaved) {
                 if !targets.iter().any(|existing| existing.alnum_lower == t.alnum_lower) {
                     targets.push(t);
                 }
@@ -704,7 +778,7 @@ impl DictionaryEngine {
                 continue;
             }
             if !targets.iter().any(|existing| existing.alnum_lower == key) {
-                if let Some(t) = VocabTarget::new(builtin, false) {
+                if let Some(t) = VocabTarget::new(builtin, VocabOrigin::BuiltinPhonetic) {
                     targets.push(t);
                 }
             }
@@ -742,8 +816,21 @@ impl DictionaryEngine {
         session_terms: &[String],
         audio_dsp_context: bool,
     ) -> String {
+        self.apply_with_context_observed(text, session_terms, audio_dsp_context)
+            .0
+    }
+
+    /// Context-aware dictionary pass that also returns compact hit telemetry counters
+    /// without extra regex scans.
+    pub fn apply_with_context_observed(
+        &self,
+        text: &str,
+        session_terms: &[String],
+        audio_dsp_context: bool,
+    ) -> (String, DictionaryMatchStats) {
+        let mut stats = DictionaryMatchStats::default();
         if text.trim().is_empty() {
-            return text.to_string();
+            return (text.to_string(), stats);
         }
 
         let mut working: Cow<'_, str> = Cow::Borrowed(text);
@@ -753,6 +840,8 @@ impl DictionaryEngine {
             for rule in custom.iter() {
                 if let Cow::Owned(next) = rule.pattern.replace_all(&working, rule.replacement.as_str()) {
                     working = Cow::Owned(next);
+                    stats.custom_rules_matched += 1;
+                    stats.push_term(rule.replacement.clone());
                 }
             }
         }
@@ -760,7 +849,12 @@ impl DictionaryEngine {
         // 2. Apply built-in technical vocabulary in a single O(n) pass
         if let Cow::Owned(updated) = BUILTIN_DICTIONARY.replace_all(&working, |caps: &Captures<'_>| {
             let m = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-            lookup_builtin_replacement(m)
+            let repl = lookup_builtin_replacement(m);
+            if !repl.is_empty() && repl != m {
+                stats.builtin_dict_matched += 1;
+                stats.push_term(repl.to_string());
+            }
+            repl
         }) {
             working = Cow::Owned(updated);
         }
@@ -769,31 +863,33 @@ impl DictionaryEngine {
         if audio_dsp_context {
             if let Cow::Owned(updated) = RE_ADC_TO_AGC.replace_all(&working, "AGC") {
                 working = Cow::Owned(updated);
+                stats.audio_dsp_disambiguated += 1;
+                stats.push_term("AGC".to_string());
             }
         }
 
         // 3. Apply guarded phonetic/n-gram vocabulary repair using saved + ephemeral session targets
         if let Ok(targets) = self.phonetic_targets.read() {
             if session_terms.is_empty() {
-                if let Cow::Owned(updated) = apply_phonetic_vocab(&working, &targets) {
+                if let Cow::Owned(updated) = apply_phonetic_vocab(&working, &targets, Some(&mut stats)) {
                     working = Cow::Owned(updated);
                 }
             } else {
                 let mut combined = targets.clone();
                 for term in session_terms {
-                    if let Some(t) = VocabTarget::new(term, false) {
+                    if let Some(t) = VocabTarget::new(term, VocabOrigin::WindowSession) {
                         if !combined.iter().any(|existing| existing.alnum_lower == t.alnum_lower) {
                             combined.push(t);
                         }
                     }
                 }
-                if let Cow::Owned(updated) = apply_phonetic_vocab(&working, &combined) {
+                if let Cow::Owned(updated) = apply_phonetic_vocab(&working, &combined, Some(&mut stats)) {
                     working = Cow::Owned(updated);
                 }
             }
         }
 
-        working.into_owned()
+        (working.into_owned(), stats)
     }
 }
 
@@ -945,5 +1041,25 @@ mod tests {
         // Outside that window context / in hardware ADC context, nothing is rewritten.
         let adc_pin = "Measure Sato on ADC voltage pin.";
         assert_eq!(engine.apply_with_context(adc_pin, &[], false), adc_pin);
+
+        // Guard: ephemeral session terms never title-case protected everyday verbs or nouns like "applied", "portfolio", "spot".
+        let (out, stats) = engine.apply_with_context_observed(
+            "I applied to cognition for a spot on the portfolio team after testing tensor rt.",
+            &[
+                "Applied".to_string(),
+                "Cognition".to_string(),
+                "Portfolio".to_string(),
+                "Spot".to_string(),
+            ],
+            false,
+        );
+        assert_eq!(
+            out,
+            "I applied to Cognition for a spot on the portfolio team after testing TensorRT."
+        );
+        assert_eq!(stats.phonetic_session_matched, 1);
+        assert_eq!(stats.builtin_dict_matched, 1);
+        assert!(stats.matched_terms.contains(&"session:Cognition".to_string()));
+        assert!(stats.matched_terms.contains(&"TensorRT".to_string()));
     }
 }

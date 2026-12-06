@@ -48,8 +48,9 @@ static LOCAL_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_PREWARM_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_SETUP_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static AUTO_LEARN_ENABLED: AtomicBool = AtomicBool::new(true);
+static LEARNED_SUGGESTIONS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 static OBSERVER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
 static GLOBAL_ENGINE_STATE: std::sync::OnceLock<Arc<AtomicU8>> = std::sync::OnceLock::new();
 static GLOBAL_TRAY_HANDLE: Mutex<Option<Arc<tray::SystemTray>>> = Mutex::new(None);
 static IPC_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -225,7 +226,7 @@ static ACTIVE_OPT_IDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomic
 static LAST_STUDIO_NAV_EPOCH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn mark_studio_nav_activity() {
-    LAST_STUDIO_NAV_EPOCH_MS.store(telemetry::now_unix_ms().max(0) as u64, Ordering::Relaxed);
+    LAST_STUDIO_NAV_EPOCH_MS.store(telemetry::now_unix_ms() as u64, Ordering::Relaxed);
 }
 
 fn should_throttle_pill_for_studio_nav(
@@ -884,6 +885,63 @@ fn sync_hotkey_recording(recording: bool) {
     }
 }
 
+fn sync_hotkey_cancel_armed(armed: bool) {
+    #[cfg(target_os = "windows")]
+    if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
+        if let Some(ref mgr) = *guard {
+            mgr.set_cancel_armed(armed);
+        }
+    }
+}
+
+fn set_pill_delivery_state(
+    pill_weak: &slint::Weak<FloatingPillWindow>,
+    engine_state: &Arc<AtomicU8>,
+    inject_ok: bool,
+    label: &'static str,
+) {
+    let target_state: u8 = if inject_ok { 3 } else { 4 };
+    engine_state.store(target_state, Ordering::SeqCst);
+    let p1 = pill_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(p) = p1.upgrade() {
+            p.set_active_state(target_state as i32);
+        }
+        wake_pill_anim_timer();
+        if inject_ok {
+            println!("[Pipeline] State -> 3: Success{}", label);
+        } else {
+            println!(
+                "[Pipeline] State -> 4: Inject Error{} (Transcript saved in History)",
+                label
+            );
+        }
+    });
+}
+
+fn reset_pill_after_delivery(
+    pill_weak: &slint::Weak<FloatingPillWindow>,
+    engine_state: &Arc<AtomicU8>,
+    inject_ok: bool,
+) {
+    let expected = if inject_ok { 3 } else { 4 };
+    let hold_ms = if inject_ok { 400 } else { 2500 };
+    std::thread::sleep(Duration::from_millis(hold_ms));
+    if engine_state.load(Ordering::SeqCst) == expected {
+        engine_state.store(0, Ordering::SeqCst);
+        reset_pill_to_idle(pill_weak.clone());
+        println!("[Pipeline] State -> 0: Idle (Ready)");
+    }
+}
+
+fn sync_studio_platform_capabilities(studio: &StudioWindow) {
+    let win_supported = cfg!(target_os = "windows");
+    studio.set_platform_hotkeys_supported(win_supported);
+    studio.set_platform_startup_supported(win_supported);
+    studio.set_platform_chimes_supported(win_supported);
+    studio.set_platform_media_pause_supported(win_supported);
+}
+
 fn reset_pill_to_idle(pill_weak: slint::Weak<FloatingPillWindow>) {
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(p) = pill_weak.upgrade() {
@@ -1283,28 +1341,33 @@ fn complete_recording(mods: u32, key: Option<u32>, mouse: Option<i32>) {
     }
     end_state();
     let target = RECORD_TARGET.load(Ordering::SeqCst).clamp(0, 3);
-    let mut cfg = config::AppConfig::load();
-    let label = match target {
-        1 => {
-            cfg.secondary_trigger = Some(binding.clone());
-            "Secondary"
-        }
-        2 => {
-            cfg.primary_cancel_trigger = Some(binding.clone());
-            "Primary Cancel"
-        }
-        3 => {
-            cfg.secondary_cancel_trigger = Some(binding.clone());
-            "Secondary Cancel"
-        }
-        _ => {
-            cfg.primary_trigger = binding.clone();
-            "Primary"
+    let (label, cfg) = match config::AppConfig::update_locked(|cfg| {
+        let label = match target {
+            1 => {
+                cfg.secondary_trigger = Some(binding.clone());
+                "Secondary"
+            }
+            2 => {
+                cfg.primary_cancel_trigger = Some(binding.clone());
+                "Primary Cancel"
+            }
+            3 => {
+                cfg.secondary_cancel_trigger = Some(binding.clone());
+                "Secondary Cancel"
+            }
+            _ => {
+                cfg.primary_trigger = binding.clone();
+                "Primary"
+            }
+        };
+        (label, cfg.clone())
+    }) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[Config Error] Failed to persist trigger: {}", e);
+            return;
         }
     };
-    if let Err(e) = cfg.save() {
-        eprintln!("[Config Error] Failed to persist trigger: {}", e);
-    }
     if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
         if let Some(ref mgr) = *guard {
             mgr.apply_bindings(
@@ -1619,6 +1682,7 @@ fn sync_provider_ui(
 }
 
 fn sync_dictionary_ui(s: &StudioWindow, cfg: &config::AppConfig) {
+    LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
     s.set_auto_learn_enabled(cfg.auto_learn_enabled);
     let dict_items: Vec<DictionaryEntryItem> = cfg
         .custom_dictionary
@@ -1690,40 +1754,95 @@ fn maybe_observe_post_paste_correction(
     let is_current: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(move || OBSERVER_GEN.load(Ordering::Relaxed) == watch_gen);
 
-    inject::spawn_post_paste_observer(
+    let app_for_closure = app_name.clone();
+    let status = inject::spawn_post_paste_observer(
         target_hwnd,
         cleaned_text.clone(),
         is_current,
         move |baseline, edited| {
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let _cfg_guard = CONFIG_FILE_LOCK.lock();
-            let mut cfg = config::AppConfig::load();
-            let changed = app_logic::record_correction_diff(
-                &mut cfg,
-                &cleaned_text,
-                baseline.as_deref(),
-                &edited,
-                &app_name,
-                now_ms,
-            );
-            if changed > 0 {
-                if let Err(e) = cfg.save() {
-                    eprintln!("[AutoLearn Error] Failed to persist suggestions: {}", e);
-                } else {
-                    println!(
-                        "[AutoLearn] Captured {} post-paste correction suggestion(s) from {}",
-                        changed, app_name
-                    );
+            match config::AppConfig::mutate_locked(|cfg| {
+                let changed = app_logic::record_correction_diff(
+                    cfg,
+                    &cleaned_text,
+                    baseline.as_deref(),
+                    &edited,
+                    &app_for_closure,
+                    now_ms,
+                );
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+                (changed > 0, (changed, cfg.clone()))
+            }) {
+                Ok((changed, cfg)) => {
+                    if changed > 0 {
+                        println!(
+                            "[AutoLearn] Captured {} post-paste correction suggestion(s) from {}",
+                            changed, app_for_closure
+                        );
+                        telemetry::record_event(
+                            "auto_learn_captured",
+                            serde_json::json!({
+                                "source": "post_paste_observer",
+                                "source_app": app_for_closure,
+                                "suggestions_added": changed,
+                                "queue_len": cfg.learned_suggestions.len(),
+                            }),
+                        );
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_studio(|s| {
+                                sync_dictionary_ui(s, &cfg);
+                                sync_studio_dimensions(s, true);
+                            });
+                        });
+                    }
                 }
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_studio(|s| {
-                        sync_dictionary_ui(s, &cfg);
-                        sync_studio_dimensions(s, true);
-                    });
-                });
+                Err(e) => {
+                    eprintln!("[AutoLearn Error] Failed to persist suggestions: {}", e);
+                }
             }
         },
     );
+    if !matches!(status, inject::PostPasteObserverStatus::SkippedDisabled) {
+        telemetry::record_event(
+            "auto_learn_observer",
+            serde_json::json!({
+                "status": status.status_label(),
+                "control_class": status.control_class(),
+                "target_app": app_name,
+            }),
+        );
+    }
+}
+
+fn run_observed_post_process(
+    processor: &sotto_desktop::cleaner::PostProcessor,
+    pp_opts: &sotto_desktop::cleaner::PostProcessOptions,
+    raw_text: &str,
+    app_win_ctx: &sotto_desktop::cleaner::AppWindowContext,
+    groq_for_llm: Option<&router::GroqClient>,
+    gemini_for_llm: Option<&router::GeminiClient>,
+    duration_ms: u32,
+) -> (String, sotto_desktop::cleaner::PostProcessReport, u64) {
+    let pp_started = Instant::now();
+    let (cleaned_text, report) = if pp_opts.llm_enabled
+        || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
+    {
+        shared_tokio().block_on(processor.process_async_with_window_context_observed(
+            raw_text,
+            Some(app_win_ctx),
+            groq_for_llm,
+            gemini_for_llm,
+            Some(duration_ms),
+        ))
+    } else {
+        processor.process_local_with_window_context_observed(
+            raw_text,
+            Some(app_win_ctx),
+            Some(duration_ms),
+        )
+    };
+    let post_process_ms = pp_started.elapsed().as_millis() as u64;
+    (cleaned_text, report, post_process_ms)
 }
 
 static ACTIVE_CAPTURE_MODE: AtomicU8 = AtomicU8::new(1);
@@ -1839,6 +1958,7 @@ struct RunTelemetryArgs<'a> {
     error: Option<String>,
     wav_bytes: Option<Vec<u8>>,
     steps: Vec<telemetry::TelemetryStepRecord>,
+    post_process_report: Option<sotto_desktop::cleaner::PostProcessReport>,
 }
 
 fn record_pipeline_run(args: RunTelemetryArgs<'_>) {
@@ -1846,17 +1966,27 @@ fn record_pipeline_run(args: RunTelemetryArgs<'_>) {
         return;
     }
     let (provider, model, precision, backend, language) = provider_metadata(args.transcriber);
-    let (post_process_mode, post_process_llm_used) = match args.pp_opts {
-        Some(opts) => {
-            let mode = if opts.llm_enabled || opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM {
-                "SmartLLM"
-            } else {
-                "LocalFast"
-            };
-            (mode.to_string(), opts.llm_enabled)
-        }
-        None => ("None".to_string(), false),
-    };
+    let (post_process_mode, post_process_llm_used, dictionary_custom_count, dictionary_vocab_count) =
+        match args.pp_opts {
+            Some(opts) => {
+                let mode = if opts.llm_enabled
+                    || opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
+                {
+                    "SmartLLM"
+                } else {
+                    "LocalFast"
+                };
+                let custom_cnt = opts.custom_dictionary.len();
+                let vocab_cnt =
+                    sotto_desktop::cleaner::extract_vocabulary_terms(&opts.custom_dictionary).len();
+                (mode.to_string(), opts.llm_enabled, custom_cnt, vocab_cnt)
+            }
+            None => ("None".to_string(), false, 0, 0),
+        };
+    let (cloud_prompt_vocab_count, cloud_prompt_session_count) =
+        args.transcriber.prompt_biasing_counts();
+    let auto_learn_enabled = AUTO_LEARN_ENABLED.load(Ordering::Relaxed);
+    let auto_learn_queue_count = LEARNED_SUGGESTIONS_COUNT.load(Ordering::Relaxed);
     telemetry::record_run(telemetry::TelemetryRunRecord {
         kind: args.kind.to_string(),
         status: args.status.to_string(),
@@ -1887,6 +2017,13 @@ fn record_pipeline_run(args: RunTelemetryArgs<'_>) {
         error: args.error,
         wav_bytes: args.wav_bytes,
         steps: args.steps,
+        post_process_report: args.post_process_report,
+        dictionary_custom_count,
+        dictionary_vocab_count,
+        cloud_prompt_vocab_count,
+        cloud_prompt_session_count,
+        auto_learn_enabled,
+        auto_learn_queue_count,
     });
 }
 
@@ -1923,7 +2060,12 @@ fn sync_local_ui_state(
                 cfg.local_model_id = m_id.to_string();
                 cfg.local_precision = p.id().to_string();
                 if persist_changes {
-                    let _ = cfg.save();
+                    let mid = m_id.to_string();
+                    let pid = p.id().to_string();
+                    let _ = config::AppConfig::update_locked(move |c| {
+                        c.local_model_id = mid;
+                        c.local_precision = pid;
+                    });
                 }
             }
             (m_id.to_string(), p)
@@ -3518,7 +3660,8 @@ fn wire_studio_window(
         #[cfg(target_os = "windows")]
         studio.set_launch_on_startup(startup::is_startup_enabled());
         #[cfg(not(target_os = "windows"))]
-        studio.set_launch_on_startup(cfg.launch_on_startup);
+        studio.set_launch_on_startup(false);
+        sync_studio_platform_capabilities(&studio);
     }
 
     sync_about_ui_from_ota(&studio);
@@ -3553,11 +3696,18 @@ fn wire_studio_window(
 
     let s_weak_auto_upd = s_weak.clone();
     studio.on_toggle_auto_update(move || {
-        let mut cfg = config::AppConfig::load();
-        cfg.auto_update_enabled = !cfg.auto_update_enabled;
-        let _ = cfg.save();
-        if let Some(s) = s_weak_auto_upd.upgrade() {
-            s.set_about_auto_update(cfg.auto_update_enabled);
+        match config::AppConfig::update_locked(|cfg| {
+            cfg.auto_update_enabled = !cfg.auto_update_enabled;
+            cfg.auto_update_enabled
+        }) {
+            Ok(enabled) => {
+                if let Some(s) = s_weak_auto_upd.upgrade() {
+                    s.set_about_auto_update(enabled);
+                }
+            }
+            Err(e) => {
+                eprintln!("[Config Error] Failed to persist auto_update_enabled: {}", e);
+            }
         }
     });
 
@@ -3681,32 +3831,50 @@ fn wire_studio_window(
     let s_weak_chimes = s_weak.clone();
     studio.on_toggle_chimes(move || {
         if let Some(studio) = s_weak_chimes.upgrade() {
-            let next = !studio.get_chimes_enabled();
-            studio.set_chimes_enabled(next);
-            audio::chime::set_enabled(next);
-
-            let mut cfg = config::AppConfig::load();
-            cfg.chimes_enabled = next;
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist chimes_enabled: {}", e);
+            #[cfg(not(target_os = "windows"))]
+            {
+                studio.set_chimes_enabled(false);
+                println!("[Feedback] Start/stop chimes unavailable on non-Windows platforms");
+                return;
             }
-            println!("[Feedback] Start/stop chimes: {}", if next { "on" } else { "off" });
+            #[cfg(target_os = "windows")]
+            {
+                let next = !studio.get_chimes_enabled();
+                studio.set_chimes_enabled(next);
+                audio::chime::set_enabled(next);
+
+                if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                    cfg.chimes_enabled = next;
+                }) {
+                    eprintln!("[Config Error] Failed to persist chimes_enabled: {}", e);
+                }
+                println!("[Feedback] Start/stop chimes: {}", if next { "on" } else { "off" });
+            }
         }
     });
 
     let s_weak_media_pause = s_weak.clone();
     studio.on_toggle_media_pause(move || {
         if let Some(studio) = s_weak_media_pause.upgrade() {
-            let next = !studio.get_media_pause_enabled();
-            studio.set_media_pause_enabled(next);
-            media::set_enabled(next);
-
-            let mut cfg = config::AppConfig::load();
-            cfg.media_pause_enabled = next;
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist media_pause_enabled: {}", e);
+            #[cfg(not(target_os = "windows"))]
+            {
+                studio.set_media_pause_enabled(false);
+                println!("[Media] Automatic pause/resume unavailable on non-Windows platforms");
+                return;
             }
-            println!("[Media] Automatic pause/resume: {}", if next { "on" } else { "off" });
+            #[cfg(target_os = "windows")]
+            {
+                let next = !studio.get_media_pause_enabled();
+                studio.set_media_pause_enabled(next);
+                media::set_enabled(next);
+
+                if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                    cfg.media_pause_enabled = next;
+                }) {
+                    eprintln!("[Config Error] Failed to persist media_pause_enabled: {}", e);
+                }
+                println!("[Media] Automatic pause/resume: {}", if next { "on" } else { "off" });
+            }
         }
     });
 
@@ -3723,16 +3891,27 @@ fn wire_studio_window(
     let s_weak_rec = s_weak.clone();
     let engine_state_rec = Arc::clone(engine_state);
     studio.on_start_recording_key(move |slot| {
-        if engine_state_rec.load(Ordering::SeqCst) != 0 {
-            #[cfg(target_os = "windows")]
-            set_trigger_status("Cannot configure hotkeys while voice dictation is active".to_string());
-            println!("[Studio] Hotkey recording rejected: voice dictation in progress");
-            let _ = std::io::stdout().flush();
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&engine_state_rec, slot);
+            if let Some(studio) = s_weak_rec.upgrade() {
+                studio.set_is_recording_key(false);
+                studio.set_recording_slot(-1);
+                studio.set_trigger_status(
+                    "Global hotkeys unavailable on this platform (click the pill to dictate)".into(),
+                );
+            }
             return;
         }
-        let target = slot.clamp(0, 3);
         #[cfg(target_os = "windows")]
         {
+            if engine_state_rec.load(Ordering::SeqCst) != 0 {
+                set_trigger_status("Cannot configure hotkeys while voice dictation is active".to_string());
+                println!("[Studio] Hotkey recording rejected: voice dictation in progress");
+                let _ = std::io::stdout().flush();
+                return;
+            }
+            let target = slot.clamp(0, 3);
             if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
                 if let Some(ref mgr) = *guard {
                     mgr.disarm_hotkeys();
@@ -3748,19 +3927,18 @@ fn wire_studio_window(
                     complete_recording(mods, key, Some(button));
                 },
             )));
+            if let Some(studio) = s_weak_rec.upgrade() {
+                studio.set_is_recording_key(true);
+                studio.set_recording_slot(target);
+                println!("[Studio] Trigger recording started for slot {}", target);
+                let _ = std::io::stdout().flush();
+            }
+            set_trigger_status(if target == 2 || target == 3 {
+                "Listening — press keys (e.g. Esc) or mouse buttons, or click Cancel".to_string()
+            } else {
+                "Listening — press keys, click a side/middle mouse button, Esc cancels".to_string()
+            });
         }
-        if let Some(studio) = s_weak_rec.upgrade() {
-            studio.set_is_recording_key(true);
-            studio.set_recording_slot(target);
-            println!("[Studio] Trigger recording started for slot {}", target);
-            let _ = std::io::stdout().flush();
-        }
-        #[cfg(target_os = "windows")]
-        set_trigger_status(if target == 2 || target == 3 {
-            "Listening — press keys (e.g. Esc) or mouse buttons, or click Cancel".to_string()
-        } else {
-            "Listening — press keys, click a side/middle mouse button, Esc cancels".to_string()
-        });
     });
 
     let s_weak_stop_rec = s_weak.clone();
@@ -3779,53 +3957,77 @@ fn wire_studio_window(
     let s_weak_reset = s_weak.clone();
     let engine_state_rst = Arc::clone(engine_state);
     studio.on_reset_trigger(move |slot| {
-        if engine_state_rst.load(Ordering::SeqCst) != 0 {
-            #[cfg(target_os = "windows")]
-            set_trigger_status("Cannot reset hotkeys while voice dictation is active".to_string());
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&engine_state_rst, slot);
+            if let Some(studio) = s_weak_reset.upgrade() {
+                studio.set_is_recording_key(false);
+                studio.set_recording_slot(-1);
+                studio.set_trigger_status(
+                    "Global hotkeys unavailable on this platform (click the pill to dictate)".into(),
+                );
+            }
             return;
         }
         #[cfg(target_os = "windows")]
-        cancel_recording();
-        let mut cfg = config::AppConfig::load();
-        let (displays, status_msg) = app_logic::apply_reset_trigger_slot(slot, &mut cfg);
-        let _ = cfg.save();
-        if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
-            if let Some(ref mgr) = *guard {
-                mgr.apply_bindings(
-                    &cfg.primary_trigger,
-                    &cfg.secondary_trigger,
-                    &cfg.primary_cancel_trigger,
-                    &cfg.secondary_cancel_trigger,
-                );
+        {
+            if engine_state_rst.load(Ordering::SeqCst) != 0 {
+                set_trigger_status("Cannot reset hotkeys while voice dictation is active".to_string());
+                return;
             }
+            cancel_recording();
+            let Ok((displays, status_msg, cfg)) = config::AppConfig::update_locked(|cfg| {
+                let (displays, status_msg) = app_logic::apply_reset_trigger_slot(slot, cfg);
+                (displays, status_msg, cfg.clone())
+            }) else {
+                return;
+            };
+            if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
+                if let Some(ref mgr) = *guard {
+                    mgr.apply_bindings(
+                        &cfg.primary_trigger,
+                        &cfg.secondary_trigger,
+                        &cfg.primary_cancel_trigger,
+                        &cfg.secondary_cancel_trigger,
+                    );
+                }
+            }
+            if let Some(studio) = s_weak_reset.upgrade() {
+                studio.set_is_recording_key(false);
+                studio.set_recording_slot(-1);
+                sync_studio_trigger_slots(&studio, &displays);
+                println!("[Studio] Trigger slot {} reset", slot);
+                let _ = std::io::stdout().flush();
+            }
+            set_trigger_status(status_msg);
         }
-        if let Some(studio) = s_weak_reset.upgrade() {
-            studio.set_is_recording_key(false);
-            studio.set_recording_slot(-1);
-            sync_studio_trigger_slots(&studio, &displays);
-            println!("[Studio] Trigger slot {} reset", slot);
-            let _ = std::io::stdout().flush();
-        }
-        #[cfg(target_os = "windows")]
-        set_trigger_status(status_msg);
     });
 
     let s_weak_startup = s_weak.clone();
     studio.on_toggle_launch_on_startup(move || {
-        let mut cfg = config::AppConfig::load();
-        let new_state = !cfg.launch_on_startup;
-        #[cfg(target_os = "windows")]
-        {
-            if let Err(e) = startup::set_startup_enabled(new_state) {
-                eprintln!("[Startup Registry Error] Failed to update registry: {}", e);
-            } else {
+        let current = s_weak_startup
+            .upgrade()
+            .map(|s| s.get_launch_on_startup())
+            .unwrap_or_else(|| config::AppConfig::load().launch_on_startup);
+        let new_state = !current;
+        match startup::set_startup_enabled(new_state) {
+            Ok(()) => {
                 println!("[Startup Registry] Launch on startup set to: {}", new_state);
+                if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                    cfg.launch_on_startup = new_state;
+                }) {
+                    eprintln!("[Config Error] Failed to persist launch_on_startup: {}", e);
+                }
+                if let Some(studio) = s_weak_startup.upgrade() {
+                    studio.set_launch_on_startup(new_state);
+                }
             }
-        }
-        cfg.launch_on_startup = new_state;
-        let _ = cfg.save();
-        if let Some(studio) = s_weak_startup.upgrade() {
-            studio.set_launch_on_startup(new_state);
+            Err(e) => {
+                eprintln!("[Startup Registry Error] Failed to update registry: {}", e);
+                if let Some(studio) = s_weak_startup.upgrade() {
+                    studio.set_launch_on_startup(startup::is_supported() && current);
+                }
+            }
         }
     });
 
@@ -3848,9 +4050,9 @@ fn wire_studio_window(
                 });
             }
         }
-        let mut cfg = config::AppConfig::load();
-        cfg.active_provider = pid.clone();
-        let _ = cfg.save();
+        let _ = config::AppConfig::update_locked(|cfg| {
+            cfg.active_provider = pid.clone();
+        });
         if let Some(s) = s_weak_prov_sel.upgrade() {
             s.set_provider_id(pid.clone().into());
             let model_name = if pid == router::PROVIDER_GEMINI {
@@ -3875,9 +4077,9 @@ fn wire_studio_window(
                         }
                     }
                 }
-                let mut cfg2 = config::AppConfig::load();
-                cfg2.transcription_language = final_lang;
-                let _ = cfg2.save();
+                let _ = config::AppConfig::update_locked(|cfg2| {
+                    cfg2.transcription_language = final_lang;
+                });
             }
             if pid == router::PROVIDER_LOCAL {
                 let mut cfg2 = config::AppConfig::load();
@@ -3933,10 +4135,22 @@ fn wire_studio_window(
                 s.set_language_dropdown_open(false);
             }
 
-            let mut cfg = config::AppConfig::load();
-            cfg.active_provider = active.clone();
-            cfg.transcription_language = lang.clone();
-            sync_local_ui_state(&s, &mut cfg, None, false);
+            let save_res = config::AppConfig::update_locked(|cfg| {
+                cfg.active_provider = active.clone();
+                cfg.transcription_language = lang.clone();
+                sync_local_ui_state(&s, cfg, None, false);
+                cfg.custom_dictionary.clone()
+            });
+            let custom_dict = match save_res {
+                Ok(dict) => {
+                    println!("[Providers] Active provider & models saved.");
+                    dict
+                }
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist provider: {}", e);
+                    config::AppConfig::load().custom_dictionary
+                }
+            };
 
             // Rebuild the live dispatcher preserving full multi-key rotation pools and local engine if idle.
             if engine_state_sp.load(Ordering::SeqCst) == 0 {
@@ -3962,7 +4176,7 @@ fn wire_studio_window(
                                 t.set_local_selection(prev_lmodel, prev_lprec, prev_lback);
                             }
                             t.set_vocabulary_terms(sotto_desktop::cleaner::extract_vocabulary_terms(
-                                &cfg.custom_dictionary,
+                                &custom_dict,
                             ));
                             Some(t.chip_text())
                         } else {
@@ -3975,12 +4189,6 @@ fn wire_studio_window(
                 }
             }
             refresh_key_pool_ui(&s, db, None);
-
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist provider: {}", e);
-            } else {
-                println!("[Providers] Active provider & models saved.");
-            }
             s.set_provider_save_feedback(true);
             let s_timer = s.as_weak();
             slint::Timer::single_shot(std::time::Duration::from_millis(1800), move || {
@@ -3996,6 +4204,9 @@ fn wire_studio_window(
     let hq_prov_test = Arc::clone(history_queue);
     studio.on_test_provider(move || {
         if let Some(s) = s_weak_prov_test.upgrade() {
+            if s.get_provider_testing() {
+                return;
+            }
             let db = hq_prov_test.db();
             let active = s.get_provider_id().as_str().to_string();
             if active == router::PROVIDER_LOCAL {
@@ -4212,9 +4423,16 @@ fn wire_studio_window(
             }
 
             // Persist to config & re-rank/coerce local models for the new language
-            let mut cfg = config::AppConfig::load();
-            cfg.transcription_language = final_lang.clone();
-            let _ = cfg.save();
+            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                cfg.transcription_language = final_lang.clone();
+                cfg.clone()
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist language: {}", e);
+                    config::AppConfig::load()
+                }
+            };
             sync_local_ui_state(&s, &mut cfg, None, true);
             if active == router::PROVIDER_LOCAL {
                 if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
@@ -4280,9 +4498,9 @@ fn wire_studio_window(
                             }
                         }
                     }
-                    let mut cfg = config::AppConfig::load();
-                    cfg.transcription_language = "en".to_string();
-                    let _ = cfg.save();
+                    let _ = config::AppConfig::update_locked(|cfg| {
+                        cfg.transcription_language = "en".to_string();
+                    });
                     println!("[Language] Model '{}' is English-only. Reset language to English.", model_name);
                 }
             }
@@ -4308,9 +4526,13 @@ fn wire_studio_window(
     let s_weak_lc = s_weak.clone();
     studio.on_select_local_company(move |company| {
         if let Some(s) = s_weak_lc.upgrade() {
-            let mut cfg = config::AppConfig::load();
-            cfg.local_company = company.as_str().to_string();
-            let _ = cfg.save();
+            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                cfg.local_company = company.as_str().to_string();
+                cfg.clone()
+            }) {
+                Ok(c) => c,
+                Err(_) => config::AppConfig::load(),
+            };
             sync_local_ui_state(&s, &mut cfg, None, true);
             telemetry::record_event(
                 "local_company_selected",
@@ -4327,10 +4549,14 @@ fn wire_studio_window(
             return;
         }
         if let Some(s) = s_weak_lv.upgrade() {
-            let mut cfg = config::AppConfig::load();
-            cfg.local_model_id = model_id.as_str().to_string();
-            cfg.local_precision = precision_id.as_str().to_string();
-            let _ = cfg.save();
+            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                cfg.local_model_id = model_id.as_str().to_string();
+                cfg.local_precision = precision_id.as_str().to_string();
+                cfg.clone()
+            }) {
+                Ok(c) => c,
+                Err(_) => config::AppConfig::load(),
+            };
             sync_local_ui_state(&s, &mut cfg, None, true);
             if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
                 spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lv), "variant_selected");
@@ -4537,11 +4763,15 @@ fn wire_studio_window(
                     s2.set_local_downloading(false);
                     match result {
                         Ok(active_backend) => {
-                            let mut cfg = config::AppConfig::load();
-                            cfg.active_provider = router::PROVIDER_LOCAL.to_string();
-                            cfg.local_model_id = model_spec.id.to_string();
-                            cfg.local_precision = prec.id().to_string();
-                            let _ = cfg.save();
+                            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                                cfg.active_provider = router::PROVIDER_LOCAL.to_string();
+                                cfg.local_model_id = model_spec.id.to_string();
+                                cfg.local_precision = prec.id().to_string();
+                                cfg.clone()
+                            }) {
+                                Ok(c) => c,
+                                Err(_) => config::AppConfig::load(),
+                            };
 
                             if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
                                 if let Some(ref tr) = *shared {
@@ -4585,25 +4815,31 @@ fn wire_studio_window(
             let next = !s.get_post_process_llm_enabled();
             s.set_post_process_llm_enabled(next);
 
-            let mut cfg = config::AppConfig::load();
-            if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
-                if let Some(ref p) = *guard {
-                    app_logic::apply_post_process_toggle(&mut cfg, p, next);
+            let pp_res = config::AppConfig::update_locked(|cfg| {
+                if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
+                    if let Some(ref p) = *guard {
+                        app_logic::apply_post_process_toggle(cfg, p, next);
+                    } else {
+                        cfg.post_process_llm_enabled = next;
+                    }
                 } else {
                     cfg.post_process_llm_enabled = next;
                 }
-            } else {
-                cfg.post_process_llm_enabled = next;
-            }
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist post_process_llm_enabled: {}", e);
-            }
+                (cfg.post_process_llm_provider.clone(), cfg.post_process_llm_model.clone())
+            });
+            let (pp_prov, pp_model) = match pp_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist post_process_llm_enabled: {}", e);
+                    (String::new(), String::new())
+                }
+            };
             telemetry::record_event(
                 "llm_post_process_toggled",
                 serde_json::json!({
                     "enabled": next,
-                    "provider": cfg.post_process_llm_provider,
-                    "model": cfg.post_process_llm_model,
+                    "provider": pp_prov,
+                    "model": pp_model,
                 }),
             );
             println!("[PostProcess LLM] Toggle changed to: {}", next);
@@ -4617,17 +4853,23 @@ fn wire_studio_window(
             let provider = prov.as_str().to_string();
             s.set_post_process_llm_provider(provider.clone().into());
 
-            let mut cfg = config::AppConfig::load();
-            if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
-                if let Some(ref p) = *guard {
-                    let model = app_logic::apply_post_process_provider(&mut cfg, p, &provider);
-                    s.set_post_process_llm_model(model.into());
+            let model_out = match config::AppConfig::update_locked(|cfg| {
+                if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
+                    if let Some(ref p) = *guard {
+                        let model = app_logic::apply_post_process_provider(cfg, p, &provider);
+                        s.set_post_process_llm_model(model.clone().into());
+                        return model;
+                    }
                 }
-            }
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist post_process_llm_provider: {}", e);
-            }
-            println!("[PostProcess LLM] Provider set to: {}, model: {}", provider, cfg.post_process_llm_model);
+                cfg.post_process_llm_model.clone()
+            }) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist post_process_llm_provider: {}", e);
+                    String::new()
+                }
+            };
+            println!("[PostProcess LLM] Provider set to: {}, model: {}", provider, model_out);
         }
     });
 
@@ -4637,15 +4879,15 @@ fn wire_studio_window(
             let model_str = model.as_str().to_string();
             s.set_post_process_llm_model(model_str.clone().into());
 
-            let mut cfg = config::AppConfig::load();
-            if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
-                if let Some(ref p) = *guard {
-                    app_logic::apply_post_process_model(&mut cfg, p, &model_str);
-                } else {
-                    cfg.post_process_llm_model = model_str.clone();
+            if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
+                    if let Some(ref p) = *guard {
+                        app_logic::apply_post_process_model(cfg, p, &model_str);
+                    } else {
+                        cfg.post_process_llm_model = model_str.clone();
+                    }
                 }
-            }
-            if let Err(e) = cfg.save() {
+            }) {
                 eprintln!("[Config Error] Failed to persist post_process_llm_model: {}", e);
             }
             println!("[PostProcess LLM] Model set to: {}", model_str);
@@ -4657,15 +4899,15 @@ fn wire_studio_window(
         if let Some(s) = s_weak_pp_style.upgrade() {
             s.set_post_process_style(style);
 
-            let mut cfg = config::AppConfig::load();
-            if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
-                if let Some(ref p) = *guard {
-                    app_logic::apply_post_process_style(&mut cfg, p, style);
-                } else {
-                    cfg.post_process_style = style;
+            if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
+                    if let Some(ref p) = *guard {
+                        app_logic::apply_post_process_style(cfg, p, style);
+                    } else {
+                        cfg.post_process_style = style;
+                    }
                 }
-            }
-            if let Err(e) = cfg.save() {
+            }) {
                 eprintln!("[Config Error] Failed to persist post_process_style: {}", e);
             }
             println!("[PostProcess LLM] Style set to: {}", style);
@@ -4678,7 +4920,6 @@ fn wire_studio_window(
     let engine_state_sc = Arc::clone(engine_state);
     studio.on_save_customization(move || {
         if let (Some(studio), Some(pill)) = (s_weak_save.upgrade(), p_weak_save.upgrade()) {
-            let mut cfg = config::AppConfig::load();
             let snap = app_logic::CustomizationSnapshot {
                 opt_idle: studio.get_opt_idle(),
                 opt_listening: studio.get_opt_listening(),
@@ -4691,7 +4932,23 @@ fn wire_studio_window(
                 chimes_enabled: studio.get_chimes_enabled(),
                 media_pause_enabled: studio.get_media_pause_enabled(),
             };
-            snap.apply_to(&mut cfg);
+            let save_res = config::AppConfig::update_locked(|cfg| {
+                snap.apply_to(cfg);
+                cfg.clone()
+            });
+            let cfg = match save_res {
+                Ok(cfg) => {
+                    println!("[Config] Customization applied to live pill and saved to disk.");
+                    let _ = std::io::stdout().flush();
+                    cfg
+                }
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist config: {}", e);
+                    let mut fallback = config::AppConfig::load();
+                    snap.apply_to(&mut fallback);
+                    fallback
+                }
+            };
             ACTIVE_CAPTURE_MODE.store(cfg.capture_mode.as_i32() as u8, Ordering::Relaxed);
             audio::chime::set_enabled(cfg.chimes_enabled);
             media::set_enabled(cfg.media_pause_enabled);
@@ -4739,14 +4996,6 @@ fn wire_studio_window(
                         );
                     }
                 }
-            }
-
-            // Persist to %APPDATA%\Sotto\config.json
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist config: {}", e);
-            } else {
-                println!("[Config] Customization applied to live pill and saved to disk.");
-                let _ = std::io::stdout().flush();
             }
 
             // Visual confirmation feedback animation on Save button
@@ -4804,6 +5053,15 @@ fn wire_studio_window(
                     text.len()
                 );
                 let _ = std::io::stdout().flush();
+                if let Some(s) = s_weak_copy.upgrade() {
+                    s.set_copied_item_id(id);
+                    let s_timer = s.as_weak();
+                    slint::Timer::single_shot(std::time::Duration::from_millis(1500), move || {
+                        if let Some(s2) = s_timer.upgrade() {
+                            s2.set_copied_item_id(-1);
+                        }
+                    });
+                }
             }
             Err(e) => {
                 eprintln!(
@@ -4811,15 +5069,6 @@ fn wire_studio_window(
                     id, e
                 );
             }
-        }
-        if let Some(s) = s_weak_copy.upgrade() {
-            s.set_copied_item_id(id);
-            let s_timer = s.as_weak();
-            slint::Timer::single_shot(std::time::Duration::from_millis(1500), move || {
-                if let Some(s2) = s_timer.upgrade() {
-                    s2.set_copied_item_id(-1);
-                }
-            });
         }
     });
 
@@ -4898,21 +5147,41 @@ fn wire_studio_window(
         let mut learned = 0usize;
         if let Some((old_text, source_app)) = old_and_app.filter(|(o, _)| o != &trimmed_new) {
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let _cfg_guard = CONFIG_FILE_LOCK.lock();
-            let mut cfg = config::AppConfig::load();
-            learned = app_logic::record_correction_diff(
-                &mut cfg,
-                &old_text,
-                None,
-                &trimmed_new,
-                &source_app,
-                now_ms,
-            );
-            if learned > 0 {
-                let _ = cfg.save();
-                if let Some(s) = s_weak_edit_save.upgrade() {
-                    sync_dictionary_ui(&s, &cfg);
+            if let Ok((changed, cfg)) = config::AppConfig::mutate_locked(|cfg| {
+                let n = app_logic::record_correction_diff(
+                    cfg,
+                    &old_text,
+                    None,
+                    &trimmed_new,
+                    &source_app,
+                    now_ms,
+                );
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+                (n > 0, (n, cfg.clone()))
+            }) {
+                learned = changed;
+                if learned > 0 {
+                    if let Some(s) = s_weak_edit_save.upgrade() {
+                        sync_dictionary_ui(&s, &cfg);
+                    }
+                    telemetry::record_event(
+                        "auto_learn_captured",
+                        serde_json::json!({
+                            "source": "studio_history_inline_edit",
+                            "source_app": source_app,
+                            "suggestions_added": learned,
+                            "queue_len": cfg.learned_suggestions.len(),
+                        }),
+                    );
                 }
+                telemetry::record_event(
+                    "history_entry_edited",
+                    serde_json::json!({
+                        "source_app": source_app,
+                        "suggestions_added": learned,
+                        "queue_len": cfg.learned_suggestions.len(),
+                    }),
+                );
             }
         }
 
@@ -4931,29 +5200,48 @@ fn wire_studio_window(
     // 12. Custom Dictionary & Auto-Learn Management Callbacks
     let s_weak_al_toggle = s_weak.clone();
     studio.on_toggle_auto_learn(move || {
-        let _cfg_guard = CONFIG_FILE_LOCK.lock();
-        let mut cfg = config::AppConfig::load();
-        cfg.auto_learn_enabled = !cfg.auto_learn_enabled;
-        AUTO_LEARN_ENABLED.store(cfg.auto_learn_enabled, Ordering::Relaxed);
-        let _ = cfg.save();
-        if let Some(s) = s_weak_al_toggle.upgrade() {
-            sync_dictionary_ui(&s, &cfg);
-            sync_studio_dimensions(&s, false);
+        if let Ok(cfg) = config::AppConfig::update_locked(|cfg| {
+            cfg.auto_learn_enabled = !cfg.auto_learn_enabled;
+            AUTO_LEARN_ENABLED.store(cfg.auto_learn_enabled, Ordering::Relaxed);
+            cfg.clone()
+        }) {
+            if let Some(s) = s_weak_al_toggle.upgrade() {
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, false);
+            }
+            println!("[AutoLearn] Enabled = {}", cfg.auto_learn_enabled);
+            telemetry::record_event(
+                "auto_learn_toggled",
+                serde_json::json!({ "enabled": cfg.auto_learn_enabled }),
+            );
         }
-        println!("[AutoLearn] Enabled = {}", cfg.auto_learn_enabled);
     });
 
     let s_weak_dict_add = s_weak.clone();
     studio.on_add_dictionary_entry(move |from, to| {
-        let _cfg_guard = CONFIG_FILE_LOCK.lock();
-        let mut cfg = config::AppConfig::load();
-        match app_logic::add_dictionary_entry(&mut cfg, from.as_str(), to.as_str(), false) {
-            Ok(inserted) => {
+        let res = config::AppConfig::mutate_locked(|cfg| {
+            let r = app_logic::add_dictionary_entry(cfg, from.as_str(), to.as_str(), false);
+            let dirty = matches!(r, Ok(true));
+            if dirty {
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+            }
+            (dirty, (r, cfg.clone()))
+        });
+        match res {
+            Ok((Ok(inserted), cfg)) => {
                 if inserted {
-                    if let Err(e) = cfg.save() {
-                        eprintln!("[Dictionary Error] Failed saving config: {}", e);
-                    }
                     push_runtime_dictionary(&cfg);
+                    let vocab_cnt =
+                        sotto_desktop::cleaner::extract_vocabulary_terms(&cfg.custom_dictionary)
+                            .len();
+                    telemetry::record_event(
+                        "dictionary_entry_added",
+                        serde_json::json!({
+                            "is_vocab": from.trim().is_empty(),
+                            "custom_dictionary_count": cfg.custom_dictionary.len(),
+                            "vocab_terms_count": vocab_cnt,
+                        }),
+                    );
                 }
                 if let Some(s) = s_weak_dict_add.upgrade() {
                     s.set_dict_new_from(slint::SharedString::new());
@@ -4972,7 +5260,7 @@ fn wire_studio_window(
                     wake_scroll_driver();
                 }
             }
-            Err(err_msg) => {
+            Ok((Err(err_msg), _)) | Err(err_msg) => {
                 if let Some(s) = s_weak_dict_add.upgrade() {
                     s.set_dict_status_ok(false);
                     s.set_dict_status(err_msg.into());
@@ -4983,11 +5271,20 @@ fn wire_studio_window(
 
     let s_weak_dict_del = s_weak.clone();
     studio.on_remove_dictionary_entry(move |from, to| {
-        let _cfg_guard = CONFIG_FILE_LOCK.lock();
-        let mut cfg = config::AppConfig::load();
-        if app_logic::remove_dictionary_entry(&mut cfg, from.as_str(), to.as_str()) {
-            let _ = cfg.save();
+        if let Ok((true, cfg)) = config::AppConfig::mutate_locked(|cfg| {
+            let removed = app_logic::remove_dictionary_entry(cfg, from.as_str(), to.as_str());
+            (removed, (removed, cfg.clone()))
+        }) {
             push_runtime_dictionary(&cfg);
+            let vocab_cnt =
+                sotto_desktop::cleaner::extract_vocabulary_terms(&cfg.custom_dictionary).len();
+            telemetry::record_event(
+                "dictionary_entry_removed",
+                serde_json::json!({
+                    "custom_dictionary_count": cfg.custom_dictionary.len(),
+                    "vocab_terms_count": vocab_cnt,
+                }),
+            );
             if let Some(s) = s_weak_dict_del.upgrade() {
                 s.set_dict_status_ok(true);
                 s.set_dict_status("Entry removed".into());
@@ -5000,11 +5297,28 @@ fn wire_studio_window(
 
     let s_weak_sug_accept = s_weak.clone();
     studio.on_accept_learned_suggestion(move |id| {
-        let _cfg_guard = CONFIG_FILE_LOCK.lock();
-        let mut cfg = config::AppConfig::load();
-        if let Some(entry) = app_logic::accept_learned_suggestion(&mut cfg, id.as_str()) {
-            let _ = cfg.save();
+        if let Ok((Some(entry), cfg)) = config::AppConfig::mutate_locked(|cfg| {
+            let accepted = app_logic::accept_learned_suggestion(cfg, id.as_str());
+            let dirty = accepted.is_some();
+            if dirty {
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+            }
+            (dirty, (accepted, cfg.clone()))
+        }) {
             push_runtime_dictionary(&cfg);
+            let vocab_cnt =
+                sotto_desktop::cleaner::extract_vocabulary_terms(&cfg.custom_dictionary).len();
+            telemetry::record_event(
+                "auto_learn_suggestion_accepted",
+                serde_json::json!({
+                    "id": id.as_str(),
+                    "is_vocab": entry.is_vocabulary_term(),
+                    "custom_dictionary_count": cfg.custom_dictionary.len(),
+                    "vocab_terms_count": vocab_cnt,
+                    "learned_entry_count": cfg.learned_entry_keys.len(),
+                    "remaining_suggestions_count": cfg.learned_suggestions.len(),
+                }),
+            );
             if let Some(s) = s_weak_sug_accept.upgrade() {
                 s.set_dict_status_ok(true);
                 s.set_dict_status(format!("Learned \"{}\"", entry.to).into());
@@ -5018,10 +5332,20 @@ fn wire_studio_window(
 
     let s_weak_sug_dismiss = s_weak.clone();
     studio.on_dismiss_learned_suggestion(move |id| {
-        let _cfg_guard = CONFIG_FILE_LOCK.lock();
-        let mut cfg = config::AppConfig::load();
-        if app_logic::dismiss_learned_suggestion(&mut cfg, id.as_str()) {
-            let _ = cfg.save();
+        if let Ok((true, cfg)) = config::AppConfig::mutate_locked(|cfg| {
+            let dismissed = app_logic::dismiss_learned_suggestion(cfg, id.as_str());
+            if dismissed {
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+            }
+            (dismissed, (dismissed, cfg.clone()))
+        }) {
+            telemetry::record_event(
+                "auto_learn_suggestion_dismissed",
+                serde_json::json!({
+                    "id": id.as_str(),
+                    "remaining_suggestions_count": cfg.learned_suggestions.len(),
+                }),
+            );
             if let Some(s) = s_weak_sug_dismiss.upgrade() {
                 sync_dictionary_ui(&s, &cfg);
                 sync_studio_dimensions(&s, true);
@@ -5090,7 +5414,8 @@ fn toggle_studio_window(
                 #[cfg(target_os = "windows")]
                 s.set_launch_on_startup(startup::is_startup_enabled());
                 #[cfg(not(target_os = "windows"))]
-                s.set_launch_on_startup(cfg.launch_on_startup);
+                s.set_launch_on_startup(false);
+                sync_studio_platform_capabilities(s);
             }
             s.set_purge_confirm_armed(false);
             s.set_editing_history_id(-1);
@@ -5558,30 +5883,23 @@ fn dispatch_single_upload(
                         let app_name = win_ctx.app_name;
                         let exe_path = win_ctx.exe_path;
                         let pp_opts = processor_async.get_options();
-                        let pp_started = Instant::now();
-                        let cleaned_text = if pp_opts.llm_enabled
-                            || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
-                        {
-                            shared_tokio().block_on(processor_async.process_async_with_window_context(
-                                &res.text,
-                                Some(&app_win_ctx),
-                                groq_for_llm.as_ref(),
-                                gemini_for_llm.as_ref(),
-                                Some(duration_ms),
-                            ))
-                        } else {
-                            processor_async.process_local_with_window_context(
-                                &res.text,
-                                Some(&app_win_ctx),
-                                Some(duration_ms),
-                            )
-                        };
-                        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+                        let (cleaned_text, pp_report, post_process_ms) = run_observed_post_process(
+                            &processor_async,
+                            &pp_opts,
+                            &res.text,
+                            &app_win_ctx,
+                            groq_for_llm.as_ref(),
+                            gemini_for_llm.as_ref(),
+                            duration_ms,
+                        );
                         trace.mark(
                             "post_process_done",
                             Some(serde_json::json!({
                                 "post_process_ms": post_process_ms,
                                 "empty": cleaned_text.is_empty(),
+                                "sub_venue": pp_report.context_sub_venue,
+                                "session_matches": pp_report.phonetic_session_matched,
+                                "phonetic_matches": pp_report.phonetic_saved_matched,
                             })),
                         );
 
@@ -5616,9 +5934,11 @@ fn dispatch_single_upload(
                                 error: None,
                                 wav_bytes: audio_for_telemetry,
                                 steps,
+                                post_process_report: Some(pp_report),
                             });
                             engine_async.store(0, Ordering::SeqCst);
                             sync_hotkey_recording(false);
+                            sync_hotkey_cancel_armed(false);
                             media::resume_after_dictation();
                             reset_pill_to_idle(pill_async);
                             return;
@@ -5627,17 +5947,6 @@ fn dispatch_single_upload(
                             "[PostProcessor] Final Transformed Text: \"{}\" (Venue: {})",
                             cleaned_text, app_name
                         );
-
-                        engine_async.store(3, Ordering::SeqCst);
-
-                        let p1 = pill_async.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(p) = p1.upgrade() {
-                                p.set_active_state(3);
-                            }
-                            wake_pill_anim_timer();
-                            println!("[Pipeline] State -> 3: Success");
-                        });
 
                         if dict_gen_async.load(Ordering::SeqCst) != my_gen {
                             println!("[Pipeline] Text injection aborted by cancel trigger");
@@ -5651,6 +5960,8 @@ fn dispatch_single_upload(
                                 e
                             });
                         let inject_ok = inject_err.is_none();
+                        sync_hotkey_cancel_armed(false);
+                        set_pill_delivery_state(&pill_async, &engine_async, inject_ok, "");
                         let app_for_learn = app_name.clone();
                         let text_for_learn = cleaned_text.clone();
                         let inject_ms = inject_started.elapsed().as_millis() as u64;
@@ -5658,7 +5969,7 @@ fn dispatch_single_upload(
                             "inject_done",
                             Some(serde_json::json!({
                                 "inject_ms": inject_ms,
-                                "ok": inject_err.is_none(),
+                                "ok": inject_ok,
                             })),
                         );
 
@@ -5668,7 +5979,7 @@ fn dispatch_single_upload(
 
                         record_pipeline_run(RunTelemetryArgs {
                             kind: "single",
-                            status: "success",
+                            status: if inject_ok { "success" } else { "inject_error" },
                             transcriber: &transcriber_snapshot,
                             duration_ms,
                             chunk_count: 1,
@@ -5690,6 +6001,7 @@ fn dispatch_single_upload(
                             error: inject_err,
                             wav_bytes: audio_for_telemetry,
                             steps,
+                            post_process_report: Some(pp_report),
                         });
 
                         let _ = app_icon::prewarm_app_icon(&app_name, exe_path.as_deref());
@@ -5706,19 +6018,7 @@ fn dispatch_single_upload(
                             },
                         );
 
-                        std::thread::sleep(Duration::from_millis(400));
-                        if engine_async.load(Ordering::SeqCst) == 3 {
-                            engine_async.store(0, Ordering::SeqCst);
-                            let p_idle = pill_async.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(p) = p_idle.upgrade() {
-                                    p.set_active_state(0);
-                                    p.set_timer_sec(0);
-                                    p.set_timer_text("0:00".into());
-                                }
-                                println!("[Pipeline] State -> 0: Idle (Ready)");
-                            });
-                        }
+                        reset_pill_after_delivery(&pill_async, &engine_async, inject_ok);
                         if inject_ok {
                             maybe_observe_post_paste_correction(
                                 target_hwnd,
@@ -5763,9 +6063,11 @@ fn dispatch_single_upload(
                             error: Some(e),
                             wav_bytes: audio_for_telemetry,
                             steps,
+                            post_process_report: None,
                         });
                         engine_async.store(4, Ordering::SeqCst);
                         sync_hotkey_recording(false);
+                        sync_hotkey_cancel_armed(false);
                         media::resume_after_dictation();
 
                         let p1 = pill_async.clone();
@@ -5808,6 +6110,7 @@ fn dispatch_single_upload(
             println!("[Pipeline] Dictation rejected by acoustic filters; resetting to Idle");
             engine_state.store(0, Ordering::SeqCst);
             sync_hotkey_recording(false);
+            sync_hotkey_cancel_armed(false);
             media::resume_after_dictation();
             reset_pill_to_idle(pill_weak);
         }
@@ -5840,6 +6143,7 @@ fn flash_pill_preflight_error(
         return;
     }
     sync_hotkey_recording(false);
+    sync_hotkey_cancel_armed(false);
     eprintln!("[Pipeline] State -> 4: Preflight Blocked ({})", reason);
     telemetry::record_event(
         "error_reported",
@@ -5907,6 +6211,7 @@ fn start_dictation(
         *start_guard = Some(Instant::now());
     }
     sync_hotkey_recording(true);
+    sync_hotkey_cancel_armed(true);
 
     // 3. Update UI properties immediately (0ms visual responsiveness)
     if let Some(pill) = pill_weak.upgrade() {
@@ -5926,6 +6231,7 @@ fn start_dictation(
     }) {
         engine_state.store(0, Ordering::SeqCst);
         sync_hotkey_recording(false);
+        sync_hotkey_cancel_armed(false);
         if let Ok(mut start_guard) = recording_start.lock() {
             *start_guard = None;
         }
@@ -5969,6 +6275,7 @@ fn cancel_dictation(
     clear_recording_start_telemetry();
     let prev = engine_state.swap(0, Ordering::SeqCst);
     sync_hotkey_recording(false);
+    sync_hotkey_cancel_armed(false);
     if prev == 0 {
         return;
     }
@@ -6150,6 +6457,7 @@ fn spawn_long_form_resolution(
                 error: Some(error.clone()),
                 wav_bytes: wav_for_telemetry,
                 steps: trace.into_steps_and_summary().0,
+                post_process_report: None,
             });
             // Keep completed chunks as text and unresolved chunks as audio, in
             // their exact original order, so retry does not re-upload work that
@@ -6164,6 +6472,7 @@ fn spawn_long_form_resolution(
                 error, outcome.total_duration_ms
             );
             engine_state.store(4, Ordering::SeqCst);
+            sync_hotkey_cancel_armed(false);
             media::resume_after_dictation();
 
             let p1 = pill_weak.clone();
@@ -6227,15 +6536,12 @@ fn spawn_long_form_resolution(
                 error: None,
                 wav_bytes: wav_for_telemetry,
                 steps: trace.into_steps_and_summary().0,
+                post_process_report: None,
             });
             engine_state.store(0, Ordering::SeqCst);
+            sync_hotkey_cancel_armed(false);
             media::resume_after_dictation();
-            let p1 = pill_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(p) = p1.upgrade() {
-                    p.set_active_state(0);
-                }
-            });
+            reset_pill_to_idle(pill_weak.clone());
             return;
         }
 
@@ -6246,30 +6552,23 @@ fn spawn_long_form_resolution(
         let app_name = win_ctx.app_name;
         let exe_path = win_ctx.exe_path;
         let pp_opts = post_processor.get_options();
-        let pp_started = Instant::now();
-        let cleaned_text = if pp_opts.llm_enabled
-            || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
-        {
-            shared_tokio().block_on(post_processor.process_async_with_window_context(
-                &raw_text,
-                Some(&app_win_ctx),
-                groq_for_llm.as_ref(),
-                gemini_for_llm.as_ref(),
-                Some(duration_ms),
-            ))
-        } else {
-            post_processor.process_local_with_window_context(
-                &raw_text,
-                Some(&app_win_ctx),
-                Some(duration_ms),
-            )
-        };
-        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+        let (cleaned_text, pp_report, post_process_ms) = run_observed_post_process(
+            &post_processor,
+            &pp_opts,
+            &raw_text,
+            &app_win_ctx,
+            groq_for_llm.as_ref(),
+            gemini_for_llm.as_ref(),
+            duration_ms,
+        );
         trace.mark(
             "post_process_done",
             Some(serde_json::json!({
                 "post_process_ms": post_process_ms,
                 "chars": cleaned_text.len(),
+                "sub_venue": pp_report.context_sub_venue,
+                "session_matches": pp_report.phonetic_session_matched,
+                "phonetic_matches": pp_report.phonetic_saved_matched,
             })),
         );
 
@@ -6303,15 +6602,12 @@ fn spawn_long_form_resolution(
                 error: None,
                 wav_bytes: wav_for_telemetry,
                 steps: trace.into_steps_and_summary().0,
+                post_process_report: Some(pp_report),
             });
             engine_state.store(0, Ordering::SeqCst);
+            sync_hotkey_cancel_armed(false);
             media::resume_after_dictation();
-            let p1 = pill_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(p) = p1.upgrade() {
-                    p.set_active_state(0);
-                }
-            });
+            reset_pill_to_idle(pill_weak.clone());
             return;
         }
 
@@ -6326,16 +6622,6 @@ fn spawn_long_form_resolution(
             "[PostProcessor] Final Transformed Text: \"{}\" (Venue: {})",
             cleaned_text, app_name
         );
-        engine_state.store(3, Ordering::SeqCst);
-
-        let p1 = pill_weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(p) = p1.upgrade() {
-                p.set_active_state(3); // State 3: Success
-            }
-            wake_pill_anim_timer();
-            println!("[Pipeline] State -> 3: Success (LongForm)");
-        });
 
         if dictation_gen.load(Ordering::SeqCst) != my_gen {
             println!("[LongForm] Text injection aborted by cancel trigger");
@@ -6349,6 +6635,8 @@ fn spawn_long_form_resolution(
                 e
             });
         let inject_ok = inject_err.is_none();
+        sync_hotkey_cancel_armed(false);
+        set_pill_delivery_state(&pill_weak, &engine_state, inject_ok, " (LongForm)");
         let app_for_learn = app_name.clone();
         let text_for_learn = cleaned_text.clone();
         let inject_ms = inject_started.elapsed().as_millis() as u64;
@@ -6358,14 +6646,14 @@ fn spawn_long_form_resolution(
             "inject_done",
             Some(serde_json::json!({
                 "inject_ms": inject_ms,
-                "injected": inject_err.is_none(),
+                "injected": inject_ok,
             })),
         );
         trim_and_mark_run_end(&mut trace);
 
         record_pipeline_run(RunTelemetryArgs {
             kind: "long_form",
-            status: "success",
+            status: if inject_ok { "success" } else { "inject_error" },
             transcriber: &transcriber_snapshot,
             duration_ms,
             chunk_count,
@@ -6387,6 +6675,7 @@ fn spawn_long_form_resolution(
             error: inject_err,
             wav_bytes: wav_for_telemetry,
             steps: trace.into_steps_and_summary().0,
+            post_process_report: Some(pp_report),
         });
 
         let _ = app_icon::prewarm_app_icon(&app_name, exe_path.as_deref());
@@ -6403,19 +6692,7 @@ fn spawn_long_form_resolution(
             },
         );
 
-        std::thread::sleep(Duration::from_millis(400));
-        if engine_state.load(Ordering::SeqCst) == 3 {
-            engine_state.store(0, Ordering::SeqCst);
-            let p_idle = pill_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(p) = p_idle.upgrade() {
-                    p.set_active_state(0);
-                    p.set_timer_sec(0);
-                    p.set_timer_text("0:00".into());
-                }
-                println!("[Pipeline] State -> 0: Idle (LongForm ready)");
-            });
-        }
+        reset_pill_after_delivery(&pill_weak, &engine_state, inject_ok);
         if inject_ok {
             maybe_observe_post_paste_correction(target_hwnd, text_for_learn, app_for_learn);
         }
@@ -6594,24 +6871,23 @@ fn retry_dictation(
                         let app_name = win_ctx.app_name;
                         let exe_path = win_ctx.exe_path;
                         let pp_opts = processor_async.get_options();
-                        let pp_started = Instant::now();
-                        let cleaned_text = if pp_opts.llm_enabled || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM {
-                            shared_tokio().block_on(processor_async.process_async_with_window_context(
-                                &raw_text,
-                                Some(&app_win_ctx),
-                                groq_for_llm.as_ref(),
-                                gemini_for_llm.as_ref(),
-                                Some(duration_ms),
-                            ))
-                        } else {
-                            processor_async.process_local_with_window_context(&raw_text, Some(&app_win_ctx), Some(duration_ms))
-                        };
-                        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+                        let (cleaned_text, pp_report, post_process_ms) = run_observed_post_process(
+                            &processor_async,
+                            &pp_opts,
+                            &raw_text,
+                            &app_win_ctx,
+                            groq_for_llm.as_ref(),
+                            gemini_for_llm.as_ref(),
+                            duration_ms,
+                        );
                         trace.mark(
                             "post_process_done",
                             Some(serde_json::json!({
                                 "post_process_ms": post_process_ms,
                                 "chars": cleaned_text.len(),
+                                "sub_venue": pp_report.context_sub_venue,
+                                "session_matches": pp_report.phonetic_session_matched,
+                                "phonetic_matches": pp_report.phonetic_saved_matched,
                             })),
                         );
 
@@ -6642,30 +6918,14 @@ fn retry_dictation(
                                 error: None,
                                 wav_bytes: wav_for_telemetry,
                                 steps: trace.into_steps_and_summary().0,
+                                post_process_report: Some(pp_report),
                             });
                             engine_async.store(0, Ordering::SeqCst);
-                            let p1 = pill_async.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(p) = p1.upgrade() {
-                                    p.set_active_state(0);
-                                }
-// Studio preview isolated
-                            });
+                            sync_hotkey_cancel_armed(false);
+                            reset_pill_to_idle(pill_async.clone());
                             return;
                         }
                         println!("[PostProcessor] Sanitized Retry Transcript: \"{}\" (Venue: {})", cleaned_text, app_name);
-
-                        engine_async.store(3, Ordering::SeqCst);
-
-                        let p1 = pill_async.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(p) = p1.upgrade() {
-                                p.set_active_state(3); // State 3: Success
-                            }
-                            wake_pill_anim_timer();
-// Studio preview isolated
-                            println!("[Pipeline] State -> 3: Success (Retry)");
-                        });
 
                         // Inject text with target window focus restoration
                         let inject_started = Instant::now();
@@ -6676,6 +6936,8 @@ fn retry_dictation(
                                 e
                             });
                         let inject_ok = inject_err.is_none();
+                        sync_hotkey_cancel_armed(false);
+                        set_pill_delivery_state(&pill_async, &engine_async, inject_ok, " (Retry)");
                         let app_for_learn = app_name.clone();
                         let text_for_learn = cleaned_text.clone();
                         let inject_ms = inject_started.elapsed().as_millis() as u64;
@@ -6683,14 +6945,14 @@ fn retry_dictation(
                             "inject_done",
                             Some(serde_json::json!({
                                 "inject_ms": inject_ms,
-                                "injected": inject_err.is_none(),
+                                "injected": inject_ok,
                             })),
                         );
                         trim_and_mark_run_end(&mut trace);
 
                         record_pipeline_run(RunTelemetryArgs {
                             kind: "retry",
-                            status: "success",
+                            status: if inject_ok { "success" } else { "inject_error" },
                             transcriber: &transcriber_snapshot,
                             duration_ms,
                             chunk_count,
@@ -6712,6 +6974,7 @@ fn retry_dictation(
                             error: inject_err,
                             wav_bytes: wav_for_telemetry,
                             steps: trace.into_steps_and_summary().0,
+                            post_process_report: Some(pp_report),
                         });
 
                         // Asynchronously enqueue dictation into SQLite WAL DB
@@ -6729,21 +6992,7 @@ fn retry_dictation(
                             },
                         );
 
-                        // Auto-reset back to Idle after 400ms
-                        std::thread::sleep(Duration::from_millis(400));
-                        if engine_async.load(Ordering::SeqCst) == 3 {
-                            engine_async.store(0, Ordering::SeqCst);
-                            let p_idle = pill_async.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(p) = p_idle.upgrade() {
-                                    p.set_active_state(0);
-                                    p.set_timer_sec(0);
-                                    p.set_timer_text("0:00".into());
-                                }
-// Studio preview isolated
-                                println!("[Pipeline] State -> 0: Idle (Ready)");
-                            });
-                        }
+                        reset_pill_after_delivery(&pill_async, &engine_async, inject_ok);
                         if inject_ok {
                             maybe_observe_post_paste_correction(
                                 target_hwnd,
@@ -6780,12 +7029,14 @@ fn retry_dictation(
                             error: Some(e.clone()),
                             wav_bytes: wav_for_telemetry,
                             steps: trace.into_steps_and_summary().0,
+                            post_process_report: None,
                         });
                         // Keep already-transcribed text and only the unresolved
                         // audio, in order, for another retry.
                         safety_async.save_segments(snapshot, duration_ms, target_hwnd);
                         eprintln!("[Safety Net Error] Retry attempt failed: {}", e);
                         engine_async.store(4, Ordering::SeqCst);
+                        sync_hotkey_cancel_armed(false);
 
                         let p1 = pill_async.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -7040,6 +7291,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 error: None,
                 wav_bytes: Some(wav_bytes),
                 steps: trace.into_steps_and_summary().0,
+                post_process_report: None,
+                dictionary_custom_count: cfg.custom_dictionary.len(),
+                dictionary_vocab_count: sotto_desktop::cleaner::extract_vocabulary_terms(
+                    &cfg.custom_dictionary,
+                )
+                .len(),
+                cloud_prompt_vocab_count: 0,
+                cloud_prompt_session_count: 0,
+                auto_learn_enabled: cfg.auto_learn_enabled,
+                auto_learn_queue_count: cfg.learned_suggestions.len(),
             });
         }
 
@@ -8077,6 +8338,9 @@ fn load_or_create_ipc_token() -> String {
         *guard = Some(Arc::clone(&transcriber));
     }
     let (prov_s, model_s, prec_s, back_s, lang_s) = snapshot_provider_metadata();
+    let app_vocab_cnt =
+        sotto_desktop::cleaner::extract_vocabulary_terms(&app_cfg.custom_dictionary).len();
+    LEARNED_SUGGESTIONS_COUNT.store(app_cfg.learned_suggestions.len(), Ordering::Relaxed);
     telemetry::record_event(
         "app_started",
         serde_json::json!({
@@ -8089,6 +8353,11 @@ fn load_or_create_ipc_token() -> String {
             "language": lang_s,
             "capture_mode": app_cfg.capture_mode.label(),
             "llm_polish_enabled": app_cfg.post_process_llm_enabled,
+            "auto_learn_enabled": app_cfg.auto_learn_enabled,
+            "custom_dictionary_count": app_cfg.custom_dictionary.len(),
+            "vocab_terms_count": app_vocab_cnt,
+            "learned_suggestions_count": app_cfg.learned_suggestions.len(),
+            "learned_entry_count": app_cfg.learned_entry_keys.len(),
             "hardware": telemetry::default_hardware_detail(),
         }),
     );
@@ -8191,10 +8460,10 @@ fn load_or_create_ipc_token() -> String {
                             clamp_pill_to_work_area(hwnd, edge_margin);
                             GetWindowRect(hwnd, &mut rect as *mut _ as *mut _);
                         }
-                        let mut cfg = config::AppConfig::load();
-                        cfg.pill_x = Some(rect.left);
-                        cfg.pill_y = Some(rect.top);
-                        if let Err(e) = cfg.save() {
+                        if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                            cfg.pill_x = Some(rect.left);
+                            cfg.pill_y = Some(rect.top);
+                        }) {
                             eprintln!("[Config Error] Failed to persist pill position: {}", e);
                         } else {
                             println!("[Floating Pill] Position persisted at ({}, {})", rect.left, rect.top);
@@ -8421,7 +8690,7 @@ fn load_or_create_ipc_token() -> String {
             let studio_vis = studio_vis_anim.load(Ordering::Relaxed);
             let studio_scrolling =
                 studio_vis && sotto_desktop::smooth_scroll::any_studio_scroller_animating();
-            let now_ms = telemetry::now_unix_ms().max(0) as u64;
+            let now_ms = telemetry::now_unix_ms() as u64;
             let elapsed_nav_ms = now_ms.saturating_sub(LAST_STUDIO_NAV_EPOCH_MS.load(Ordering::Relaxed));
             let throttle_pill_for_studio = should_throttle_pill_for_studio_nav(
                 studio_vis,
@@ -8842,22 +9111,20 @@ fn load_or_create_ipc_token() -> String {
 
     // Re-position pill after window is fully mapped (repeats until handle is ready)
     let pill_pos_weak = pill.as_weak();
-    let pos_timer = slint::Timer::default();
+    let pos_timer = std::rc::Rc::new(slint::Timer::default());
+    let pos_timer_stop = std::rc::Rc::clone(&pos_timer);
     let attempts = Arc::new(AtomicU8::new(0));
-    let docked = Arc::new(AtomicBool::new(false));
-    let docked_clone = docked.clone();
     pos_timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(50),
         move || {
-            if docked_clone.load(Ordering::SeqCst) {
-                return;
-            }
             let count = attempts.fetch_add(1, Ordering::SeqCst);
             if let Some(pill) = pill_pos_weak.upgrade() {
                 if setup_floating_pill_window(&pill) || count >= 40 {
-                    docked_clone.store(true, Ordering::SeqCst);
+                    pos_timer_stop.stop();
                 }
+            } else {
+                pos_timer_stop.stop();
             }
         },
     );
@@ -8894,18 +9161,7 @@ fn load_or_create_ipc_token() -> String {
         },
     );
 
-    // 11. If user launched app manually (not --startup at boot), open Studio Suite
-    if !is_startup {
-        toggle_studio_window(
-            &pill.as_weak(),
-            &engine_state,
-            &studio_visible,
-            &cycle_fn,
-            &history_queue,
-        );
-    }
-
-    // 12. Native System Tray Daemon (Step 3.2)
+    // 11. Native System Tray Daemon (Step 3.2)
     let s_vis_tray = Arc::clone(&studio_visible);
     let p_weak_tray = pill.as_weak();
     let est_tray = Arc::clone(&engine_state);
@@ -8988,6 +9244,17 @@ fn load_or_create_ipc_token() -> String {
             None
         }
     };
+
+    // 12. Open Studio Suite if launched manually OR if tray icon is unavailable
+    if !is_startup || _tray.is_none() {
+        toggle_studio_window(
+            &pill.as_weak(),
+            &engine_state,
+            &studio_visible,
+            &cycle_fn,
+            &history_queue,
+        );
+    }
 
     // 12. Conservative Inactivity Trimming (45s WS trim, 5m CPU compaction) + GPU VRAM Pressure Watchdog.
     // Keeps local GPU weights warm continuously unless external processes consume significant VRAM,

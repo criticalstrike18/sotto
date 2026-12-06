@@ -706,6 +706,10 @@ export component StudioWindow inherits Window {
     in-out property <[string]> cancel-secondary-keys: [];
     in-out property <bool> launch-on-startup: false;
     callback toggle-launch-on-startup();
+    in-out property <bool> platform-hotkeys-supported: true;
+    in-out property <bool> platform-startup-supported: true;
+    in-out property <bool> platform-chimes-supported: true;
+    in-out property <bool> platform-media-pause-supported: true;
     in-out property <string> trigger-status: "";
     in-out property <bool> mouse-hook-ready: false;
     callback poll-mouse-hook();
@@ -4275,6 +4279,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 84px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: root.is-recording-key && root.recording-slot == 0 ? Theme.rec-arm-bg : (rec_p_touch.has-hover ? Theme.line : Theme.chrome-bg);
                                     border-width: 1px;
@@ -4294,7 +4299,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     rec_p_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             if (root.is-recording-key && root.recording-slot == 0) {
                                                 root.stop-recording-key();
@@ -4308,6 +4314,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 98px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: reset_p_touch.has-hover ? Theme.line : Theme.chrome-bg;
                                     border-width: 1px;
@@ -4327,7 +4334,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     reset_p_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             root.reset-trigger(0);
                                         }
@@ -4346,6 +4354,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 84px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: root.is-recording-key && root.recording-slot == 1 ? Theme.rec-arm-bg : (rec_s_touch.has-hover ? Theme.line : Theme.chrome-bg);
                                     border-width: 1px;
@@ -4365,7 +4374,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     rec_s_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             if (root.is-recording-key && root.recording-slot == 1) {
                                                 root.stop-recording-key();
@@ -4379,6 +4389,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 98px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: clear_s_touch.has-hover ? Theme.line : Theme.chrome-bg;
                                     border-width: 1px;
@@ -4398,7 +4409,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     clear_s_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             root.reset-trigger(1);
                                         }
@@ -4417,18 +4429,18 @@ export component StudioWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 Text {
-                                    text: "Mouse hook: " + (root.mouse-hook-ready ? "ready" : "unavailable");
+                                    text: root.platform-hotkeys-supported ? ("Mouse hook: " + (root.mouse-hook-ready ? "ready" : "unavailable")) : "Global hotkeys: Windows only (use pill click)";
                                     font-size: Theme.type-caption.size;
                                     font-weight: Theme.type-caption.weight;
                                     font-family: Theme.font-mono;
-                                    color: root.mouse-hook-ready ? Theme.ink-secondary : Theme.warning-soft;
+                                    color: root.platform-hotkeys-supported ? (root.mouse-hook-ready ? Theme.ink-secondary : Theme.warning-soft) : Theme.ink-secondary;
                                     vertical-alignment: center;
                                 }
                             }
 
                             mouse-poll-timer := Timer {
                                 interval: 1500ms;
-                                running: true;
+                                running: root.platform-hotkeys-supported && root.active-tab == 2;
                                 triggered => {
                                     root.poll-mouse-hook();
                                 }
@@ -4509,6 +4521,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 84px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: root.is-recording-key && root.recording-slot == 2 ? Theme.rec-arm-bg : (rec_cp_touch.has-hover ? Theme.line : Theme.chrome-bg);
                                     border-width: 1px;
@@ -4528,7 +4541,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     rec_cp_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             if (root.is-recording-key && root.recording-slot == 2) {
                                                 root.stop-recording-key();
@@ -4542,6 +4556,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 98px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: reset_cp_touch.has-hover ? Theme.line : Theme.chrome-bg;
                                     border-width: 1px;
@@ -4561,7 +4576,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     reset_cp_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             root.reset-trigger(2);
                                         }
@@ -4580,6 +4596,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 84px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: root.is-recording-key && root.recording-slot == 3 ? Theme.rec-arm-bg : (rec_cs_touch.has-hover ? Theme.line : Theme.chrome-bg);
                                     border-width: 1px;
@@ -4599,7 +4616,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     rec_cs_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             if (root.is-recording-key && root.recording-slot == 3) {
                                                 root.stop-recording-key();
@@ -4613,6 +4631,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 98px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: clear_cs_touch.has-hover ? Theme.line : Theme.chrome-bg;
                                     border-width: 1px;
@@ -4632,7 +4651,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     clear_cs_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             root.reset-trigger(3);
                                         }
@@ -4700,11 +4720,12 @@ export component StudioWindow inherits Window {
                             // Launch on Startup Toggle Row (slintcn StudioPreferenceRow + SottoSwitch)
                             StudioPreferenceRow {
                                 title: "Launch on System Startup";
-                                description: "Automatically start Sotto in the system tray when signing in";
-                                row-hovered: startup_touch.has-hover;
+                                description: root.platform-startup-supported ? "Automatically start Sotto in the system tray when signing in" : "Windows only (not yet implemented on this OS)";
+                                row-hovered: root.platform-startup-supported && startup_touch.has-hover;
 
                                 startup_switch := SottoSwitch {
                                     checked: root.launch-on-startup;
+                                    disabled: !root.platform-startup-supported;
                                     external-touch: true;
                                     controlled: true;
                                     hovered: startup_touch.has-hover;
@@ -4713,7 +4734,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     startup_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-startup-supported;
+                                        mouse-cursor: root.platform-startup-supported ? pointer : default;
                                         clicked => {
                                             root.toggle-launch-on-startup();
                                         }
@@ -4773,11 +4795,12 @@ export component StudioWindow inherits Window {
                             // Start / stop chimes
                             StudioPreferenceRow {
                                 title: "Start & Stop Chimes";
-                                description: "Soft harmonic rising fifth (G4 → C5) on start, falling when stopped";
-                                row-hovered: chimes_touch.has-hover;
+                                description: root.platform-chimes-supported ? "Soft harmonic rising fifth (G4 → C5) on start, falling when stopped" : "Windows only (not yet implemented on this OS)";
+                                row-hovered: root.platform-chimes-supported && chimes_touch.has-hover;
 
                                 chimes_switch := SottoSwitch {
                                     checked: root.chimes-enabled;
+                                    disabled: !root.platform-chimes-supported;
                                     external-touch: true;
                                     controlled: true;
                                     hovered: chimes_touch.has-hover;
@@ -4786,7 +4809,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     chimes_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-chimes-supported;
+                                        mouse-cursor: root.platform-chimes-supported ? pointer : default;
                                         clicked => {
                                             root.toggle-chimes();
                                         }
@@ -4797,11 +4821,12 @@ export component StudioWindow inherits Window {
                             // Media pause / resume
                             StudioPreferenceRow {
                                 title: "Pause Media While Dictating";
-                                description: "Pauses non-call playback for the take and resumes after text is injected";
-                                row-hovered: media_pause_touch.has-hover;
+                                description: root.platform-media-pause-supported ? "Pauses non-call playback for the take and resumes after text is injected" : "Windows only (not yet implemented on this OS)";
+                                row-hovered: root.platform-media-pause-supported && media_pause_touch.has-hover;
 
                                 media_pause_switch := SottoSwitch {
                                     checked: root.media-pause-enabled;
+                                    disabled: !root.platform-media-pause-supported;
                                     external-touch: true;
                                     controlled: true;
                                     hovered: media_pause_touch.has-hover;
@@ -4810,7 +4835,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     media_pause_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-media-pause-supported;
+                                        mouse-cursor: root.platform-media-pause-supported ? pointer : default;
                                         clicked => {
                                             root.toggle-media-pause();
                                         }

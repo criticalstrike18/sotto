@@ -54,6 +54,15 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
             KEY_WRITE, REG_SZ,
         };
 
+        let wide_exe_cmd = if enabled {
+            let exe_path = std::env::current_exe()
+                .map_err(|e| format!("Failed to get current executable path: {}", e))?;
+            let cmd = format!("\"{}\" --startup", exe_path.to_string_lossy());
+            Some((cmd.clone(), encode_wide(&cmd)))
+        } else {
+            None
+        };
+
         let subkey = encode_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
         let val_name = encode_wide("Sotto");
         let mut hkey: HKEY = std::ptr::null_mut();
@@ -62,11 +71,7 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
             return Err(format!("Failed to open Run registry key: error code {}", open_res));
         }
 
-        let res = if enabled {
-            let exe_path = std::env::current_exe()
-                .map_err(|e| format!("Failed to get current executable path: {}", e))?;
-            let cmd = format!("\"{}\" --startup", exe_path.to_string_lossy());
-            let wide_cmd = encode_wide(&cmd);
+        let res = if let Some((cmd, wide_cmd)) = wide_exe_cmd {
             let bytes_len = (wide_cmd.len() * std::mem::size_of::<u16>()) as u32;
             let set_res = RegSetValueExW(
                 hkey,
@@ -97,5 +102,13 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
         res
     }
     #[cfg(not(target_os = "windows"))]
-    Ok(())
+    {
+        let _ = enabled;
+        Err("Launch on startup is not yet implemented for non-Windows platforms".to_string())
+    }
+}
+
+/// Returns whether launch-on-startup integration is implemented on the current OS.
+pub fn is_supported() -> bool {
+    cfg!(target_os = "windows")
 }

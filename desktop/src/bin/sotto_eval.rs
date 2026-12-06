@@ -938,6 +938,11 @@ fn main() -> Result<(), String> {
         let mut total_clean_words = 0usize;
         let mut exact_clean_matches = 0usize;
         let mut exact_surface_matches = 0usize;
+        let mut total_units_normalized = 0usize;
+        let mut total_storage_repaired = 0usize;
+        let mut total_phonetic_saved = 0usize;
+        let mut total_phonetic_session = 0usize;
+        let mut total_audio_dsp = 0usize;
         let mut results = Vec::with_capacity(clips.len());
 
         for c in &clips {
@@ -953,8 +958,8 @@ fn main() -> Result<(), String> {
                 &c.baseline_raw
             };
             let t0 = Instant::now();
-            let hyp_clean = if args.smart_llm {
-                rt.block_on(processor.process_async_with_window_context(
+            let (hyp_clean, cleaner_report) = if args.smart_llm {
+                rt.block_on(processor.process_async_with_window_context_observed(
                     input_raw,
                     Some(&win_ctx),
                     groq_client.as_ref(),
@@ -962,13 +967,18 @@ fn main() -> Result<(), String> {
                     Some(c.duration_ms),
                 ))
             } else {
-                processor.process_local_with_window_context(
+                processor.process_local_with_window_context_observed(
                     input_raw,
                     Some(&win_ctx),
                     Some(c.duration_ms),
                 )
             };
             let pp_ms = t0.elapsed().as_millis() as u64;
+            total_units_normalized += cleaner_report.units_normalized;
+            total_storage_repaired += cleaner_report.storage_typos_repaired;
+            total_phonetic_saved += cleaner_report.phonetic_saved_matched;
+            total_phonetic_session += cleaner_report.phonetic_session_matched;
+            total_audio_dsp += cleaner_report.audio_dsp_disambiguated;
 
             let ref_c = normalize_semantic_tokens(&c.reference_clean);
             let raw_c = normalize_semantic_tokens(input_raw);
@@ -1009,10 +1019,11 @@ fn main() -> Result<(), String> {
                 "wer_clean_norm_pct": pct(ec, nc),
                 "exact_surface_match": surface_match,
                 "post_process_ms": pp_ms,
+                "cleaner": cleaner_report,
             }));
         }
         println!(
-            "\n=== TEXT-ONLY EVAL SUMMARY ({}) ===\nClips: {} | smart_llm={} | window_ctx={} | vocab={} | raw_norm={:.2}% -> clean_norm={:.2}% ({}/{}) | exact_norm={}/{} | exact_surface={}/{}",
+            "\n=== TEXT-ONLY EVAL SUMMARY ({}) ===\nClips: {} | smart_llm={} | window_ctx={} | vocab={} | raw_norm={:.2}% -> clean_norm={:.2}% ({}/{}) | exact_norm={}/{} | exact_surface={}/{} | hits(units={}, storage={}, phonetic_saved={}, session={}, dsp={})",
             args.tag,
             clips.len(),
             args.smart_llm,
@@ -1025,7 +1036,12 @@ fn main() -> Result<(), String> {
             exact_clean_matches,
             clips.len(),
             exact_surface_matches,
-            clips.len()
+            clips.len(),
+            total_units_normalized,
+            total_storage_repaired,
+            total_phonetic_saved,
+            total_phonetic_session,
+            total_audio_dsp,
         );
         if let Some(out_path) = args.out_path {
             if let Some(parent) = out_path.parent() {
@@ -1041,6 +1057,13 @@ fn main() -> Result<(), String> {
                 "overall_wer_clean_norm_pct": pct(total_clean_err, total_clean_words),
                 "exact_clean_matches": exact_clean_matches,
                 "exact_surface_matches": exact_surface_matches,
+                "cleaner_totals": {
+                    "units_normalized": total_units_normalized,
+                    "storage_typos_repaired": total_storage_repaired,
+                    "phonetic_saved_matched": total_phonetic_saved,
+                    "phonetic_session_matched": total_phonetic_session,
+                    "audio_dsp_disambiguated": total_audio_dsp,
+                },
                 "clips": results,
             });
             fs::write(&out_path, serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
