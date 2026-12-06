@@ -811,6 +811,7 @@ export component StudioWindow inherits Window {
     callback cancel-edit-history();
 
     in-out property <bool> auto-learn-enabled: true;
+    in-out property <bool> auto-learn-auto-add: false;
     in-out property <[DictionaryEntryItem]> dictionary-entries: [];
     in-out property <[LearnedSuggestionItem]> learned-suggestions: [];
     in-out property <string> dict-new-from: "";
@@ -818,6 +819,7 @@ export component StudioWindow inherits Window {
     in-out property <string> dict-status: "";
     in-out property <bool> dict-status-ok: true;
     callback toggle-auto-learn();
+    callback toggle-auto-add-learned();
     callback add-dictionary-entry(string, string);
     callback remove-dictionary-entry(string, string);
     callback accept-learned-suggestion(string);
@@ -4746,7 +4748,82 @@ export component StudioWindow inherits Window {
                     }
 
                     // =================================================================
-                    // BOX 5: FEEDBACK & MEDIA CARD
+                    // BOX 5: AUTO-LEARN & DICTIONARY PERMISSIONS CARD
+                    // =================================================================
+                    auto_learn_card := Rectangle {
+                        background: Theme.card-bg;
+                        border-radius: Theme.radius-lg;
+                        border-width: 1px;
+                        border-color: Theme.line;
+
+                        // Specular Top Sheen
+                        Rectangle {
+                            y: 1px; x: 12px; width: parent.width - 24px; height: 1px;
+                            background: Theme.white; opacity: 0.08;
+                        }
+
+                        VerticalLayout {
+                            padding: Theme.space-24;
+                            spacing: Theme.space-12;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: Theme.space-4;
+                                    Text {
+                                        text: "AUTO-LEARN & DICTIONARY";
+                                        font-size: Theme.type-label.size;
+                                        font-weight: 600;
+                                        color: Theme.ink-primary;
+                                        font-family: Theme.font-mono;
+                                        letter-spacing: 0.5px;
+                                    }
+                                    Text {
+                                        text: "Automatic dictionary persistence for captured corrections";
+                                        font-size: Theme.type-label.size;
+                                        font-weight: Theme.type-label.weight;
+                                        color: Theme.ink-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    InfoTooltip {
+                                        align-right: true;
+                                        tip: "When off, fixes queue for Keep/Dismiss review. When on, newly captured fixes (excluding deletions, common prose edits, and URLs) are added immediately with an AUTO badge.";
+                                    }
+                                }
+                            }
+
+                            StudioPreferenceRow {
+                                title: "Auto-Add to Dictionary";
+                                description: root.auto-learn-enabled
+                                    ? "Automatically save newly learned corrections instead of asking Keep or Dismiss"
+                                    : "Auto-Learn from Corrections is paused in Providers — enable it there to auto-add edits";
+                                row-hovered: auto_add_learned_touch.has-hover;
+
+                                auto_add_learned_switch := SottoSwitch {
+                                    checked: root.auto-learn-auto-add;
+                                    external-touch: true;
+                                    controlled: true;
+                                    hovered: auto_add_learned_touch.has-hover;
+                                    toggled => {
+                                        root.toggle-auto-add-learned();
+                                    }
+
+                                    auto_add_learned_touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.toggle-auto-add-learned();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // =================================================================
+                    // BOX 6: FEEDBACK & MEDIA CARD
                     // =================================================================
                     feedback_card := Rectangle {
                         background: Theme.card-bg;

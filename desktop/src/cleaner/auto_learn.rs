@@ -491,7 +491,7 @@ pub fn dictionary_entry_key(entry: &DictionaryEntry) -> String {
     }
 }
 
-fn entry_already_covered(existing: &[DictionaryEntry], cand: &CorrectionCandidate) -> bool {
+pub(crate) fn entry_already_covered(existing: &[DictionaryEntry], cand: &CorrectionCandidate) -> bool {
     let target_id = suggestion_id(cand.kind, &cand.from, &cand.to);
     if existing.iter().any(|e| dictionary_entry_key(e) == target_id) {
         return true;

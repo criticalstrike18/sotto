@@ -449,6 +449,8 @@ fn test_all_click_paths() {
         studio.on_set_trigger_mode(move |m| tm_c.borrow_mut().push(m));
         let ct_c1 = Rc::clone(&custom_toggles_c);
         studio.on_toggle_launch_on_startup(move || ct_c1.borrow_mut().push("startup"));
+        let ct_cal = Rc::clone(&custom_toggles_c);
+        studio.on_toggle_auto_add_learned(move || ct_cal.borrow_mut().push("auto_add_learned"));
         let ct_c2 = Rc::clone(&custom_toggles_c);
         studio.on_toggle_chimes(move || ct_c2.borrow_mut().push("chimes"));
         let ct_c3 = Rc::clone(&custom_toggles_c);
@@ -463,6 +465,7 @@ fn test_all_click_paths() {
         click_customization(&studio, "StudioWindow::ptt_touch").await;
         click_customization(&studio, "StudioWindow::toggle_touch").await;
         click_customization(&studio, "StudioWindow::startup_touch").await;
+        click_customization(&studio, "StudioWindow::auto_add_learned_touch").await;
         click_customization(&studio, "StudioWindow::chimes_touch").await;
         click_customization(&studio, "StudioWindow::media_pause_touch").await;
         click_customization(&studio, "StudioWindow::rec_p_touch").await;
@@ -601,7 +604,7 @@ fn test_all_click_paths() {
 
     assert_eq!(*stage_cycles.borrow(), 1, "Studio stage preview VoicePill click must fire cycle_state");
     assert_eq!(*trigger_modes.borrow(), vec![1, 0], "PTT then Toggle card clicks must fire set_trigger_mode(1), set_trigger_mode(0)");
-    assert_eq!(*custom_toggles.borrow(), vec!["startup", "chimes", "media"]);
+    assert_eq!(*custom_toggles.borrow(), vec!["startup", "auto_add_learned", "chimes", "media"]);
     assert_eq!(*rec_slots.borrow(), vec![0, 1, 2, 3], "record buttons for slots 0..=3 must route exact slot indices");
     assert_eq!(*reset_slots.borrow(), vec![0, 1, 2, 3], "reset/clear buttons for slots 0..=3 must route exact slot indices");
     assert!(*custom_saved.borrow(), "Save Preset button must invoke save_customization()");

@@ -1317,3 +1317,85 @@ fn test_observed_pipeline_and_prompt_biasing_telemetry_end_to_end() {
     assert!(report.matched_terms.contains(&"Sotto".to_string()));
     assert!(report.matched_terms.contains(&"session:Cognition".to_string()));
 }
+
+#[test]
+fn test_auto_learn_auto_add_mode_promotes_directly_and_respects_removal_and_guards() {
+    use sotto_desktop::{app_logic, config::AppConfig};
+
+    let mut cfg = AppConfig::default();
+    assert!(!cfg.auto_learn_auto_add, "auto_add permission defaults to opt-in false");
+    cfg.auto_learn_auto_add = true;
+
+    let processor = PostProcessor::new(cfg.to_post_process_options());
+    let mut transcriber = Transcriber::new(
+        "groq",
+        Some("gsk_test_auto_add_123".to_string()),
+        None,
+        None,
+        None,
+    );
+
+    // Deletion, common prose rewrites, and URL/secrets still yield zero entries even when auto_add = true.
+    assert_eq!(
+        app_logic::record_correction_diff(
+            &mut cfg,
+            "Deploy the legacy worker build now.",
+            None,
+            "Deploy the worker build now.",
+            "chrome.exe",
+            1_700_000_200_000,
+        ),
+        0
+    );
+    assert_eq!(
+        app_logic::record_correction_diff(
+            &mut cfg,
+            "Hello team, check their notes today.",
+            None,
+            "Hey team, review there notes tomorrow.",
+            "chrome.exe",
+            1_700_000_200_100,
+        ),
+        0
+    );
+    assert!(cfg.custom_dictionary.is_empty());
+
+    // Valid Vocabulary ("Sotto") and Replacement ("NT34" -> "t3 code") bypass learned_suggestions
+    // and promote straight into custom_dictionary + learned_entry_keys.
+    let added = app_logic::record_correction_diff(
+        &mut cfg,
+        "Run Sato build inside NT34 workspace.",
+        None,
+        "Run Sotto build inside t3 code workspace.",
+        "chrome.exe",
+        1_700_000_200_200,
+    );
+    assert_eq!(added, 2);
+    assert!(cfg.learned_suggestions.is_empty(), "auto_add bypasses manual queue");
+    assert_eq!(cfg.custom_dictionary.len(), 2);
+    assert_eq!(cfg.learned_entry_keys.len(), 2);
+
+    app_logic::sync_dictionary_runtime(&cfg, &processor, Some(&mut transcriber));
+    let out = processor.process_local_with_duration(
+        "sato and nt34 passed.",
+        Some("chrome.exe"),
+        Some(1800),
+    );
+    assert_eq!(out, "Sotto and t3 code passed.");
+
+    // Trashing an AUTO entry prevents it from immediately re-auto-adding on future identical edits,
+    // while manually adding it back via add_dictionary_entry clears the suppression cleanly.
+    assert!(app_logic::remove_dictionary_entry(&mut cfg, "", "Sotto"));
+    assert_eq!(
+        app_logic::record_correction_diff(
+            &mut cfg,
+            "Deploy Sato build.",
+            None,
+            "Deploy Sotto build.",
+            "chrome.exe",
+            1_700_000_200_300,
+        ),
+        0
+    );
+    assert_eq!(app_logic::add_dictionary_entry(&mut cfg, "", "Sotto", false), Ok(true));
+}

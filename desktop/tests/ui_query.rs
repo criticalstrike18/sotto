@@ -424,7 +424,7 @@ fn test_no_excess_void_on_customization_tab_at_max_scroll() {
     s.set_active_tab(2);
 
     let content_h = s.get_custom_content_height();
-    assert!(content_h >= 700.0 && content_h <= 2200.0, "unexpected tab 2 content height: {content_h}");
+    assert!(content_h >= 700.0 && content_h <= 2600.0, "unexpected tab 2 content height: {content_h}");
 
     let container = find_one(&s, "StudioWindow::custom-container");
     let cpos = container.absolute_position();
@@ -798,6 +798,7 @@ fn test_customization_cards_stack_and_align_across_viewport_sizes() {
             "StudioWindow::trigger_card",
             "StudioWindow::cancel_card",
             "StudioWindow::startup_card",
+            "StudioWindow::auto_learn_card",
             "StudioWindow::feedback_card",
         ];
         let mut prev_bottom = -1.0f32;

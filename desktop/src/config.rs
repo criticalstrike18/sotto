@@ -227,6 +227,9 @@ pub struct AppConfig {
     // On-demand Auto-Learn Dictionary & Suggestion Queue (zero idle background polling)
     #[serde(default = "default_true")]
     pub auto_learn_enabled: bool,
+    /// Opt-in permission (from Customization) to auto-add captured corrections directly to Dictionary.
+    #[serde(default)]
+    pub auto_learn_auto_add: bool,
     #[serde(default)]
     pub learned_suggestions: Vec<LearnedSuggestion>,
     #[serde(default)]
@@ -278,6 +281,7 @@ impl Default for AppConfig {
             telemetry_enabled: default_telemetry_enabled(),
             auto_update_enabled: true,
             auto_learn_enabled: true,
+            auto_learn_auto_add: false,
             learned_suggestions: Vec::new(),
             dismissed_suggestions: Vec::new(),
             learned_entry_keys: Vec::new(),
@@ -619,12 +623,14 @@ mod tests {
         let mut value = serde_json::to_value(AppConfig::default()).unwrap();
         let object = value.as_object_mut().unwrap();
         object.remove("auto_learn_enabled");
+        object.remove("auto_learn_auto_add");
         object.remove("learned_suggestions");
         object.remove("dismissed_suggestions");
         object.remove("learned_entry_keys");
 
         let cfg: AppConfig = serde_json::from_value(value).unwrap();
         assert!(cfg.auto_learn_enabled);
+        assert!(!cfg.auto_learn_auto_add);
         assert!(cfg.learned_suggestions.is_empty());
         assert!(cfg.dismissed_suggestions.is_empty());
         assert!(cfg.learned_entry_keys.is_empty());
@@ -634,6 +640,7 @@ mod tests {
     fn dictionary_and_learned_suggestions_round_trip() {
         let mut cfg = AppConfig::default();
         cfg.auto_learn_enabled = false;
+        cfg.auto_learn_auto_add = true;
         cfg.custom_dictionary.push(DictionaryEntry {
             from: String::new(),
             to: "WhisprFlow".to_string(),
@@ -654,6 +661,7 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!decoded.auto_learn_enabled);
+        assert!(decoded.auto_learn_auto_add);
         assert_eq!(decoded.custom_dictionary.len(), 1);
         assert_eq!(decoded.learned_entry_keys, vec!["=>whisprflow"]);
         assert_eq!(decoded.dismissed_suggestions, vec!["foo=>bar"]);

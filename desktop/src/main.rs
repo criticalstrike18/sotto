@@ -1684,6 +1684,7 @@ fn sync_provider_ui(
 fn sync_dictionary_ui(s: &StudioWindow, cfg: &config::AppConfig) {
     LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
     s.set_auto_learn_enabled(cfg.auto_learn_enabled);
+    s.set_auto_learn_auto_add(cfg.auto_learn_auto_add);
     let dict_items: Vec<DictionaryEntryItem> = cfg
         .custom_dictionary
         .iter()
@@ -1766,6 +1767,7 @@ fn maybe_observe_post_paste_correction(
             if let Some(edited) = edited_opt {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 match config::AppConfig::mutate_locked(|cfg| {
+                    let prev_dict_len = cfg.custom_dictionary.len();
                     let changed = app_logic::record_correction_diff(
                         cfg,
                         &cleaned_text,
@@ -1774,15 +1776,21 @@ fn maybe_observe_post_paste_correction(
                         &app_for_closure,
                         now_ms,
                     );
+                    let dict_updated = cfg.custom_dictionary.len() != prev_dict_len;
                     LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
-                    (changed > 0, (changed, cfg.clone()))
+                    (changed > 0 || dict_updated, (changed, dict_updated, cfg.clone()))
                 }) {
-                    Ok((changed, cfg)) => {
+                    Ok((changed, dict_updated, cfg)) => {
                         suggestions_added = changed;
+                        if dict_updated {
+                            push_runtime_dictionary(&cfg);
+                        }
                         if changed > 0 {
                             println!(
-                                "[AutoLearn] Captured {} post-paste correction suggestion(s) from {}",
-                                changed, app_for_closure
+                                "[AutoLearn] {} {} post-paste correction(s) from {}",
+                                if cfg.auto_learn_auto_add { "Auto-added" } else { "Captured" },
+                                changed,
+                                app_for_closure
                             );
                             telemetry::record_event(
                                 "auto_learn_captured",
@@ -1790,13 +1798,16 @@ fn maybe_observe_post_paste_correction(
                                     "source": "post_paste_observer",
                                     "source_app": app_for_closure,
                                     "suggestions_added": changed,
+                                    "auto_added": cfg.auto_learn_auto_add,
                                     "queue_len": cfg.learned_suggestions.len(),
+                                    "custom_dictionary_count": cfg.custom_dictionary.len(),
                                 }),
                             );
                             let _ = slint::invoke_from_event_loop(move || {
                                 with_studio(|s| {
                                     sync_dictionary_ui(s, &cfg);
                                     sync_studio_dimensions(s, true);
+                                    wake_scroll_driver();
                                 });
                             });
                         }
@@ -5166,7 +5177,8 @@ fn wire_studio_window(
         let mut learned = 0usize;
         if let Some((old_text, source_app)) = old_and_app.filter(|(o, _)| o != &trimmed_new) {
             let now_ms = chrono::Utc::now().timestamp_millis();
-            if let Ok((changed, cfg)) = config::AppConfig::mutate_locked(|cfg| {
+            if let Ok((changed, dict_updated, cfg)) = config::AppConfig::mutate_locked(|cfg| {
+                let prev_dict_len = cfg.custom_dictionary.len();
                 let n = app_logic::record_correction_diff(
                     cfg,
                     &old_text,
@@ -5175,10 +5187,14 @@ fn wire_studio_window(
                     &source_app,
                     now_ms,
                 );
+                let dict_updated = cfg.custom_dictionary.len() != prev_dict_len;
                 LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
-                (n > 0, (n, cfg.clone()))
+                (n > 0 || dict_updated, (n, dict_updated, cfg.clone()))
             }) {
                 learned = changed;
+                if dict_updated {
+                    push_runtime_dictionary(&cfg);
+                }
                 if learned > 0 {
                     if let Some(s) = s_weak_edit_save.upgrade() {
                         sync_dictionary_ui(&s, &cfg);
@@ -5189,7 +5205,9 @@ fn wire_studio_window(
                             "source": "studio_history_inline_edit",
                             "source_app": source_app,
                             "suggestions_added": learned,
+                            "auto_added": cfg.auto_learn_auto_add,
                             "queue_len": cfg.learned_suggestions.len(),
+                            "custom_dictionary_count": cfg.custom_dictionary.len(),
                         }),
                     );
                 }
@@ -5232,6 +5250,24 @@ fn wire_studio_window(
             telemetry::record_event(
                 "auto_learn_toggled",
                 serde_json::json!({ "enabled": cfg.auto_learn_enabled }),
+            );
+        }
+    });
+
+    let s_weak_al_auto_add = s_weak.clone();
+    studio.on_toggle_auto_add_learned(move || {
+        if let Ok(cfg) = config::AppConfig::update_locked(|cfg| {
+            cfg.auto_learn_auto_add = !cfg.auto_learn_auto_add;
+            cfg.clone()
+        }) {
+            if let Some(s) = s_weak_al_auto_add.upgrade() {
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, false);
+            }
+            println!("[AutoLearn] Auto-Add = {}", cfg.auto_learn_auto_add);
+            telemetry::record_event(
+                "auto_learn_auto_add_toggled",
+                serde_json::json!({ "auto_add": cfg.auto_learn_auto_add }),
             );
         }
     });

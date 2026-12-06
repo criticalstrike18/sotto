@@ -3,7 +3,7 @@
 
 use crate::cleaner::{
     dictionary_entry_key, locate_and_extract_post_paste_diff, merge_learned_suggestions,
-    DictionaryEntry, PostProcessOptions, PostProcessor, MAX_DISMISSED_SUGGESTIONS,
+    CorrectionKind, DictionaryEntry, PostProcessOptions, PostProcessor, MAX_DISMISSED_SUGGESTIONS,
 };
 use crate::config::{AppConfig, CaptureMode};
 use crate::hotkey::TriggerBinding;
@@ -157,7 +157,18 @@ pub fn add_dictionary_entry(
     Ok(true)
 }
 
+fn remember_dismissed_id(cfg: &mut AppConfig, suggestion_id: &str) {
+    if !cfg.dismissed_suggestions.iter().any(|d| d == suggestion_id) {
+        cfg.dismissed_suggestions.push(suggestion_id.to_string());
+        if cfg.dismissed_suggestions.len() > MAX_DISMISSED_SUGGESTIONS {
+            let overflow = cfg.dismissed_suggestions.len() - MAX_DISMISSED_SUGGESTIONS;
+            cfg.dismissed_suggestions.drain(0..overflow);
+        }
+    }
+}
+
 /// Removes an entry from `custom_dictionary` by exact `(from, to)` or normalized key match.
+/// Removing an auto-learned entry also suppresses re-learning until manually re-added.
 pub fn remove_dictionary_entry(cfg: &mut AppConfig, from: &str, to: &str) -> bool {
     let from_trimmed = from.trim();
     let to_trimmed = to.trim();
@@ -167,11 +178,16 @@ pub fn remove_dictionary_entry(cfg: &mut AppConfig, from: &str, to: &str) -> boo
         DictionaryEntry::new(from_trimmed, to_trimmed)
     };
     let key = dictionary_entry_key(&probe);
+    let was_auto = cfg.learned_entry_keys.iter().any(|k| k == &key);
     let prev = cfg.custom_dictionary.len();
     cfg.custom_dictionary
         .retain(|e| dictionary_entry_key(e) != key && !(e.from == from && e.to == to));
     cfg.learned_entry_keys.retain(|k| k != &key);
-    cfg.custom_dictionary.len() != prev
+    let removed = cfg.custom_dictionary.len() != prev;
+    if removed && was_auto {
+        remember_dismissed_id(cfg, &key);
+    }
+    removed
 }
 
 /// Promotes a pending auto-learn suggestion into `custom_dictionary`.
@@ -198,18 +214,13 @@ pub fn accept_learned_suggestion(cfg: &mut AppConfig, suggestion_id: &str) -> Op
 pub fn dismiss_learned_suggestion(cfg: &mut AppConfig, suggestion_id: &str) -> bool {
     let prev = cfg.learned_suggestions.len();
     cfg.learned_suggestions.retain(|s| s.id != suggestion_id);
-    if !cfg.dismissed_suggestions.iter().any(|d| d == suggestion_id) {
-        cfg.dismissed_suggestions.push(suggestion_id.to_string());
-        if cfg.dismissed_suggestions.len() > MAX_DISMISSED_SUGGESTIONS {
-            let overflow = cfg.dismissed_suggestions.len() - MAX_DISMISSED_SUGGESTIONS;
-            cfg.dismissed_suggestions.drain(0..overflow);
-        }
-    }
+    remember_dismissed_id(cfg, suggestion_id);
     cfg.learned_suggestions.len() != prev
 }
 
-/// Runs guarded diff extraction on a user correction and merges valid candidates into
-/// `cfg.learned_suggestions` when `cfg.auto_learn_enabled` is true.
+/// Runs guarded diff extraction on a user correction. Depending on `cfg.auto_learn_auto_add`,
+/// either promotes valid candidates directly into `cfg.custom_dictionary` (marked auto-learned)
+/// or queues them into `cfg.learned_suggestions` for manual approval.
 pub fn record_correction_diff(
     cfg: &mut AppConfig,
     pasted_text: &str,
@@ -224,6 +235,27 @@ pub fn record_correction_diff(
     let candidates = locate_and_extract_post_paste_diff(pasted_text, control_before, edited_text);
     if candidates.is_empty() {
         return 0;
+    }
+    if cfg.auto_learn_auto_add {
+        let mut added = 0usize;
+        for cand in &candidates {
+            if crate::cleaner::auto_learn::entry_already_covered(&cfg.custom_dictionary, cand) {
+                continue;
+            }
+            let sid = crate::cleaner::auto_learn::suggestion_id(cand.kind, &cand.from, &cand.to);
+            if cfg.dismissed_suggestions.iter().any(|d| d == &sid) {
+                continue;
+            }
+            let from = if cand.kind == CorrectionKind::Vocabulary || cand.from == cand.to {
+                ""
+            } else {
+                cand.from.as_str()
+            };
+            if matches!(add_dictionary_entry(cfg, from, &cand.to, true), Ok(true)) {
+                added += 1;
+            }
+        }
+        return added;
     }
     merge_learned_suggestions(
         &mut cfg.learned_suggestions,
