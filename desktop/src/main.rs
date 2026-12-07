@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitialize, CLSCTX_INP
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindowVisible,
     SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
     SW_SHOWNOACTIVATE, SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, SPI_GETWORKAREA,
 };
@@ -224,6 +224,101 @@ thread_local! {
 
 static ACTIVE_OPT_IDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LAST_STUDIO_NAV_EPOCH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PILL_VISIBLE_CACHE: AtomicBool = AtomicBool::new(true);
+static PILL_VISIBILITY: Mutex<app_logic::PillVisibilityState> =
+    Mutex::new(app_logic::PillVisibilityState::new());
+static GLOBAL_INACTIVITY: std::sync::OnceLock<InactivityTracker> = std::sync::OnceLock::new();
+
+fn record_global_activity() {
+    if let Some(inactivity) = GLOBAL_INACTIVITY.get() {
+        inactivity.record_activity();
+    }
+}
+
+/// Shows the floating pill directly without stealing keyboard focus from the
+/// active foreground window (`WS_EX_NOACTIVATE` + `SW_SHOWNOACTIVATE`).
+fn reveal_floating_pill_noactivate(pill: &FloatingPillWindow) {
+    let _ = pill.show();
+    #[cfg(target_os = "windows")]
+    {
+        let win = pill.window();
+        if let Ok(handle) = win.window_handle().window_handle() {
+            if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                let edge_margin = (8.0 * win.scale_factor().max(1.0)).round() as i32;
+                unsafe {
+                    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                    let desired = (ex_style & !WS_EX_APPWINDOW)
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOPMOST;
+                    if ex_style != desired {
+                        SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
+                    }
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                    );
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = clamp_pill_to_work_area(hwnd, edge_margin);
+                }
+            }
+        }
+    }
+    PILL_VISIBLE_CACHE.store(true, Ordering::Relaxed);
+}
+
+/// If the pill was auto-hidden due to 5-minute inactivity, restores it without stealing focus.
+fn wake_pill_if_idle_hidden(pill_weak: &slint::Weak<FloatingPillWindow>) -> bool {
+    let should_wake = PILL_VISIBILITY
+        .lock()
+        .map(|mut vis| vis.wake_for_trigger())
+        .unwrap_or(false);
+    if !should_wake {
+        return false;
+    }
+    if let Some(pill) = pill_weak.upgrade() {
+        reveal_floating_pill_noactivate(&pill);
+    } else {
+        PILL_VISIBLE_CACHE.store(true, Ordering::Relaxed);
+    }
+    println!("[Floating Pill] Woke from 5m idle hide into active mode");
+    let _ = std::io::stdout().flush();
+    true
+}
+
+/// Hides the floating pill after prolonged inactivity and trims its working set.
+fn hide_pill_for_idle(pill_weak: &slint::Weak<FloatingPillWindow>) -> bool {
+    let transitioned = PILL_VISIBILITY
+        .lock()
+        .map(|mut vis| vis.hide_for_idle())
+        .unwrap_or(false);
+    if !transitioned {
+        return false;
+    }
+    PILL_VISIBLE_CACHE.store(false, Ordering::Relaxed);
+    if let Some(pill) = pill_weak.upgrade() {
+        let _ = pill.hide();
+    }
+    trim_working_set();
+    telemetry::record_event(
+        "pill_auto_hidden_idle",
+        serde_json::json!({
+            "timeout_secs": router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT.as_secs(),
+        }),
+    );
+    println!(
+        "[Floating Pill] Auto-hidden after {}s of inactivity",
+        router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT.as_secs()
+    );
+    let _ = std::io::stdout().flush();
+    true
+}
 
 fn mark_studio_nav_activity() {
     LAST_STUDIO_NAV_EPOCH_MS.store(telemetry::now_unix_ms() as u64, Ordering::Relaxed);
@@ -317,6 +412,7 @@ fn wake_pill_anim_timer() {
 fn should_anim_timer_run(
     engine_state: u8,
     opt_idle: i32,
+    pill_visible: bool,
     studio_visible: bool,
     studio_tab: i32,
     studio_preview_state: i32,
@@ -324,7 +420,7 @@ fn should_anim_timer_run(
     was_listening: bool,
     last_studio_preview_state: i32,
 ) -> bool {
-    if engine_state != 0 || opt_idle != 0 || was_listening {
+    if engine_state != 0 || (opt_idle != 0 && pill_visible) || was_listening {
         return true;
     }
     if !studio_visible || studio_tab != 2 {
@@ -3798,6 +3894,7 @@ fn wire_studio_window(
     let s_vis_close = Arc::clone(studio_visible);
     studio.window().on_close_requested(move || {
         s_vis_close.store(false, Ordering::SeqCst);
+        record_global_activity();
         let vis_drop = Arc::clone(&s_vis_close);
         let _ = slint::invoke_from_event_loop(move || {
             // Skip drop if re-opened before the deferred cleanup ran
@@ -5423,6 +5520,7 @@ fn toggle_studio_window(
     let currently_visible = studio_visible.load(Ordering::SeqCst);
     if currently_visible {
         drop_studio_instance(studio_visible);
+        record_global_activity();
         println!("[Studio Action] Studio Suite closed and deallocated from RAM");
         let _ = std::io::stdout().flush();
         return;
@@ -5486,6 +5584,7 @@ fn toggle_studio_window(
             sync_studio_dimensions(s, true);
             wake_scroll_driver();
             studio_visible.store(true, Ordering::SeqCst);
+            record_global_activity();
             wake_pill_anim_timer();
             telemetry::record_event("studio_opened", serde_json::json!({}));
             println!("[Studio Action] Studio Suite shown & focused");
@@ -6236,6 +6335,7 @@ fn start_dictation(
     inactivity.record_activity();
     if engine_state.load(Ordering::SeqCst) == 0 {
         if let Some(reason) = check_local_start_preflight() {
+            wake_pill_if_idle_hidden(pill_weak);
             flash_pill_preflight_error(pill_weak, engine_state, &reason);
             return;
         }
@@ -6274,6 +6374,7 @@ fn start_dictation(
         pill.set_timer_sec(0);
         pill.set_timer_text("0:00".into());
     }
+    wake_pill_if_idle_hidden(pill_weak);
     wake_pill_anim_timer();
 
     // 4. Arm WASAPI / Bluetooth capture + LongFormSession on the dedicated audio worker
@@ -6327,6 +6428,7 @@ fn cancel_dictation(
     safety_net: &Arc<audio::AudioSafetyNet>,
 ) {
     dictation_gen.fetch_add(1, Ordering::SeqCst);
+    record_global_activity();
     clear_recording_start_telemetry();
     let prev = engine_state.swap(0, Ordering::SeqCst);
     sync_hotkey_recording(false);
@@ -6855,6 +6957,7 @@ fn retry_dictation(
         if let Some(pill) = pill_weak.upgrade() {
             pill.set_active_state(2);
         }
+        wake_pill_if_idle_hidden(pill_weak);
         wake_pill_anim_timer();
 // Studio preview isolated
 
@@ -8532,6 +8635,7 @@ fn load_or_create_ipc_token() -> String {
 
     // Inactivity tracker for conservative 45-second working set trimming
     let inactivity = InactivityTracker::new();
+    let _ = GLOBAL_INACTIVITY.set(inactivity.clone());
 
     // 5. State transitions: Click triggers recording lifecycle & Groq HTTP/2 dispatch
     let pill_weak = pill.as_weak();
@@ -8815,6 +8919,7 @@ fn load_or_create_ipc_token() -> String {
                 (-1, -1, 0)
             };
 
+            let pill_visible = PILL_VISIBLE_CACHE.load(Ordering::Relaxed);
             let opt_idle = ACTIVE_OPT_IDLE.load(Ordering::Relaxed);
             if is_listening {
                 was_listening = true;
@@ -8929,7 +9034,11 @@ fn load_or_create_ipc_token() -> String {
                 }
 
                 if cur_state == 0 {
-                    if opt_idle != 0 && idle_tick_divider % 4 == 0 && !throttle_pill_for_studio {
+                    if pill_visible
+                        && opt_idle != 0
+                        && idle_tick_divider % 4 == 0
+                        && !throttle_pill_for_studio
+                    {
                         tick += dt_ratio;
                         if let Some(p) = &pill_opt {
                             p.set_anim_tick(tick);
@@ -8946,6 +9055,7 @@ fn load_or_create_ipc_token() -> String {
             if !should_anim_timer_run(
                 cur_state,
                 opt_idle,
+                pill_visible,
                 studio_vis,
                 studio_tab,
                 studio_preview,
@@ -8964,6 +9074,7 @@ fn load_or_create_ipc_token() -> String {
     if !should_anim_timer_run(
         engine_state.load(Ordering::Relaxed),
         ACTIVE_OPT_IDLE.load(Ordering::Relaxed),
+        PILL_VISIBLE_CACHE.load(Ordering::Relaxed),
         studio_visible.load(Ordering::Relaxed),
         -1,
         -1,
@@ -9042,11 +9153,18 @@ fn load_or_create_ipc_token() -> String {
                         let c = c_ipc.clone();
                         let hq = Arc::clone(&hq_ipc);
 
+                        let inact = inactivity_ipc.clone();
                         let _ = slint::invoke_from_event_loop(move || {
+                            inact.record_activity();
+                            if let Ok(mut vis_state) = PILL_VISIBILITY.lock() {
+                                vis_state.show_on_restore();
+                            }
+                            PILL_VISIBLE_CACHE.store(true, Ordering::Relaxed);
                             if let Some(pill) = p_weak.upgrade() {
                                 let _ = pill.show();
                                 setup_floating_pill_window(&pill);
                             }
+                            wake_pill_anim_timer();
                             if !vis.load(Ordering::SeqCst) {
                                 toggle_studio_window(&p_weak, &est, &vis, &c, &hq);
                             } else {
@@ -9222,9 +9340,7 @@ fn load_or_create_ipc_token() -> String {
     let est_tray = Arc::clone(&engine_state);
     let c_tray = cycle_fn.clone();
     let hq_tray = Arc::clone(&history_queue);
-
-    let pill_vis_tray = Arc::new(AtomicBool::new(true));
-    let pill_vis_action = Arc::clone(&pill_vis_tray);
+    let inact_tray = inactivity.clone();
 
     let _tray = match tray::SystemTray::new(move |action| {
         match action {
@@ -9241,19 +9357,23 @@ fn load_or_create_ipc_token() -> String {
             }
             tray::TrayAction::TogglePill => {
                 let p_weak = p_weak_tray.clone();
-                let p_vis = Arc::clone(&pill_vis_action);
+                let inact = inact_tray.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(p) = p_weak.upgrade() {
-                        let currently_visible = p_vis.load(Ordering::SeqCst);
-                        if currently_visible {
+                        let now_visible = PILL_VISIBILITY
+                            .lock()
+                            .map(|mut vis| vis.toggle_manual_tray())
+                            .unwrap_or(true);
+                        PILL_VISIBLE_CACHE.store(now_visible, Ordering::Relaxed);
+                        if !now_visible {
                             let _ = p.hide();
-                            p_vis.store(false, Ordering::SeqCst);
                             println!("[System Tray] Floating Pill hidden");
                             trim_working_set();
                         } else {
+                            inact.record_activity();
                             let _ = p.show();
                             setup_floating_pill_window(&p);
-                            p_vis.store(true, Ordering::SeqCst);
+                            wake_pill_anim_timer();
                             println!("[System Tray] Floating Pill shown (Zero taskbar footprint)");
                         }
                         let _ = std::io::stdout().flush();
@@ -9320,6 +9440,7 @@ fn load_or_create_ipc_token() -> String {
     let hq_trim = Arc::clone(&history_queue);
     let transcriber_trim = Arc::clone(&transcriber);
     let studio_visible_trim = Arc::clone(&studio_visible);
+    let pill_trim_weak = pill.as_weak();
     let mut gpu_pressure_streak: u32 = 0;
     let mut pressure_evicted: bool = false;
     let mut pressure_clear_streak: u32 = 0;
@@ -9441,14 +9562,38 @@ fn load_or_create_ipc_token() -> String {
                     let _ = std::io::stdout().flush();
                 }
 
+                // Auto-hide the floating pill after 5 minutes of inactivity under the same
+                // deep-idle eligibility conditions as OTA auto-apply (Idle, Studio closed,
+                // no local setup/download active, and no retryable failed audio).
+                let studio_open_now = studio_visible_trim.load(Ordering::SeqCst);
+                let local_setup_active = LOCAL_SETUP_RUNNING.load(Ordering::Relaxed);
+                let idle_elapsed = inactivity_timer.idle_elapsed();
+                let has_retryable_audio = safety_trim.has_retryable_audio();
+                let should_auto_hide_pill = PILL_VISIBILITY
+                    .lock()
+                    .map(|vis| {
+                        vis.should_auto_hide_for_idle(
+                            0,
+                            studio_open_now,
+                            local_setup_active,
+                            has_retryable_audio,
+                            idle_elapsed,
+                            router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT,
+                        )
+                    })
+                    .unwrap_or(false);
+                if should_auto_hide_pill {
+                    hide_pill_for_idle(&pill_trim_weak);
+                }
+
                 // Silent 5-minute deep-idle auto-apply (or immediate IPC --apply-update)
                 // when engine is idle, no local model download is active, and zero retryable audio is buffered.
-                let deep_idle_ready = !studio_visible_trim.load(Ordering::SeqCst)
-                    && !LOCAL_SETUP_RUNNING.load(Ordering::Relaxed)
-                    && inactivity_timer.idle_elapsed() >= router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT
+                let deep_idle_ready = !studio_open_now
+                    && !local_setup_active
+                    && idle_elapsed >= router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT
                     && config::AppConfig::load().auto_update_enabled;
                 if let Some((staged, forced)) = take_ready_staged_update_for_idle_apply(deep_idle_ready) {
-                    if forced || !safety_trim.has_retryable_audio() {
+                    if forced || !has_retryable_audio {
                         println!(
                             "[Updater] {} -> silently applying v{}",
                             if forced { "Apply-update requested" } else { "5m deep-idle window reached" },
@@ -9529,31 +9674,32 @@ mod tests {
     #[test]
     fn test_should_anim_timer_run_gates_idle_and_wakes_on_activity() {
         // Static Idle with Studio closed: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, false, 0, 0, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 0, true, false, 0, 0, 0, false, -1));
         // Static Idle on Dictations or Providers tab: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, true, 0, 1, 0, false, -1));
-        assert!(!should_anim_timer_run(0, 0, true, 1, 1, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 0, true, true, 0, 1, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 0, true, true, 1, 1, 0, false, -1));
         // Tab 2 Preview in static Idle (opt 0) settled state: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, true, 2, 0, 0, false, 0));
+        assert!(!should_anim_timer_run(0, 0, true, true, 2, 0, 0, false, 0));
         // Tab 2 Preview in animated Idle variants (opt 1 / 2): active.
-        assert!(should_anim_timer_run(0, 0, true, 2, 0, 1, false, 0));
-        assert!(should_anim_timer_run(0, 0, true, 2, 0, 2, false, 0));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 0, 1, false, 0));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 0, 2, false, 0));
         // Tab 2 Preview switching from Listening(1) -> static Idle(0): 1 settle frame runs.
-        assert!(should_anim_timer_run(0, 0, true, 2, 0, 0, false, 1));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 0, 0, false, 1));
         // Tab 2 Preview Listening(1), Transcribe(2), Success(3), Error(4): all active.
-        assert!(should_anim_timer_run(0, 0, true, 2, 1, 0, false, 1));
-        assert!(should_anim_timer_run(0, 0, true, 2, 2, 0, false, 2));
-        assert!(should_anim_timer_run(0, 0, true, 2, 3, 0, false, 3));
-        assert!(should_anim_timer_run(0, 0, true, 2, 4, 0, false, 4));
-        // Animated pill idle option (opt_idle != 0): active.
-        assert!(should_anim_timer_run(0, 1, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 1, 0, false, 1));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 2, 0, false, 2));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 3, 0, false, 3));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 4, 0, false, 4));
+        // Animated pill idle option (opt_idle != 0) when visible: active; when hidden: stopped (0 Hz).
+        assert!(should_anim_timer_run(0, 1, true, false, 0, 0, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 1, false, false, 0, 0, 0, false, -1));
         // Recording/transcribing/success/error on live pill: active.
-        assert!(should_anim_timer_run(1, 0, false, 0, 0, 0, false, -1));
-        assert!(should_anim_timer_run(2, 0, false, 0, 0, 0, false, -1));
-        assert!(should_anim_timer_run(3, 0, false, 0, 0, 0, false, -1));
-        assert!(should_anim_timer_run(4, 0, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(1, 0, true, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(2, 0, true, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(3, 0, true, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(4, 0, true, false, 0, 0, 0, false, -1));
         // Exiting listening: 1 settle frame runs (`was_listening`).
-        assert!(should_anim_timer_run(0, 0, false, 0, 0, 0, true, -1));
+        assert!(should_anim_timer_run(0, 0, true, false, 0, 0, 0, true, -1));
     }
 
     #[test]

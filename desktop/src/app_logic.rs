@@ -8,6 +8,106 @@ use crate::cleaner::{
 use crate::config::{AppConfig, CaptureMode};
 use crate::hotkey::TriggerBinding;
 use crate::router::{is_english_only_model, language_display_name, Transcriber};
+use std::time::Duration;
+
+/// Reason the floating pill window is currently hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillHiddenReason {
+    Visible,
+    ManualTray,
+    IdleTimeout,
+}
+
+/// Visibility state machine for the floating pill window.
+/// Separates 5-minute idle auto-hide from explicit manual tray hiding so
+/// hotkey triggers wake an auto-hidden pill directly into Listening mode
+/// while honoring manual tray hide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PillVisibilityState {
+    reason: PillHiddenReason,
+}
+
+impl Default for PillVisibilityState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PillVisibilityState {
+    pub const fn new() -> Self {
+        Self {
+            reason: PillHiddenReason::Visible,
+        }
+    }
+
+    pub const fn is_visible(&self) -> bool {
+        matches!(self.reason, PillHiddenReason::Visible)
+    }
+
+    pub const fn hidden_reason(&self) -> PillHiddenReason {
+        self.reason
+    }
+
+    /// Returns `true` when the pill should auto-hide after `idle_timeout` of
+    /// complete inactivity, matching the 5-minute deep-idle OTA window (Idle,
+    /// Studio closed, no local setup/download active, and no retryable audio).
+    pub fn should_auto_hide_for_idle(
+        &self,
+        engine_state: u8,
+        studio_visible: bool,
+        local_setup_running: bool,
+        has_retryable_audio: bool,
+        idle_elapsed: Duration,
+        idle_timeout: Duration,
+    ) -> bool {
+        self.is_visible()
+            && engine_state == 0
+            && !studio_visible
+            && !local_setup_running
+            && !has_retryable_audio
+            && idle_elapsed >= idle_timeout
+    }
+
+    /// Marks the pill hidden due to the inactivity timeout. Returns `true` if transitioned.
+    pub fn hide_for_idle(&mut self) -> bool {
+        if self.reason == PillHiddenReason::Visible {
+            self.reason = PillHiddenReason::IdleTimeout;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles pill visibility from the tray menu. Returns `true` if now visible.
+    pub fn toggle_manual_tray(&mut self) -> bool {
+        if self.is_visible() {
+            self.reason = PillHiddenReason::ManualTray;
+            false
+        } else {
+            self.reason = PillHiddenReason::Visible;
+            true
+        }
+    }
+
+    /// Forces the pill visible on explicit app restore / IPC show. Returns `true` if previously hidden.
+    pub fn show_on_restore(&mut self) -> bool {
+        let was_hidden = !self.is_visible();
+        self.reason = PillHiddenReason::Visible;
+        was_hidden
+    }
+
+    /// Wakes an idle-hidden pill when dictation is triggered.
+    /// Returns `true` if the pill transitioned from `IdleTimeout` to `Visible` and should be shown.
+    /// Returns `false` if already visible or manually hidden via tray.
+    pub fn wake_for_trigger(&mut self) -> bool {
+        if self.reason == PillHiddenReason::IdleTimeout {
+            self.reason = PillHiddenReason::Visible;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Action decided when the user clicks the floating pill or presses Error-retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,4 +475,72 @@ pub fn binding_keycaps(display: &str) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pill_visibility_auto_hide_and_wake_lifecycle() {
+        let timeout = Duration::from_secs(300);
+        let mut vis = PillVisibilityState::new();
+        assert!(vis.is_visible());
+        assert_eq!(vis.hidden_reason(), PillHiddenReason::Visible);
+
+        // Not idle long enough.
+        assert!(!vis.should_auto_hide_for_idle(0, false, false, false, Duration::from_secs(299), timeout));
+        // Non-idle engine state, open Studio, active local setup, or retryable audio blocks auto-hide.
+        assert!(!vis.should_auto_hide_for_idle(1, false, false, false, timeout, timeout));
+        assert!(!vis.should_auto_hide_for_idle(0, true, false, false, timeout, timeout));
+        assert!(!vis.should_auto_hide_for_idle(0, false, true, false, timeout, timeout));
+        assert!(!vis.should_auto_hide_for_idle(0, false, false, true, timeout, timeout));
+
+        // Eligible after 5m idle.
+        assert!(vis.should_auto_hide_for_idle(0, false, false, false, timeout, timeout));
+        assert!(vis.hide_for_idle());
+        assert!(!vis.is_visible());
+        assert_eq!(vis.hidden_reason(), PillHiddenReason::IdleTimeout);
+        // Second idle-hide is a no-op.
+        assert!(!vis.hide_for_idle());
+
+        // Trigger wakes an idle-hidden pill directly.
+        assert!(vis.wake_for_trigger());
+        assert!(vis.is_visible());
+        assert_eq!(vis.hidden_reason(), PillHiddenReason::Visible);
+        assert!(!vis.wake_for_trigger());
+    }
+
+    #[test]
+    fn test_pill_visibility_respects_manual_tray_hide_and_restore() {
+        let timeout = Duration::from_secs(300);
+        let mut vis = PillVisibilityState::new();
+
+        // Manual hide via tray.
+        assert!(!vis.toggle_manual_tray());
+        assert!(!vis.is_visible());
+        assert_eq!(vis.hidden_reason(), PillHiddenReason::ManualTray);
+
+        // Idle timeout should not overwrite manual tray hide, and trigger keeps it hidden.
+        assert!(!vis.should_auto_hide_for_idle(0, false, false, false, timeout, timeout));
+        assert!(!vis.hide_for_idle());
+        assert!(!vis.wake_for_trigger());
+        assert_eq!(vis.hidden_reason(), PillHiddenReason::ManualTray);
+
+        // Tray toggle restores it.
+        assert!(vis.toggle_manual_tray());
+        assert!(vis.is_visible());
+
+        // Tray toggle also restores an idle-hidden pill.
+        assert!(vis.hide_for_idle());
+        assert!(vis.toggle_manual_tray());
+        assert!(vis.is_visible());
+        assert_eq!(vis.hidden_reason(), PillHiddenReason::Visible);
+
+        // Explicit app restore clears manual hide.
+        assert!(!vis.toggle_manual_tray());
+        assert!(vis.show_on_restore());
+        assert!(vis.is_visible());
+        assert!(!vis.show_on_restore());
+    }
 }
