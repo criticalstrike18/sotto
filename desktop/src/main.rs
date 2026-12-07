@@ -9670,8 +9670,9 @@ fn load_or_create_ipc_token() -> String {
         },
     );
 
-    // Run Slint event loop
-    let res = slint::run_event_loop();
+    // Run Slint event loop until an explicit quit/exit (never exit when the pill
+    // auto-hides or is hidden via tray while Studio is closed).
+    let res = slint::run_event_loop_until_quit();
     // Release the microphone cleanly before handing the route back to media playback.
     let (ack_tx, ack_rx) = std::sync::mpsc::channel();
     if send_audio_ctrl(AudioCtrlCmd::Shutdown {
