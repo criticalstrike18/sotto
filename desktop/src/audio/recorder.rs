@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, SupportedStreamConfig};
+use cpal::{Sample, SampleFormat, Stream, SupportedStreamConfig};
 
 use crate::audio::chunker::{self, SplitReason};
 use crate::audio::filter::{
@@ -420,11 +420,15 @@ fn onboard_device_score(name: &str) -> i32 {
     score
 }
 
+fn cpal_device_name(device: &cpal::Device) -> Result<String, cpal::Error> {
+    device.description().map(|desc| desc.name().to_string())
+}
+
 fn find_onboard_device(host: &cpal::Host) -> Option<cpal::Device> {
     let devices = host.input_devices().ok()?;
     let mut best: Option<(i32, cpal::Device)> = None;
     for device in devices {
-        let Ok(name) = device.name() else {
+        let Ok(name) = cpal_device_name(&device) else {
             continue;
         };
         let score = onboard_device_score(&name);
@@ -447,7 +451,7 @@ fn find_onboard_device(host: &cpal::Host) -> Option<cpal::Device> {
 fn find_dual_primary(host: &cpal::Host, onboard_name: Option<&str>) -> Option<cpal::Device> {
     if let Some(default) = host.default_input_device() {
         let same = onboard_name
-            .and_then(|n| default.name().ok().map(|dn| dn == n))
+            .and_then(|n| cpal_device_name(&default).ok().map(|dn| dn == n))
             .unwrap_or(false);
         if !same {
             return Some(default);
@@ -457,7 +461,7 @@ fn find_dual_primary(host: &cpal::Host, onboard_name: Option<&str>) -> Option<cp
     let devices = host.input_devices().ok()?;
     let mut best: Option<(i32, cpal::Device)> = None;
     for device in devices {
-        let Ok(name) = device.name() else {
+        let Ok(name) = cpal_device_name(&device) else {
             continue;
         };
         if onboard_name.map(|n| n == name).unwrap_or(false) || is_virtual_endpoint_name(&name) {
@@ -552,6 +556,36 @@ fn handle_frames(sink: &StreamSink, interleaved: &[f32], mono: &[f32]) {
     }
 }
 
+fn build_converted_input_stream<T, E, F>(
+    device: &cpal::Device,
+    stream_config: cpal::StreamConfig,
+    sink: StreamSink,
+    err_fn: E,
+    mut to_f32: F,
+) -> Result<Stream, cpal::Error>
+where
+    T: cpal::SizedSample,
+    E: FnMut(cpal::Error) + Send + 'static,
+    F: FnMut(T) -> f32 + Send + 'static,
+{
+    let mut conv_scratch = Vec::with_capacity(8192);
+    let mut mono_scratch = Vec::with_capacity(4096);
+    device.build_input_stream(
+        stream_config,
+        move |data: &[T], _| {
+            if data.is_empty() {
+                return;
+            }
+            conv_scratch.clear();
+            conv_scratch.extend(data.iter().copied().map(&mut to_f32));
+            downmix_interleaved_into(&conv_scratch, sink.channels, &mut mono_scratch);
+            handle_frames(&sink, &conv_scratch, &mono_scratch);
+        },
+        err_fn,
+        None,
+    )
+}
+
 fn build_stream(
     device: &cpal::Device,
     config: &SupportedStreamConfig,
@@ -559,7 +593,7 @@ fn build_stream(
     err_flag: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     let sample_format = config.sample_format();
-    let stream_config = config.clone().into();
+    let stream_config: cpal::StreamConfig = config.clone().into();
 
     let err_fn = move |err| {
         eprintln!(
@@ -573,7 +607,7 @@ fn build_stream(
         SampleFormat::F32 => {
             let mut mono_scratch = Vec::with_capacity(4096);
             device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[f32], _| {
                     if data.is_empty() {
                         return;
@@ -585,45 +619,41 @@ fn build_stream(
                 None,
             )
         }
-        SampleFormat::I16 => {
-            let mut conv_scratch = Vec::with_capacity(8192);
-            let mut mono_scratch = Vec::with_capacity(4096);
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[i16], _| {
-                    if data.is_empty() {
-                        return;
-                    }
-                    conv_scratch.clear();
-                    conv_scratch.extend(data.iter().map(|&sample| sample as f32 / 32768.0));
-                    downmix_interleaved_into(&conv_scratch, sink.channels, &mut mono_scratch);
-                    handle_frames(&sink, &conv_scratch, &mono_scratch);
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let mut conv_scratch = Vec::with_capacity(8192);
-            let mut mono_scratch = Vec::with_capacity(4096);
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[u16], _| {
-                    if data.is_empty() {
-                        return;
-                    }
-                    conv_scratch.clear();
-                    conv_scratch.extend(
-                        data.iter()
-                            .map(|&sample| (sample as f32 - 32768.0) / 32768.0),
-                    );
-                    downmix_interleaved_into(&conv_scratch, sink.channels, &mut mono_scratch);
-                    handle_frames(&sink, &conv_scratch, &mono_scratch);
-                },
-                err_fn,
-                None,
-            )
-        }
+        SampleFormat::F64 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: f64| sample as f32,
+        ),
+        SampleFormat::I32 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: i32| (sample as f64 / 2147483648.0) as f32,
+        ),
+        SampleFormat::I24 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: cpal::I24| sample.to_sample::<f32>(),
+        ),
+        SampleFormat::I16 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: i16| sample as f32 / 32768.0,
+        ),
+        SampleFormat::U16 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: u16| (sample as f32 - 32768.0) / 32768.0,
+        ),
         _ => {
             return Err(format!(
                 "Unsupported audio sample format: {:?}",
@@ -647,13 +677,12 @@ fn open_stream(
     first_chunk_ms: Arc<AtomicU32>,
     err_flag: Arc<AtomicBool>,
 ) -> Result<OpenedStream, String> {
-    let name = device
-        .name()
+    let name = cpal_device_name(device)
         .unwrap_or_else(|_| "Default Audio Device".to_string());
     let config = device
         .default_input_config()
         .map_err(|e| format!("Failed to query default input config for '{}': {}", name, e))?;
-    let sample_rate = config.sample_rate().0;
+    let sample_rate = config.sample_rate();
     let channels = config.channels();
     let ring_capacity = if ring.is_some() {
         (sample_rate as u64 * ring_ms as u64 / 1000) as usize
@@ -903,7 +932,7 @@ impl AudioRecorder {
         let cur_device = host.default_input_device();
 
         let need_reconnect = is_inv || self.active_stream.is_none() || match &cur_device {
-            Some(dev) => dev.name().map(|n| n != self.device_name).unwrap_or(false),
+            Some(dev) => cpal_device_name(dev).map(|n| n != self.device_name).unwrap_or(false),
             None => true,
         };
 
