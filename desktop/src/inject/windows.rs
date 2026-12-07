@@ -132,12 +132,15 @@ pub fn transfer_foreground_focus(target_hwnd: isize) {
     }
 }
 
-/// Determines whether text should use direct keystroke typing vs clipboard paste.
-/// Returns true if length < 80 characters AND contains no newline characters.
-pub fn should_use_direct_typing(text: &str) -> bool {
-    let char_count = text.chars().count();
-    let has_newlines = text.contains('\n') || text.contains('\r');
-    char_count < 80 && !has_newlines
+/// Determines whether text should bypass clipboard paste in favor of direct
+/// keystroke simulation. Clipboard paste (`Ctrl+V`) is now used for all text
+/// lengths so browsers and Electron/Chromium editors commit text atomically in
+/// a single paste frame instead of trickling keystrokes across UI frames.
+/// Direct `KEYEVENTF_UNICODE` typing (`inject_type`) remains as fallback when
+/// non-text clipboard data (e.g. images/files) must stay untouched or clipboard
+/// access fails.
+pub fn should_use_direct_typing(_text: &str) -> bool {
+    false
 }
 
 /// Hardware abstraction over OS clipboard + SendInput so hybrid routing and
@@ -243,8 +246,9 @@ fn inject_text_with_host(text: &str, host: &dyn InjectHost, spawn_restore: bool)
         return Ok(());
     }
 
-    // Hybrid Injection Strategy:
-    // For short text (< 80 chars) without newlines, directly simulate keyboard typing.
+    // Clipboard-first atomic injection for all text lengths: Chromium/Electron
+    // and rich editors apply Ctrl+V in one transaction rather than trickling
+    // KEYEVENTF_UNICODE events across render frames.
     if should_use_direct_typing(text) {
         return host.type_text(text);
     }
@@ -307,7 +311,7 @@ const MAX_OBSERVER_TEXT_CHARS: usize = 16_384;
 const OBSERVER_POLL_INTERVAL: Duration = Duration::from_millis(800);
 const OBSERVER_IDLE_WINDOW: Duration = Duration::from_secs(12);
 const OBSERVER_MAX_DURATION: Duration = Duration::from_secs(60);
-const UIA_SETTLE_DELAYS_MS: &[u64] = &[0, 120, 250, 450];
+const UIA_SETTLE_DELAYS_MS: &[u64] = &[120, 250, 450];
 const UIA_MAX_ANCESTOR_HOPS: usize = 6;
 
 fn last_input_tick_ms() -> Option<u32> {
@@ -1567,17 +1571,12 @@ mod tests {
         let short_text = short_clip.best_clean_text();
         let long_text = long_clip.best_clean_text();
 
-        // Short real/eval single-line dictation (< 80 chars) -> direct typing
-        assert!(should_use_direct_typing(short_text));
+        // All normal text (short, long, single-line, multiline) routes through
+        // atomic clipboard paste; direct typing is reserved for fallback paths.
+        assert!(!should_use_direct_typing(short_text));
         assert!(!should_use_direct_typing(long_text));
-
-        // Exact boundary check: 79 chars is direct, 80 chars is clipboard
-        let s79: String = "a".repeat(79);
-        let s80: String = "a".repeat(80);
-        assert!(should_use_direct_typing(&s79));
-        assert!(!should_use_direct_typing(&s80));
-
-        // Short text WITH newlines must use clipboard paste to avoid submitting chat forms
+        assert!(!should_use_direct_typing(&"a".repeat(79)));
+        assert!(!should_use_direct_typing(&"a".repeat(80)));
         assert!(!should_use_direct_typing("line 1\nline 2"));
         assert!(!should_use_direct_typing("item\r\n"));
     }
@@ -1591,13 +1590,42 @@ mod tests {
         let host = MockInjectHost::new(Some(original_clip));
 
         inject_text_with_host(short_text, &host, false).unwrap();
-        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type(short_text.into())]);
-        assert_eq!(host.clipboard.borrow().as_deref(), Some(original_clip));
+        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::CtrlV]);
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(short_text));
+
+        // Also guard a short single-line Chrome phrase (< 80 chars, no newlines)
+        // that previously fell into keystroke-by-keystroke KEYEVENTF_UNICODE typing.
+        host.ops.borrow_mut().clear();
+        let tiny_phrase = "Open Chrome tab now.";
+        assert!(tiny_phrase.chars().count() < 80);
+        inject_text_with_host(tiny_phrase, &host, false).unwrap();
+        assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::CtrlV]);
+        assert_eq!(host.clipboard.borrow().as_deref(), Some(tiny_phrase));
 
         host.ops.borrow_mut().clear();
         inject_text_with_host(long_text, &host, false).unwrap();
         assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::CtrlV]);
         assert_eq!(host.clipboard.borrow().as_deref(), Some(long_text));
+    }
+
+    #[test]
+    fn test_uia_settle_delays_skip_immediate_zero_ms_probe() {
+        assert!(
+            !UIA_SETTLE_DELAYS_MS.is_empty(),
+            "UIA settle retry schedule must not be empty"
+        );
+        assert!(
+            UIA_SETTLE_DELAYS_MS[0] >= 100,
+            "first UIA probe delay ({} ms) must let Chromium commit & paint Ctrl+V before IUIAutomation runs",
+            UIA_SETTLE_DELAYS_MS[0]
+        );
+        for window in UIA_SETTLE_DELAYS_MS.windows(2) {
+            assert!(
+                window[0] < window[1],
+                "UIA_SETTLE_DELAYS_MS must be strictly increasing, got {:?}",
+                UIA_SETTLE_DELAYS_MS
+            );
+        }
     }
 
     #[test]

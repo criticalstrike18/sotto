@@ -124,17 +124,9 @@ fn perf_01_hotkey_planning_and_inject_routing() {
         .iter()
         .filter(|text| should_use_direct_typing(text))
         .count();
-    #[cfg(target_os = "windows")]
-    assert!(
-        expected_direct_per_batch >= 1 && expected_direct_per_batch < samples.len(),
-        "expected mixed direct/clipboard routing on Windows, got {} of {}",
-        expected_direct_per_batch,
-        samples.len()
-    );
-    #[cfg(not(target_os = "windows"))]
     assert_eq!(
         expected_direct_per_batch, 0,
-        "non-Windows inject router uses clipboard paste stub for direct typing"
+        "inject router uses atomic clipboard paste for all normal text"
     );
 
     let direct_hits = measure_step(
