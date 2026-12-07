@@ -9967,4 +9967,23 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_main_event_loop_uses_run_until_quit_so_hiding_pill_never_exits_app() {
+        let main_src = include_str!("main.rs");
+        let code_only: Vec<&str> = main_src
+            .lines()
+            .take_while(|line| !line.trim_start().starts_with("#[cfg(test)]"))
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .collect();
+        assert!(
+            code_only.iter().any(|line| line.contains("slint::run_event_loop_until_quit()")),
+            "main.rs must run Slint with run_event_loop_until_quit()"
+        );
+        assert!(
+            !code_only.iter().any(|line| line.contains("slint::run_event_loop()")),
+            "main.rs must never use slint::run_event_loop(), which exits when the pill hides"
+        );
+    }
 }

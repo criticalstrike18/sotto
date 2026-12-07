@@ -141,6 +141,8 @@ fn test_all_click_paths() {
 
     let pill_left_clicks: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
     let pill_right_clicks: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let woke_while_all_hidden: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let idle_wake_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
 
     let tabs_c = Rc::clone(&tabs);
     let row_c = Rc::clone(&row_fired);
@@ -182,6 +184,8 @@ fn test_all_click_paths() {
 
     let pill_left_c = Rc::clone(&pill_left_clicks);
     let pill_right_c = Rc::clone(&pill_right_clicks);
+    let woke_c = Rc::clone(&woke_while_all_hidden);
+    let idle_wake_timer_c = Rc::clone(&idle_wake_timer);
 
     slint::spawn_local(async move {
         // Phase 1: isolated TabBar routes clicks to exact tab indices.
@@ -536,10 +540,39 @@ fn test_all_click_paths() {
         #[cfg(target_os = "windows")]
         assert_eq!(retarget_seen, vec![0, 1], "clicking primary then secondary Record must arm 0 then retarget to 1 without canceling");
 
-        slint::quit_event_loop().unwrap();
+        // Phase 11: Hiding all Slint windows (Studio + FloatingPillWindow) must NOT exit
+        // the event loop, and waking the pill brings it back directly in Listening (state 1).
+        pill.show().expect("FloatingPillWindow must show headless");
+        studio.hide().expect("Studio must hide cleanly");
+        pill.hide().expect("FloatingPillWindow must hide cleanly");
+        assert!(!studio.window().is_visible(), "Studio must be hidden");
+        assert!(!pill.window().is_visible(), "FloatingPillWindow must be hidden");
+
+        let wake_timer = slint::Timer::default();
+        let pill_wake = pill;
+        let studio_hold = studio;
+        let woke_timer_c = Rc::clone(&woke_c);
+        wake_timer.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::from_millis(25),
+            move || {
+                let _hold = &studio_hold;
+                assert!(
+                    !pill_wake.window().is_visible(),
+                    "pill must remain hidden until explicitly woken"
+                );
+                *woke_timer_c.borrow_mut() = true;
+                pill_wake.set_active_state(1);
+                pill_wake.show().expect("FloatingPillWindow must wake into Listening");
+                assert!(pill_wake.window().is_visible(), "woken pill must be visible");
+                assert_eq!(pill_wake.get_active_state(), 1, "woken pill must enter Listening state");
+                slint::quit_event_loop().unwrap();
+            },
+        );
+        *idle_wake_timer_c.borrow_mut() = Some(wake_timer);
     })
     .unwrap();
-    slint::run_event_loop().unwrap();
+    slint::run_event_loop_until_quit().unwrap();
 
     assert_eq!(*tabs.borrow(), vec![4, 1, 2, 3], "isolated TabBar clicks route 1, 2, 3");
     assert!(*row_fired.borrow(), "row click must fire clicked()");
@@ -615,4 +648,8 @@ fn test_all_click_paths() {
 
     assert_eq!(*pill_left_clicks.borrow(), 1, "FloatingPill left click must fire cycle_state");
     assert_eq!(*pill_right_clicks.borrow(), 1, "FloatingPill right click must fire toggle_suite");
+    assert!(
+        *woke_while_all_hidden.borrow(),
+        "Slint event loop must stay alive when all windows are hidden"
+    );
 }
