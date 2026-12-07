@@ -1,8 +1,11 @@
 // Copyright (c) 2026 Sotto
 // Pre-Warmed Groq HTTP/2 Client (Whisper-Large-v3-Turbo + Low Latency Routing)
 
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
+
+static LAST_GROQ_NET_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_GROQ_MODEL: &str = "whisper-large-v3-turbo";
 pub const DEFAULT_GROQ_LLM_MODEL: &str = "qwen/qwen3.8-27b";
@@ -189,6 +192,7 @@ impl GroqClient {
     /// Pre-warms the HTTP/2 and TLS socket connection to Groq in the background,
     /// so the first speech transcription incurs 0ms DNS and TLS handshake latency.
     pub fn prewarm(&self) {
+        super::mark_network_activity(&LAST_GROQ_NET_EPOCH_MS);
         let client = self.client;
         let api_key = self.key_pool.get_next_key();
 
@@ -209,6 +213,14 @@ impl GroqClient {
             handle.spawn(fut);
         } else if let Ok(rt) = super::shared_runtime() {
             rt.spawn(fut);
+        }
+    }
+
+    /// Pre-warms the Groq HTTP/2 connection only if `min_interval` has elapsed
+    /// since the last pre-warm or successful API call.
+    pub fn prewarm_if_stale(&self, min_interval: Duration) {
+        if !self.key_pool.is_empty() && super::claim_prewarm_slot(&LAST_GROQ_NET_EPOCH_MS, min_interval) {
+            self.prewarm();
         }
     }
 
@@ -307,6 +319,7 @@ impl GroqClient {
                         .map_err(|e| format!("Failed to parse Groq response JSON: {}", e))?;
 
                     self.key_pool.mark_success(&key);
+                    super::mark_network_activity(&LAST_GROQ_NET_EPOCH_MS);
 
                     let latency_ms = start.elapsed().as_millis();
                     println!(
@@ -418,6 +431,7 @@ impl GroqClient {
             .map(|c| c.message.content.trim().to_string())
             .unwrap_or_else(|| text.to_string());
 
+        super::mark_network_activity(&LAST_GROQ_NET_EPOCH_MS);
         Ok(content)
     }
 

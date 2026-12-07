@@ -330,6 +330,42 @@ impl Transcriber {
         self.gemini.clone().filter(|c| c.has_api_key())
     }
 
+    /// Speculatively warms the active cloud STT endpoint (and Smart-LLM endpoint
+    /// if enabled) when starting dictation after >= `min_interval` idle, so TLS
+    /// and HTTP/2 setup overlaps with user speech. No-op in offline Local mode
+    /// unless Smart-LLM post-processing is explicitly enabled.
+    pub fn prewarm_cloud_if_stale(&self, llm_provider: Option<&str>, min_interval: Duration) {
+        match self.active_provider.as_str() {
+            PROVIDER_GEMINI => {
+                if let Some(g) = self.gemini.as_ref() {
+                    g.prewarm_if_stale(min_interval);
+                }
+            }
+            PROVIDER_LOCAL => {}
+            _ => {
+                if let Some(g) = self.groq.as_ref() {
+                    g.prewarm_if_stale(min_interval);
+                }
+            }
+        }
+
+        if let Some(llm_prov) = llm_provider {
+            match normalize_provider(llm_prov) {
+                PROVIDER_GEMINI => {
+                    if let Some(g) = self.gemini.as_ref() {
+                        g.prewarm_if_stale(min_interval);
+                    }
+                }
+                PROVIDER_GROQ => {
+                    if let Some(g) = self.groq.as_ref() {
+                        g.prewarm_if_stale(min_interval);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn active_model(&self) -> &str {
         self.provider_model(&self.active_provider.clone())
     }

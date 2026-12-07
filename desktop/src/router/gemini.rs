@@ -3,10 +3,13 @@
 // Transcription uses inline WAV data; keys are stored in the SQLite provider
 // store (db::providers) and never committed to the repo.
 
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::groq::TranscriptionResult;
+
+static LAST_GEMINI_NET_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-transcribe";
 pub const DEFAULT_GEMINI_LLM_MODEL: &str = "gemini-3.5-flash-lite";
@@ -76,7 +79,7 @@ impl GeminiClient {
     pub fn with_keys(keys: Vec<String>) -> Result<Self, String> {
         let client = super::shared_http_client()?;
 
-        Ok(Self {
+        let instance = Self {
             client,
             key_pool: KeyPool::new(keys),
             model: DEFAULT_GEMINI_MODEL.to_string(),
@@ -85,7 +88,13 @@ impl GeminiClient {
             session_terms: Vec::new(),
             session_context_label: None,
             chat_endpoint_override: None,
-        })
+        };
+
+        if !instance.key_pool.is_empty() {
+            instance.prewarm();
+        }
+
+        Ok(instance)
     }
 
     /// Overrides the generateContent endpoint (used in tests to verify chat post-processing paths locally).
@@ -100,10 +109,15 @@ impl GeminiClient {
 
     pub fn set_key_pool(&mut self, pool: KeyPool) {
         self.key_pool = pool;
+        if !self.key_pool.is_empty() {
+            self.prewarm();
+        }
     }
 
     pub fn add_key(&self, key: &str) {
-        self.key_pool.add_key(key);
+        if self.key_pool.add_key(key) {
+            self.prewarm();
+        }
     }
 
     pub fn remove_key(&self, key: &str) {
@@ -116,6 +130,43 @@ impl GeminiClient {
 
     pub fn set_api_key(&mut self, key: String) {
         self.key_pool.set_keys(vec![key]);
+        if !self.key_pool.is_empty() {
+            self.prewarm();
+        }
+    }
+
+    /// Pre-warms the HTTP/2 and TLS socket connection to Gemini in the background,
+    /// so speech transcription and 1.5s-budget LLM polish avoid DNS/TLS/ALPN handshake latency.
+    pub fn prewarm(&self) {
+        super::mark_network_activity(&LAST_GEMINI_NET_EPOCH_MS);
+        let client = self.client;
+        let api_key = self.key_pool.get_next_key();
+
+        let fut = async move {
+            let mut req = client
+                .get(GEMINI_LIST_ENDPOINT)
+                .query(&[("pageSize", "1")])
+                .timeout(Duration::from_secs(15));
+            if let Some(ref k) = api_key {
+                req = req.header("x-goog-api-key", k.as_str());
+            }
+            let _ = req.send().await;
+            println!("[Gemini Client] HTTP/2 connection pre-warmed to generativelanguage.googleapis.com");
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else if let Ok(rt) = Self::runtime() {
+            rt.spawn(fut);
+        }
+    }
+
+    /// Pre-warms the Gemini HTTP/2 connection only if `min_interval` has elapsed
+    /// since the last pre-warm or successful API call.
+    pub fn prewarm_if_stale(&self, min_interval: Duration) {
+        if !self.key_pool.is_empty() && super::claim_prewarm_slot(&LAST_GEMINI_NET_EPOCH_MS, min_interval) {
+            self.prewarm();
+        }
     }
 
     pub fn set_model(&mut self, model: String) {
@@ -264,41 +315,28 @@ impl GeminiClient {
         let is_transcribe_model = self.model.to_lowercase().contains("transcribe");
         let merged_vocab =
             super::groq::merge_vocab_and_session(&self.vocabulary_terms, &self.session_terms);
-        let prompt_text = build_gemini_transcription_prompt_with_context(
+        let prompt_storage = if is_transcribe_model {
+            build_gemini_transcribe_model_hint(self.session_context_label.as_deref(), prompt)
+        } else {
+            Some(build_gemini_transcription_prompt_with_context(
+                &self.language,
+                &merged_vocab,
+                self.session_context_label.as_deref(),
+                prompt,
+            ))
+        };
+        let payload = build_transcribe_request(
+            &self.model,
             &self.language,
             &merged_vocab,
-            self.session_context_label.as_deref(),
-            prompt,
+            prompt_storage.as_deref(),
+            &audio_b64,
         );
-        let payload = if is_transcribe_model {
-            serde_json::json!({
-                "contents": [{
-                    "parts": [
-                        {"text": prompt_text},
-                        {"inlineData": {"mimeType": "audio/wav", "data": audio_b64}}
-                    ]
-                }],
-                "generationConfig": {
-                    "audioTranscriptionConfig": {"mode": "SMART"},
-                    "maxOutputTokens": 1024
-                }
-            })
-        } else {
-            serde_json::json!({
-                "contents": [{
-                    "parts": [
-                        {"text": prompt_text},
-                        {"inlineData": {"mimeType": "audio/wav", "data": audio_b64}}
-                    ]
-                }],
-                "generationConfig": {"temperature": 0.0, "maxOutputTokens": 1024}
-            })
-        };
 
         let max_attempts = std::cmp::max(1, self.key_pool.len());
         let mut last_err = String::new();
 
-        for _ in 0..max_attempts {
+        for attempt in 0..max_attempts {
             let key = match self.key_pool.get_next_key() {
                 Some(k) => k,
                 None => break,
@@ -332,7 +370,12 @@ impl GeminiClient {
                     }
                     if !status.is_success() {
                         let body = resp.text().await.unwrap_or_else(|_| "Unknown server error".to_string());
-                        return Err(format!("Gemini transcription error (HTTP {}): {}", status, truncate(&body, 300)));
+                        let err = format!("Gemini transcription error (HTTP {}): {}", status, truncate(&body, 300));
+                        if is_transient_http_status(status) && attempt + 1 < max_attempts {
+                            last_err = err;
+                            continue;
+                        }
+                        return Err(err);
                     }
 
                     let parsed: GeminiGenerateResponse = resp
@@ -341,6 +384,7 @@ impl GeminiClient {
                         .map_err(|e| format!("Failed to parse Gemini response JSON: {}", e))?;
 
                     self.key_pool.mark_success(&key);
+                    super::mark_network_activity(&LAST_GEMINI_NET_EPOCH_MS);
 
                     let text = extract_transcript(&parsed);
                     let latency_ms = start.elapsed().as_millis() as u64;
@@ -404,18 +448,7 @@ impl GeminiClient {
         let max_tokens = std::cmp::max(64, (word_count * 3 + 16) as u32);
         let framed_text = format!("<transcript>\n{}\n</transcript>", text);
 
-        let payload = serde_json::json!({
-            "systemInstruction": {
-                "parts": [{"text": system_prompt}]
-            },
-            "contents": [{
-                "parts": [{"text": framed_text}]
-            }],
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": max_tokens
-            }
-        });
+        let payload = build_rewrite_request(model, &system_prompt, &framed_text, max_tokens);
 
         let endpoint = self
             .chat_endpoint_override
@@ -448,6 +481,7 @@ impl GeminiClient {
                             .await
                             .map_err(|e| format!("Failed to parse Gemini LLM response JSON: {}", e))?;
                         self.key_pool.mark_success(&key);
+                        super::mark_network_activity(&LAST_GEMINI_NET_EPOCH_MS);
                         parsed = Some(body);
                         break;
                     }
@@ -512,6 +546,203 @@ impl GeminiClient {
     ) -> Result<TranscriptionResult, String> {
         let rt = Self::runtime()?;
         rt.block_on(self.transcribe_with_prompt(wav_bytes, prompt))
+    }
+}
+
+/// Typed REST request structs for `generateContent` so large base64 audio
+/// payloads serialize directly without allocating an intermediate `serde_json::Value` DOM.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiInlineData<'a> {
+    mime_type: &'static str,
+    data: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPart<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inline_data: Option<GeminiInlineData<'a>>,
+}
+
+#[derive(Serialize)]
+struct GeminiContentReq<'a> {
+    parts: Vec<GeminiPart<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioTranscriptionConfigReq<'a> {
+    mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language_codes: Option<Vec<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_vocabulary: Option<&'a [String]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThinkingConfigReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_level: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerationConfigReq<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_transcription_config: Option<AudioTranscriptionConfigReq<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<ThinkingConfigReq>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateContentReq<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_instruction: Option<GeminiContentReq<'a>>,
+    contents: Vec<GeminiContentReq<'a>>,
+    generation_config: GenerationConfigReq<'a>,
+}
+
+/// Selects the lowest-latency thinking config supported by the target Gemini model family.
+fn thinking_config_for_model(model: &str) -> Option<ThinkingConfigReq> {
+    let lower = model.trim().to_lowercase();
+    if lower.contains("transcribe") || lower.contains("2.0") {
+        return None;
+    }
+    if lower.contains("gemini-3") {
+        return Some(ThinkingConfigReq {
+            thinking_level: Some("MINIMAL"),
+            thinking_budget: None,
+        });
+    }
+    if lower.contains("gemini-2.5") {
+        return Some(ThinkingConfigReq {
+            thinking_level: None,
+            thinking_budget: Some(0),
+        });
+    }
+    None
+}
+
+fn build_gemini_transcribe_model_hint(
+    context_label: Option<&str>,
+    continuation: Option<&str>,
+) -> Option<String> {
+    let ctx = context_label.map(str::trim).filter(|s| !s.is_empty());
+    let tail = continuation.map(str::trim).filter(|s| !s.is_empty());
+    match (ctx, tail) {
+        (None, None) => None,
+        (Some(c), None) => Some(format!(
+            "Active window context (use ONLY to disambiguate homophones or acronyms; never invent words from it): {}.",
+            c
+        )),
+        (None, Some(t)) => Some(format!(
+            "This audio continues a longer recording. The previous segment ended with: \"{}\". Continue naturally without repeating it.",
+            t
+        )),
+        (Some(c), Some(t)) => Some(format!(
+            "Active window context (disambiguate only): {}.\nThis audio continues a longer recording. The previous segment ended with: \"{}\". Continue naturally without repeating it.",
+            c, t
+        )),
+    }
+}
+
+fn build_transcribe_request<'a>(
+    model: &str,
+    language: &'a str,
+    merged_vocab: &'a [String],
+    prompt_text: Option<&'a str>,
+    audio_b64: &'a str,
+) -> GenerateContentReq<'a> {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(text) = prompt_text.filter(|t| !t.trim().is_empty()) {
+        parts.push(GeminiPart {
+            text: Some(text),
+            inline_data: None,
+        });
+    }
+    parts.push(GeminiPart {
+        text: None,
+        inline_data: Some(GeminiInlineData {
+            mime_type: "audio/wav",
+            data: audio_b64,
+        }),
+    });
+
+    let is_transcribe_model = model.to_lowercase().contains("transcribe");
+    let generation_config = if is_transcribe_model {
+        let lang = language.trim();
+        let language_codes = if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+            Some(vec![lang])
+        } else {
+            None
+        };
+        let custom_vocabulary = if merged_vocab.is_empty() {
+            None
+        } else {
+            Some(merged_vocab)
+        };
+        GenerationConfigReq {
+            temperature: None,
+            max_output_tokens: Some(1024),
+            audio_transcription_config: Some(AudioTranscriptionConfigReq {
+                mode: "SMART",
+                language_codes,
+                custom_vocabulary,
+            }),
+            thinking_config: None,
+        }
+    } else {
+        GenerationConfigReq {
+            temperature: Some(0.0),
+            max_output_tokens: Some(1024),
+            audio_transcription_config: None,
+            thinking_config: thinking_config_for_model(model),
+        }
+    };
+
+    GenerateContentReq {
+        system_instruction: None,
+        contents: vec![GeminiContentReq { parts }],
+        generation_config,
+    }
+}
+
+fn build_rewrite_request<'a>(
+    model: &str,
+    system_prompt: &'a str,
+    framed_text: &'a str,
+    max_tokens: u32,
+) -> GenerateContentReq<'a> {
+    GenerateContentReq {
+        system_instruction: Some(GeminiContentReq {
+            parts: vec![GeminiPart {
+                text: Some(system_prompt),
+                inline_data: None,
+            }],
+        }),
+        contents: vec![GeminiContentReq {
+            parts: vec![GeminiPart {
+                text: Some(framed_text),
+                inline_data: None,
+            }],
+        }],
+        generation_config: GenerationConfigReq {
+            temperature: Some(0.0),
+            max_output_tokens: Some(max_tokens),
+            audio_transcription_config: None,
+            thinking_config: thinking_config_for_model(model),
+        },
     }
 }
 
@@ -683,5 +914,93 @@ mod tests {
         assert!(biased.contains("ONLY transcribe a term if actually spoken"));
         assert!(biased.contains("Taskmgr (\"Task Manager\")"));
         assert!(biased.contains("previous segment tail"));
+    }
+
+    #[test]
+    fn thinking_config_matches_gemini_model_generations() {
+        assert_eq!(
+            thinking_config_for_model("gemini-3.5-flash-lite"),
+            Some(ThinkingConfigReq {
+                thinking_level: Some("MINIMAL"),
+                thinking_budget: None,
+            })
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-2.5-flash"),
+            Some(ThinkingConfigReq {
+                thinking_level: None,
+                thinking_budget: Some(0),
+            })
+        );
+        assert_eq!(thinking_config_for_model("gemini-2.0-flash"), None);
+        assert_eq!(thinking_config_for_model("gemini-3.5-transcribe"), None);
+    }
+
+    #[test]
+    fn transcribe_request_uses_native_audio_transcription_config_for_transcribe_model() {
+        let vocab = vec!["Sotto".to_string(), "TensorRT".to_string()];
+        let req = build_transcribe_request(
+            "gemini-3.5-transcribe",
+            "en",
+            &vocab,
+            None,
+            "AAAA",
+        );
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["contents"][0]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(json["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/wav");
+        assert_eq!(json["generationConfig"]["audioTranscriptionConfig"]["mode"], "SMART");
+        assert_eq!(
+            json["generationConfig"]["audioTranscriptionConfig"]["languageCodes"],
+            serde_json::json!(["en"])
+        );
+        assert_eq!(
+            json["generationConfig"]["audioTranscriptionConfig"]["customVocabulary"],
+            serde_json::json!(["Sotto", "TensorRT"])
+        );
+        assert!(json["generationConfig"]["thinkingConfig"].is_null());
+
+        // Auto language omits languageCodes so Gemini auto-detects + code-switches.
+        let auto_req = build_transcribe_request(
+            "gemini-3.5-transcribe",
+            "auto",
+            &[],
+            Some("Context hint"),
+            "BBBB",
+        );
+        let auto_json = serde_json::to_value(&auto_req).unwrap();
+        assert_eq!(auto_json["contents"][0]["parts"].as_array().unwrap().len(), 2);
+        assert!(auto_json["generationConfig"]["audioTranscriptionConfig"]["languageCodes"].is_null());
+        assert!(auto_json["generationConfig"]["audioTranscriptionConfig"]["customVocabulary"].is_null());
+    }
+
+    #[test]
+    fn general_flash_transcribe_and_rewrite_apply_minimal_thinking_config() {
+        let flash_req = build_transcribe_request(
+            "gemini-2.5-flash",
+            "en",
+            &[],
+            Some("Transcribe audio"),
+            "CCCC",
+        );
+        let flash_json = serde_json::to_value(&flash_req).unwrap();
+        assert!(flash_json["generationConfig"]["audioTranscriptionConfig"].is_null());
+        assert_eq!(flash_json["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+
+        let rewrite_req = build_rewrite_request(
+            "gemini-3.5-flash-lite",
+            "System prompt",
+            "<transcript>\nhello\n</transcript>",
+            64,
+        );
+        let rewrite_json = serde_json::to_value(&rewrite_req).unwrap();
+        assert_eq!(
+            rewrite_json["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MINIMAL"
+        );
+        assert_eq!(
+            rewrite_json["systemInstruction"]["parts"][0]["text"],
+            "System prompt"
+        );
     }
 }

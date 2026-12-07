@@ -5694,6 +5694,25 @@ fn spawn_audio_ctrl_worker(
                                 })
                             });
                         if let Some(transcriber_snapshot) = transcriber_snapshot {
+                            let llm_prewarm_provider = GLOBAL_POST_PROCESSOR
+                                .lock()
+                                .ok()
+                                .and_then(|guard| {
+                                    guard.as_ref().and_then(|pp| {
+                                        let opts = pp.get_options();
+                                        if opts.llm_enabled
+                                            || opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
+                                        {
+                                            Some(opts.llm_provider)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                            transcriber_snapshot.prewarm_cloud_if_stale(
+                                llm_prewarm_provider.as_deref(),
+                                Duration::from_secs(30),
+                            );
                             if let Some(stale) = active_session.take() {
                                 stale.cancel();
                             }
