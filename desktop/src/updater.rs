@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -140,6 +140,12 @@ pub struct OtaTarget {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(default)]
+    pub archive_url: Option<String>,
+    #[serde(default)]
+    pub archive_sha256: Option<String>,
+    #[serde(default)]
+    pub archive_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -384,8 +390,15 @@ pub async fn check_for_updates(
         .cloned()
         .ok_or_else(|| format!("Release manifest lacks binary for '{}'", platform_key))?;
 
-    validate_release_url(&target.url, manifest_url_override.is_some())?;
+    let allow_loopback = manifest_url_override.is_some();
+    validate_release_url(&target.url, allow_loopback)?;
     let _ = validate_sha256_hex(&target.sha256)?;
+    if let Some(ref arch_url) = target.archive_url {
+        validate_release_url(arch_url, allow_loopback)?;
+    }
+    if let Some(ref arch_sha) = target.archive_sha256 {
+        let _ = validate_sha256_hex(arch_sha)?;
+    }
 
     Ok(UpdateCheckOutcome::Available(AvailableUpdate {
         channel: local.channel,
@@ -420,6 +433,14 @@ pub fn staged_new_path_for(target_exe: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("sotto");
     target_exe.with_file_name(format!("{}.new", name))
+}
+
+pub fn staged_archive_path_for(target_exe: &Path) -> PathBuf {
+    let name = target_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sotto");
+    target_exe.with_file_name(format!("{}.new.zip", name))
 }
 
 pub fn backup_old_path_for(target_exe: &Path) -> PathBuf {
@@ -488,35 +509,29 @@ where
     download_and_stage_for_exe(&current_exe, update, false, on_progress).await
 }
 
-pub async fn download_and_stage_for_exe<F>(
-    target_exe: &Path,
-    update: &AvailableUpdate,
-    allow_loopback: bool,
-    mut on_progress: F,
-) -> Result<StagedUpdate, String>
+/// Streams `url` to `dest_path` with retries, byte-size bounds, optional executable
+/// magic validation, and SHA-256 verification. Cleans up partial files on failure.
+async fn stream_url_to_file<F>(
+    client: &reqwest::Client,
+    url: &str,
+    expected_size: u64,
+    expected_sha: &str,
+    dest_path: &Path,
+    require_exe_magic: bool,
+    on_progress: &mut F,
+) -> Result<(), String>
 where
     F: FnMut(u64, u64),
 {
-    validate_release_url(&update.target.url, allow_loopback)?;
-    let expected_sha = validate_sha256_hex(&update.target.sha256)?;
-    let exe_dir = target_exe
-        .parent()
-        .ok_or_else(|| "Target executable path has no parent directory".to_string())?;
-    check_install_dir_writable(exe_dir)?;
-
-    let staged_path = staged_new_path_for(target_exe);
-    let _ = fs::remove_file(&staged_path);
-    let client = shared_http_client()?;
-
     let mut last_err = String::new();
     for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
-        let _ = fs::remove_file(&staged_path);
-        let mut staged_guard = StagedFileGuard::new(staged_path.clone());
+        let _ = fs::remove_file(dest_path);
+        let mut staged_guard = StagedFileGuard::new(dest_path.to_path_buf());
 
         let resp = match tokio::time::timeout(
             DOWNLOAD_CONNECT_TIMEOUT,
             client
-                .get(&update.target.url)
+                .get(url)
                 .header("User-Agent", "Sotto-Updater")
                 .header("Cache-Control", "no-cache")
                 .send(),
@@ -556,13 +571,10 @@ where
             return Err(msg);
         }
 
-        let expected_total = update
-            .target
-            .size
-            .max(resp.content_length().unwrap_or(0));
+        let expected_total = expected_size.max(resp.content_length().unwrap_or(0));
 
-        let mut file = File::create(&staged_path)
-            .map_err(|e| format!("Failed creating staged binary {:?}: {}", staged_path, e))?;
+        let mut file = File::create(dest_path)
+            .map_err(|e| format!("Failed creating staged file {:?}: {}", dest_path, e))?;
         let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
         let mut header_buf = [0u8; 8];
@@ -574,10 +586,10 @@ where
             match tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
                     downloaded = downloaded.saturating_add(chunk.len() as u64);
-                    if update.target.size > 0 && downloaded > update.target.size {
+                    if expected_size > 0 && downloaded > expected_size {
                         return Err(format!(
                             "Update size mismatch: stream exceeded expected {} bytes",
-                            update.target.size
+                            expected_size
                         ));
                     }
                     if header_len < header_buf.len() {
@@ -616,14 +628,14 @@ where
             return Err(last_err);
         }
 
-        if downloaded == 0 || (update.target.size > 0 && downloaded != update.target.size) {
+        if downloaded == 0 || (expected_size > 0 && downloaded != expected_size) {
             return Err(format!(
                 "Update size mismatch: got {} bytes, expected {} bytes",
-                downloaded, update.target.size
+                downloaded, expected_size
             ));
         }
 
-        if !validate_executable_magic(&header_buf[..header_len]) {
+        if require_exe_magic && !validate_executable_magic(&header_buf[..header_len]) {
             return Err("Downloaded file is not a valid executable binary".to_string());
         }
 
@@ -636,29 +648,205 @@ where
             ));
         }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o755);
-            fs::set_permissions(&staged_path, perms)
-                .map_err(|e| format!("Failed marking update executable: {}", e))?;
-        }
-
         staged_guard.disarm();
-        return Ok(StagedUpdate {
-            version: update.version.clone(),
-            build_number: update.build_number,
-            git_sha: update.git_sha.clone(),
-            notes: update.notes.clone(),
-            staged_path,
-            target_exe: target_exe.to_path_buf(),
-        });
+        return Ok(());
     }
 
     Err(if last_err.is_empty() {
         "Failed downloading update".to_string()
     } else {
         last_err
+    })
+}
+
+/// Extracts the single executable binary from `archive_path` into `dest_exe_path`,
+/// enforcing uncompressed byte bounds, OS magic bytes, and final SHA-256 verification.
+fn extract_binary_from_zip(
+    archive_path: &Path,
+    dest_exe_path: &Path,
+    expected_size: u64,
+    expected_sha: &str,
+) -> Result<(), String> {
+    let _ = fs::remove_file(dest_exe_path);
+    let mut out_guard = StagedFileGuard::new(dest_exe_path.to_path_buf());
+
+    let archive_file = File::open(archive_path)
+        .map_err(|e| format!("Failed opening staged zip archive {:?}: {}", archive_path, e))?;
+    let mut archive = zip::ZipArchive::new(archive_file)
+        .map_err(|e| format!("Invalid OTA zip archive: {}", e))?;
+
+    let mut file_index: Option<usize> = None;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed reading zip entry {}: {}", i, e))?;
+        if entry.is_file() {
+            file_index = Some(i);
+            break;
+        }
+    }
+    let idx = file_index.ok_or_else(|| "OTA zip archive contains no executable entry".to_string())?;
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| format!("Failed opening zip executable entry: {}", e))?;
+
+    if expected_size > 0 && entry.size() != expected_size {
+        return Err(format!(
+            "Extracted binary size header mismatch: {} != {}",
+            entry.size(),
+            expected_size
+        ));
+    }
+
+    let mut out_file = File::create(dest_exe_path)
+        .map_err(|e| format!("Failed creating extracted binary {:?}: {}", dest_exe_path, e))?;
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    let mut header_buf = [0u8; 8];
+    let mut header_len = 0usize;
+    let mut buf = [0u8; 64 * 1024];
+
+    loop {
+        let n = entry
+            .read(&mut buf)
+            .map_err(|e| format!("Failed decompressing OTA binary: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        written = written.saturating_add(n as u64);
+        if expected_size > 0 && written > expected_size {
+            return Err(format!(
+                "Decompressed binary exceeded expected {} bytes",
+                expected_size
+            ));
+        }
+        if header_len < header_buf.len() {
+            let take = (header_buf.len() - header_len).min(n);
+            header_buf[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+        }
+        out_file
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Disk write error extracting OTA binary: {}", e))?;
+        hasher.update(&buf[..n]);
+    }
+
+    let _ = out_file.sync_all();
+    drop(out_file);
+
+    if written == 0 || (expected_size > 0 && written != expected_size) {
+        return Err(format!(
+            "Extracted binary size mismatch: got {} bytes, expected {} bytes",
+            written, expected_size
+        ));
+    }
+    if !validate_executable_magic(&header_buf[..header_len]) {
+        return Err("Extracted archive entry is not a valid executable binary".to_string());
+    }
+
+    let actual_sha = to_lower_hex(hasher.finalize().as_ref());
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "Extracted binary SHA-256 mismatch: got {}, expected {}",
+            actual_sha, expected_sha
+        ));
+    }
+
+    out_guard.disarm();
+    Ok(())
+}
+
+pub async fn download_and_stage_for_exe<F>(
+    target_exe: &Path,
+    update: &AvailableUpdate,
+    allow_loopback: bool,
+    mut on_progress: F,
+) -> Result<StagedUpdate, String>
+where
+    F: FnMut(u64, u64),
+{
+    validate_release_url(&update.target.url, allow_loopback)?;
+    let expected_sha = validate_sha256_hex(&update.target.sha256)?;
+    let exe_dir = target_exe
+        .parent()
+        .ok_or_else(|| "Target executable path has no parent directory".to_string())?;
+    check_install_dir_writable(exe_dir)?;
+
+    let staged_path = staged_new_path_for(target_exe);
+    let archive_path = staged_archive_path_for(target_exe);
+    let _ = fs::remove_file(&staged_path);
+    let _ = fs::remove_file(&archive_path);
+    let client = shared_http_client()?;
+
+    let mut staged_from_archive = false;
+    if let (Some(ref arch_url), Some(ref arch_sha_raw)) =
+        (&update.target.archive_url, &update.target.archive_sha256)
+    {
+        if validate_release_url(arch_url, allow_loopback).is_ok() {
+            if let Ok(arch_sha) = validate_sha256_hex(arch_sha_raw) {
+                let arch_size = update.target.archive_size.unwrap_or(0);
+                let arch_res = match stream_url_to_file(
+                    client,
+                    arch_url,
+                    arch_size,
+                    &arch_sha,
+                    &archive_path,
+                    false,
+                    &mut on_progress,
+                )
+                .await
+                {
+                    Ok(()) => extract_binary_from_zip(
+                        &archive_path,
+                        &staged_path,
+                        update.target.size,
+                        &expected_sha,
+                    ),
+                    Err(e) => Err(e),
+                };
+                let _ = fs::remove_file(&archive_path);
+                match arch_res {
+                    Ok(()) => staged_from_archive = true,
+                    Err(e) => {
+                        eprintln!(
+                            "[Updater Notice] Compressed archive path failed ({}); falling back to direct binary download...",
+                            e
+                        );
+                        let _ = fs::remove_file(&staged_path);
+                    }
+                }
+            }
+        }
+    }
+
+    if !staged_from_archive {
+        stream_url_to_file(
+            client,
+            &update.target.url,
+            update.target.size,
+            &expected_sha,
+            &staged_path,
+            true,
+            &mut on_progress,
+        )
+        .await?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&staged_path, perms)
+            .map_err(|e| format!("Failed marking update executable: {}", e))?;
+    }
+
+    Ok(StagedUpdate {
+        version: update.version.clone(),
+        build_number: update.build_number,
+        git_sha: update.git_sha.clone(),
+        notes: update.notes.clone(),
+        staged_path,
+        target_exe: target_exe.to_path_buf(),
     })
 }
 
@@ -810,6 +998,10 @@ pub fn cleanup_stale_update_files_near(exe_path: &Path) {
     let staged = staged_new_path_for(exe_path);
     if staged.exists() {
         let _ = fs::remove_file(&staged);
+    }
+    let staged_zip = staged_archive_path_for(exe_path);
+    if staged_zip.exists() {
+        let _ = fs::remove_file(&staged_zip);
     }
 }
 
@@ -1007,6 +1199,9 @@ mod tests {
                 url: "https://github.com/criticalstrike18/sotto/releases/download/staging-latest/sotto-windows-staging.exe".to_string(),
                 sha256: "a".repeat(64),
                 size: 2,
+                archive_url: None,
+                archive_sha256: None,
+                archive_size: None,
             },
         };
         assert!(staged.matches_available(&same_avail));
@@ -1069,6 +1264,9 @@ mod tests {
                 url: format!("http://{}/sotto.exe", addr),
                 sha256: "0".repeat(64),
                 size: 8,
+                archive_url: None,
+                archive_sha256: None,
+                archive_size: None,
             },
         };
 
@@ -1217,6 +1415,124 @@ mod tests {
         cleanup_stale_update_files_near(&target_exe);
         assert!(!backup_old_path_for(&target_exe).exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compressed_zip_archive_download_extract_verify_and_fallback_roundtrip() {
+        use std::io::{Cursor, Read, Write};
+        use std::net::TcpListener;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sotto_ota_zip_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target_exe = dir.join("sotto-windows.exe");
+        #[cfg(target_os = "windows")]
+        let old_bytes = b"MZ_OLD_V1".to_vec();
+        #[cfg(not(target_os = "windows"))]
+        let old_bytes = b"\x7FELF_OLD_V1".to_vec();
+        fs::write(&target_exe, &old_bytes).unwrap();
+
+        #[cfg(target_os = "windows")]
+        let mut new_bytes = b"MZ".to_vec();
+        #[cfg(target_os = "linux")]
+        let mut new_bytes = b"\x7FELF".to_vec();
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let mut new_bytes = b"\xCF\xFA\xED\xFE".to_vec();
+        new_bytes.extend_from_slice(&b"_COMPRESSED_PAYLOAD_BLOCK_".repeat(512));
+
+        let exe_sha = to_lower_hex(Sha256::digest(&new_bytes).as_ref());
+
+        // Build zip archive in memory
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("sotto-windows-staging.exe", opts).unwrap();
+            zw.write_all(&new_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(zip_buf.len() < new_bytes.len(), "zip archive should compress repetitive binary");
+        let zip_sha = to_lower_hex(Sha256::digest(&zip_buf).as_ref());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let zip_srv = zip_buf.clone();
+        let zip_sha_srv = zip_sha.clone();
+        let exe_sha_srv = exe_sha.clone();
+        let exe_len = new_bytes.len() as u64;
+
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                if idx == 0 {
+                    let body = serde_json::json!({
+                        "channel": "staging",
+                        "version": "0.1.3-staging.201",
+                        "base_version": "0.1.3",
+                        "build_number": 201,
+                        "git_sha": "cafe123",
+                        "published_at": "2026-12-03T18:00:00Z",
+                        "telemetry_enabled": true,
+                        "notes": "- Compressed OTA",
+                        "targets": {
+                            current_platform_target_key(): {
+                                "url": format!("http://{}/bin/raw.exe", addr),
+                                "sha256": exe_sha_srv,
+                                "size": exe_len,
+                                "archive_url": format!("http://{}/bin/raw.exe.zip", addr),
+                                "archive_sha256": zip_sha_srv,
+                                "archive_size": zip_srv.len() as u64
+                            }
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        zip_srv.len()
+                    );
+                    stream.write_all(hdr.as_bytes()).unwrap();
+                    stream.write_all(&zip_srv).unwrap();
+                }
+            }
+        });
+
+        let local = meta(UpdateChannel::Staging, "0.1.3", 199, "aaaa111");
+        let manifest_url = format!("http://{}/staging-manifest.json", addr);
+        let rt = crate::router::shared_runtime().unwrap();
+
+        let outcome = rt
+            .block_on(check_for_updates(&local, Some(&manifest_url)))
+            .expect("manifest check succeeds");
+        let UpdateCheckOutcome::Available(avail) = outcome else {
+            panic!("expected Available update");
+        };
+
+        let staged = rt
+            .block_on(download_and_stage_for_exe(&target_exe, &avail, true, |_, _| {}))
+            .expect("compressed archive download + extract succeeds");
+        server.join().unwrap();
+
+        assert!(!staged_archive_path_for(&target_exe).exists(), ".new.zip must be cleaned up");
+        swap_staged_binary(&staged).expect("atomic swap succeeds");
+        assert_eq!(fs::read(&target_exe).unwrap(), new_bytes);
+
+        cleanup_stale_update_files_near(&target_exe);
         let _ = fs::remove_dir_all(&dir);
     }
 }
