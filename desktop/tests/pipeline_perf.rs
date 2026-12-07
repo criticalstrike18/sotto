@@ -680,3 +680,96 @@ fn perf_09_end_to_end_offline_pipeline_budget() {
     assert!(!cleaned.is_empty());
     let _ = direct_type;
 }
+
+#[test]
+fn perf_10_lazy_observer_and_no_baseline_diff_budget() {
+    use sotto_desktop::cleaner::locate_and_extract_post_paste_diff;
+    use sotto_desktop::inject::{
+        is_observer_hook_armed, paste_chord_for_class, run_lazy_edit_observer_loop, LazyReadResult,
+        LazyWatchTiming, ObserverCounters, PasteChord, PostPasteWatchOutcome,
+    };
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    let (_, chord_hits) = measure_step(
+        "10a_paste_chord_and_hook_gate_x1000",
+        25.0,
+        |&(cnt, hits): &(usize, usize), ms| format!("ops={cnt}, term_hits={hits}, {ms:.2}ms"),
+        || {
+            let mut hits = 0usize;
+            for _ in 0..250 {
+                for cls in [
+                    Some("Chrome_WidgetWin_1"),
+                    Some("Chrome_RenderWidgetHostHWND"),
+                    Some("CASCADIA_HOSTING_WINDOW_CLASS"),
+                    Some("Edit"),
+                ] {
+                    if black_box(paste_chord_for_class(cls)) == PasteChord::CtrlShiftV {
+                        hits += 1;
+                    }
+                    let _ = black_box(is_observer_hook_armed());
+                }
+            }
+            (1000, hits)
+        },
+    );
+    assert_eq!(chord_hits, 250);
+
+    let timing = LazyWatchTiming {
+        wait_slice: Duration::from_secs(3),
+        idle_window: Duration::from_secs(12),
+        edit_debounce: Duration::from_millis(750),
+        max_duration: Duration::from_secs(30),
+    };
+    let uia_reads = measure_step(
+        "10b_lazy_observer_unedited_x200",
+        25.0,
+        |&reads: &usize, ms| format!("uia_reads={reads}, {ms:.2}ms"),
+        || {
+            let reads = Cell::new(0usize);
+            for _ in 0..200 {
+                let c = Cell::new(0usize);
+                let (outcome, _, _, q, _) = run_lazy_edit_observer_loop(
+                    "Deploy Sotto staging build.",
+                    timing,
+                    || {
+                        let n = c.get();
+                        c.set(n + 1);
+                        n == 0
+                    },
+                    || true,
+                    || ObserverCounters { edit_seq: 1, submit_seq: 1, supersede_seq: 1 },
+                    |_, d| d,
+                    || {
+                        reads.set(reads.get() + 1);
+                        LazyReadResult::Empty
+                    },
+                    |_, _| {},
+                );
+                assert_eq!(outcome, PostPasteWatchOutcome::SupersededNoEdit);
+                assert_eq!(q, 0);
+            }
+            reads.get()
+        },
+    );
+    assert_eq!(uia_reads, 0);
+
+    let cands = measure_step(
+        "10c_no_baseline_boundary_diff_x100",
+        50.0,
+        |&cnt: &usize, ms| format!("candidates={cnt}, {ms:.2}ms"),
+        || {
+            let mut total = 0usize;
+            for _ in 0..100 {
+                total += black_box(locate_and_extract_post_paste_diff(
+                    "Sato runs in staging with cube control.",
+                    None,
+                    "Earlier note. Sotto runs in staging with kubectl. Later note.",
+                ))
+                .len();
+            }
+            total
+        },
+    );
+    assert_eq!(cands, 200);
+}

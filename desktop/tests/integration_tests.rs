@@ -1399,3 +1399,159 @@ fn test_auto_learn_auto_add_mode_promotes_directly_and_respects_removal_and_guar
     );
     assert_eq!(app_logic::add_dictionary_entry(&mut cfg, "", "Sotto", false), Ok(true));
 }
+
+#[test]
+fn test_lazy_observer_continuous_dictation_zero_reads_and_no_baseline_edit_loop() {
+    use sotto_desktop::{
+        app_logic,
+        config::AppConfig,
+        inject::{
+            inject_text_with_host, paste_chord_for_class, run_lazy_edit_observer_loop,
+            ClipboardBackup, InjectHost, LazyReadResult, LazyWatchTiming, ObserverCounters,
+            PasteChord, PostPasteWatchOutcome, SavedClipboardFormat,
+        },
+    };
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    // 1. Multi-format image+text clipboard routes via atomic PasteChord without falling back to typing.
+    struct TestHost {
+        ops: RefCell<Vec<PasteChord>>,
+        restored: RefCell<Option<ClipboardBackup>>,
+    }
+    impl InjectHost for TestHost {
+        fn snapshot_clipboard(&self) -> Result<ClipboardBackup, String> {
+            Ok(ClipboardBackup::Formats(vec![
+                SavedClipboardFormat {
+                    format_id: 8,
+                    format_name: None,
+                    data: vec![1, 2, 3, 4],
+                },
+                SavedClipboardFormat {
+                    format_id: 0xC123,
+                    format_name: Some("PNG".to_string()),
+                    data: vec![137, 80, 78, 71],
+                },
+            ]))
+        }
+        fn write_clipboard_text_with_exclusions(&self, _text: &str) -> Result<u32, String> {
+            Ok(42)
+        }
+        fn clipboard_sequence(&self) -> u32 {
+            42
+        }
+        fn restore_clipboard_if_unchanged(
+            &self,
+            _expected_seq: u32,
+            _payload: &str,
+            backup: &ClipboardBackup,
+        ) {
+            *self.restored.borrow_mut() = Some(backup.clone());
+        }
+        fn paste_chord_for_target(&self) -> PasteChord {
+            paste_chord_for_class(Some("Chrome_WidgetWin_1"))
+        }
+        fn send_paste(&self, chord: PasteChord) -> Result<(), String> {
+            self.ops.borrow_mut().push(chord);
+            Ok(())
+        }
+        fn type_text(&self, text: &str) -> Result<(), String> {
+            panic!("multi-format clipboard must paste atomically, never type-fallback: {text}");
+        }
+        fn settle_clipboard(&self) {}
+        fn schedule_restore(&self, expected_seq: u32, payload: String, backup: ClipboardBackup) {
+            self.restore_clipboard_if_unchanged(expected_seq, &payload, &backup);
+        }
+    }
+
+    let host = TestHost {
+        ops: RefCell::new(Vec::new()),
+        restored: RefCell::new(None),
+    };
+    inject_text_with_host("Open Chrome tab.", &host, true).unwrap();
+    assert_eq!(host.ops.borrow().as_slice(), &[PasteChord::CtrlV]);
+    assert!(host.restored.borrow().is_some());
+
+    // 2. Continuous back-to-back dictations with zero edits: 0 UIA reads across 10 takes.
+    let timing = LazyWatchTiming {
+        wait_slice: Duration::from_millis(250),
+        idle_window: Duration::from_secs(12),
+        edit_debounce: Duration::from_millis(750),
+        max_duration: Duration::from_secs(30),
+    };
+    let total_reads = Cell::new(0usize);
+    for _ in 0..10 {
+        let checks = Cell::new(0usize);
+        let (outcome, _, _, reads, _) = run_lazy_edit_observer_loop(
+            "Ship staging build.",
+            timing,
+            || {
+                let c = checks.get();
+                checks.set(c + 1);
+                c == 0
+            },
+            || true,
+            || ObserverCounters { edit_seq: 1, submit_seq: 1, supersede_seq: 1 },
+            |_, d| d,
+            || {
+                total_reads.set(total_reads.get() + 1);
+                LazyReadResult::Text("unreachable".to_string())
+            },
+            |_, _| panic!("unedited continuous take must not emit edits"),
+        );
+        assert_eq!(outcome, PostPasteWatchOutcome::SupersededNoEdit);
+        assert_eq!(reads, 0);
+    }
+    assert_eq!(total_reads.get(), 0);
+
+    // 3. Edited take inside existing browser draft (`control_before = None`):
+    //    only 1 batched read after debounce, isolates boundary edits cleanly, and learns into runtime.
+    let step = Cell::new(0usize);
+    let captured_edit = RefCell::new(None);
+    let (outcome, _, _, reads, _) = run_lazy_edit_observer_loop(
+        "Sato runs in staging with cube control.",
+        timing,
+        || true,
+        || true,
+        || {
+            let s = step.get();
+            step.set(s + 1);
+            match s {
+                0 => ObserverCounters { edit_seq: 1, submit_seq: 1, supersede_seq: 1 },
+                1 => ObserverCounters { edit_seq: 2, submit_seq: 1, supersede_seq: 1 }, // edit started
+                2..=4 => ObserverCounters { edit_seq: 2, submit_seq: 1, supersede_seq: 1 }, // debounce settles
+                _ => ObserverCounters { edit_seq: 2, submit_seq: 2, supersede_seq: 1 }, // user presses Enter later
+            }
+        },
+        |_, d| d,
+        || {
+            LazyReadResult::Text(
+                "Earlier note. Sotto runs in staging with kubectl. Later note.".to_string(),
+            )
+        },
+        |base, edited| *captured_edit.borrow_mut() = Some((base, edited)),
+    );
+    assert_eq!(outcome, PostPasteWatchOutcome::FlushedOnSubmitAfterEdit);
+    assert_eq!(reads, 1);
+    let (base_opt, after_text) = captured_edit.into_inner().expect("captured edit");
+    assert_eq!(base_opt, None);
+
+    let mut cfg = AppConfig::default();
+    cfg.auto_learn_auto_add = true;
+    let added = app_logic::record_correction_diff(
+        &mut cfg,
+        "Sato runs in staging with cube control.",
+        None,
+        &after_text,
+        "chrome.exe",
+        1_700_000_300_000,
+    );
+    assert_eq!(added, 2);
+    let learned_targets: Vec<&str> = cfg.custom_dictionary.iter().map(|d| d.to.as_str()).collect();
+    assert!(learned_targets.contains(&"Sotto"), "got {learned_targets:?}");
+    assert!(learned_targets.contains(&"kubectl"), "got {learned_targets:?}");
+    assert!(
+        !learned_targets.iter().any(|t| t.contains("Earlier") || t.contains("Later")),
+        "surrounding draft prose must never contaminate boundary learning: {learned_targets:?}"
+    );
+}

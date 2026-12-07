@@ -458,6 +458,9 @@ pub fn current_mod_mask() -> u32 { 0 }
 pub fn mouse_hook_status() -> i32 { 0 }
 
 #[cfg(not(target_os = "windows"))]
+pub fn keyboard_hook_status() -> i32 { 0 }
+
+#[cfg(not(target_os = "windows"))]
 pub fn is_key_down(_vk: u16) -> bool {
     false
 }

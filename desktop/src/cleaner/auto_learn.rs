@@ -299,9 +299,75 @@ fn lcs_word_anchors(orig: &[&str], edit: &[&str]) -> Vec<(usize, usize)> {
     anchors
 }
 
+fn push_unique_candidate(out: &mut Vec<CorrectionCandidate>, cand: CorrectionCandidate) {
+    if !out.iter().any(|existing: &CorrectionCandidate| {
+        existing.kind == cand.kind
+            && existing.from.eq_ignore_ascii_case(&cand.from)
+            && existing.to.eq_ignore_ascii_case(&cand.to)
+    }) {
+        out.push(cand);
+    }
+}
+
+/// Searches outer-boundary slices when `control_before` was unavailable and extra
+/// pre-existing document tokens surround the pasted span.
+fn classify_isolated_outer_boundary(
+    from_slice: &[&str],
+    to_slice: &[&str],
+    leading_edge: bool,
+) -> Vec<CorrectionCandidate> {
+    let max_span = to_slice.len().min(3);
+    for span_len in 1..=max_span {
+        let cand_to = if leading_edge {
+            &to_slice[to_slice.len() - span_len..]
+        } else {
+            &to_slice[..span_len]
+        };
+        if from_slice.len() == cand_to.len()
+            && from_slice.len() > 1
+            && from_slice.iter().zip(cand_to.iter()).all(|(f, t)| {
+                f != t && (vocab_target_would_match(f, t) || tokens_phonetically_close(f, t))
+            })
+        {
+            let mut split_cands = Vec::new();
+            for (f, t) in from_slice.iter().zip(cand_to.iter()) {
+                if let Some(cand) = classify_span(&[*f], &[*t]) {
+                    split_cands.push(cand);
+                }
+            }
+            if !split_cands.is_empty() {
+                return split_cands;
+            }
+        }
+        if let Some(cand) = classify_span(from_slice, cand_to) {
+            let from_joined = from_slice.join(" ");
+            let to_joined = cand_to.join(" ");
+            let high_confidence = vocab_target_would_match(&from_joined, &to_joined)
+                || tokens_phonetically_close(&from_joined, &to_joined)
+                || (from_slice.len() >= 2 && cand_to.len() == 1);
+            if high_confidence {
+                return vec![cand];
+            }
+        }
+    }
+    if to_slice.len() <= from_slice.len() {
+        classify_span(from_slice, to_slice).into_iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Extracts high-confidence vocabulary and replacement correction candidates from an
 /// `(original, edited)` text pair using bounded LCS alignment and common-word guards.
 pub fn extract_correction_candidates(original: &str, edited: &str) -> Vec<CorrectionCandidate> {
+    extract_correction_candidates_with_isolation(original, edited, false)
+}
+
+fn extract_correction_candidates_with_isolation(
+    original: &str,
+    edited: &str,
+    isolate_outer_boundaries: bool,
+) -> Vec<CorrectionCandidate> {
     let orig_norm = normalize_newlines(original);
     let edit_norm = normalize_newlines(edited);
     if orig_norm.trim().is_empty() || edit_norm.trim().is_empty() || orig_norm == edit_norm {
@@ -321,6 +387,12 @@ pub fn extract_correction_candidates(original: &str, edited: &str) -> Vec<Correc
     if orig_tokens.len() >= 4 && (changed_orig as f64 / orig_tokens.len() as f64) > 0.45 {
         return Vec::new();
     }
+    if isolate_outer_boundaries
+        && anchors.is_empty()
+        && edit_tokens.len() > orig_tokens.len() + 2
+    {
+        return Vec::new();
+    }
 
     let mut boundaries = Vec::with_capacity(anchors.len() + 1);
     boundaries.extend_from_slice(&anchors);
@@ -329,12 +401,20 @@ pub fn extract_correction_candidates(original: &str, edited: &str) -> Vec<Correc
     let mut out = Vec::new();
     let mut prev_o = 0usize;
     let mut prev_e = 0usize;
+    let extra_outer_context = isolate_outer_boundaries && edit_tokens.len() > orig_tokens.len();
 
-    for (next_o, next_e) in boundaries {
+    for (b_idx, (next_o, next_e)) in boundaries.iter().copied().enumerate() {
         let from_slice = &orig_tokens[prev_o..next_o];
         let to_slice = &edit_tokens[prev_e..next_e];
         if !from_slice.is_empty() && !to_slice.is_empty() {
-            if from_slice.len() == to_slice.len()
+            let leading_edge = extra_outer_context && prev_o == 0;
+            let trailing_edge = extra_outer_context && b_idx + 1 == boundaries.len();
+
+            if (leading_edge || trailing_edge) && to_slice.len() > from_slice.len().min(1) {
+                for cand in classify_isolated_outer_boundary(from_slice, to_slice, leading_edge) {
+                    push_unique_candidate(&mut out, cand);
+                }
+            } else if from_slice.len() == to_slice.len()
                 && from_slice.len() > 1
                 && from_slice.len() <= 3
                 && from_slice
@@ -347,23 +427,11 @@ pub fn extract_correction_candidates(original: &str, edited: &str) -> Vec<Correc
             {
                 for (f, t) in from_slice.iter().zip(to_slice.iter()) {
                     if let Some(cand) = classify_span(&[*f], &[*t]) {
-                        if !out.iter().any(|existing: &CorrectionCandidate| {
-                            existing.kind == cand.kind
-                                && existing.from.eq_ignore_ascii_case(&cand.from)
-                                && existing.to.eq_ignore_ascii_case(&cand.to)
-                        }) {
-                            out.push(cand);
-                        }
+                        push_unique_candidate(&mut out, cand);
                     }
                 }
             } else if let Some(cand) = classify_span(from_slice, to_slice) {
-                if !out.iter().any(|existing: &CorrectionCandidate| {
-                    existing.kind == cand.kind
-                        && existing.from.eq_ignore_ascii_case(&cand.from)
-                        && existing.to.eq_ignore_ascii_case(&cand.to)
-                }) {
-                    out.push(cand);
-                }
+                push_unique_candidate(&mut out, cand);
             }
         }
         prev_o = next_o.saturating_add(1);
@@ -469,7 +537,10 @@ pub fn locate_and_extract_post_paste_diff(
             }
         }
     }
-    extract_correction_candidates(&pasted_n, &after_n)
+    if control_before.is_none() && !pasted_n.trim().is_empty() && after_n.contains(pasted_n.trim()) {
+        return Vec::new();
+    }
+    extract_correction_candidates_with_isolation(&pasted_n, &after_n, true)
 }
 
 pub fn suggestion_id(kind: CorrectionKind, from: &str, to: &str) -> String {
@@ -675,6 +746,23 @@ pub fn builtin_auto_learn_eval_cases() -> Vec<AutoLearnEvalCase> {
             pasted: "Deploy the legacy worker build now.",
             control_before: None,
             control_after: "Deploy the worker build now.",
+            expected: vec![],
+        },
+        AutoLearnEvalCase {
+            id: "al_no_baseline_preserves_existing_prefix_and_suffix_on_boundary_edit",
+            pasted: "Sato runs in staging with cube control.",
+            control_before: None,
+            control_after: "Hey team, check this thread. Sotto runs in staging with kubectl. Thanks!",
+            expected: vec![
+                (CorrectionKind::Vocabulary, "Sotto", "Sotto"),
+                (CorrectionKind::Replacement, "cube control", "kubectl"),
+            ],
+        },
+        AutoLearnEvalCase {
+            id: "al_no_baseline_ignores_unedited_pasted_span_inside_longer_draft",
+            pasted: "Deploy to Sato.",
+            control_before: None,
+            control_after: "Earlier note here. Deploy to Sato. Edited footer only.",
             expected: vec![],
         },
     ]

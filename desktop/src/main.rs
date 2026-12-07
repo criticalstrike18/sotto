@@ -1847,9 +1847,10 @@ fn maybe_observe_post_paste_correction(
     if !AUTO_LEARN_ENABLED.load(Ordering::Relaxed) || cleaned_text.trim().is_empty() {
         return;
     }
-    let watch_gen = OBSERVER_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let watch_gen = OBSERVER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    inject::notify_observer_supersede();
     let is_current: Arc<dyn Fn() -> bool + Send + Sync> =
-        Arc::new(move || OBSERVER_GEN.load(Ordering::Relaxed) == watch_gen);
+        Arc::new(move || OBSERVER_GEN.load(Ordering::SeqCst) == watch_gen);
 
     let app_for_closure = app_name.clone();
     let app_for_outcome = app_name.clone();
@@ -1923,6 +1924,7 @@ fn maybe_observe_post_paste_correction(
                     "edited_chars": report.edited_chars,
                     "diff_detected": diff_detected,
                     "suggestions_added": suggestions_added,
+                    "uia_queries": report.uia_queries,
                     "uia_diag": report.uia_diag,
                 }),
             );
@@ -6367,7 +6369,8 @@ fn start_dictation(
     }
 
     let my_gen = dictation_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    OBSERVER_GEN.fetch_add(1, Ordering::Relaxed);
+    OBSERVER_GEN.fetch_add(1, Ordering::SeqCst);
+    inject::notify_observer_supersede();
 
     // 1. Capture current foreground window + lightweight sanitized title once before dictation starts
     #[cfg(target_os = "windows")]

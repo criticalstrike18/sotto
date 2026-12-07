@@ -246,6 +246,48 @@ fn check_cancel_mouse_trigger(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserverKeyClass {
+    Ignore,
+    Edit,
+    Submit,
+}
+
+fn classify_observer_vk(
+    vk: u32,
+    flags: u32,
+    ctrl_down: bool,
+    alt_down: bool,
+    win_down: bool,
+    shift_down: bool,
+) -> ObserverKeyClass {
+    // Ignore software-injected keystrokes (including Sotto's own Ctrl+V).
+    if (flags & 0x12) != 0 {
+        return ObserverKeyClass::Ignore;
+    }
+    if alt_down || win_down {
+        return ObserverKeyClass::Ignore;
+    }
+    if vk == 0x0D {
+        return if shift_down {
+            ObserverKeyClass::Edit
+        } else {
+            ObserverKeyClass::Submit
+        };
+    }
+    if ctrl_down {
+        return match vk {
+            0x08 | 0x2E | 0x56 | 0x58 | 0x59 | 0x5A => ObserverKeyClass::Edit,
+            _ => ObserverKeyClass::Ignore,
+        };
+    }
+    match vk {
+        0x08 | 0x20 | 0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xDF | 0xE2
+        | 0xE5 => ObserverKeyClass::Edit,
+        _ => ObserverKeyClass::Ignore,
+    }
+}
+
 unsafe extern "system" fn keyboard_hook_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
     if n_code == (HC_ACTION as i32) {
         let msg = w_param as u32;
@@ -254,6 +296,17 @@ unsafe extern "system" fn keyboard_hook_proc(n_code: i32, w_param: usize, l_para
             if let Some(tx) = check_cancel_key_trigger(kbd.vk_code) {
                 let _ = tx.send(HookDispatchMsg::CancelKey(kbd.vk_code));
                 return 1;
+            }
+            if crate::inject::is_observer_hook_armed() {
+                let ctrl = is_key_down(0x11);
+                let alt = is_key_down(0x12);
+                let win = is_key_down(0x5B) || is_key_down(0x5C);
+                let shift = is_key_down(0x10);
+                match classify_observer_vk(kbd.vk_code, kbd.flags, ctrl, alt, win, shift) {
+                    ObserverKeyClass::Edit => crate::inject::record_observer_edit_signal(),
+                    ObserverKeyClass::Submit => crate::inject::record_observer_submit_signal(),
+                    ObserverKeyClass::Ignore => {}
+                }
             }
         }
     }
@@ -271,10 +324,17 @@ static RECORD_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Mouse hook install state: 0 = pending, 1 = installed, -1 = failed.
 static HOOK_STATUS: AtomicI32 = AtomicI32::new(0);
+/// Keyboard LL hook install state: 0 = pending, 1 = installed, -1 = failed.
+static KBD_HOOK_STATUS: AtomicI32 = AtomicI32::new(0);
 
 /// Hook install state for diagnostics (surfaced in Studio).
 pub fn mouse_hook_status() -> i32 {
     HOOK_STATUS.load(Ordering::SeqCst)
+}
+
+/// Low-level keyboard hook install state (1 = live for edit/submit signals).
+pub fn keyboard_hook_status() -> i32 {
+    KBD_HOOK_STATUS.load(Ordering::SeqCst)
 }
 
 #[repr(C)]
@@ -794,8 +854,10 @@ impl HotkeyManager {
                 }
                 HOOK_STATUS.store(1, Ordering::SeqCst);
                 if kbd_hook.is_null() {
+                    KBD_HOOK_STATUS.store(-1, Ordering::SeqCst);
                     eprintln!("[Hotkey Engine] WH_KEYBOARD_LL hook failed; cancel key triggers unavailable");
                 } else {
+                    KBD_HOOK_STATUS.store(1, Ordering::SeqCst);
                     println!("[Hotkey Engine] Low-level keyboard hook installed (Cancel triggers)");
                 }
                 let tid = unsafe { GetCurrentThreadId() };
@@ -1569,5 +1631,72 @@ mod tests {
         assert_eq!(*captured.lock().unwrap(), Some((0x0002, None, 2)));
         assert!(!RECORD_ARMED.load(Ordering::SeqCst));
         assert!(MOUSE_RECORDER.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_classify_observer_vk_ignores_injected_nav_and_shortcuts_while_detecting_edits() {
+        // Software-injected keystrokes (e.g. Sotto's Ctrl+V) must never trigger edit detection.
+        assert_eq!(
+            classify_observer_vk(0x56, 0x10, true, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x41, 0x02, false, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+
+        // Plain Enter / Ctrl+Enter -> Submit; Shift+Enter -> Edit (newline).
+        assert_eq!(
+            classify_observer_vk(0x0D, 0, false, false, false, false),
+            ObserverKeyClass::Submit
+        );
+        assert_eq!(
+            classify_observer_vk(0x0D, 0, true, false, false, false),
+            ObserverKeyClass::Submit
+        );
+        assert_eq!(
+            classify_observer_vk(0x0D, 0, false, false, false, true),
+            ObserverKeyClass::Edit
+        );
+
+        // Editing keys (Backspace, Delete, letters, Space, IME process key, Ctrl+Z/V/X) -> Edit.
+        assert_eq!(
+            classify_observer_vk(0x08, 0, false, false, false, false),
+            ObserverKeyClass::Edit
+        );
+        assert_eq!(
+            classify_observer_vk(0x2E, 0, false, false, false, false),
+            ObserverKeyClass::Edit
+        );
+        assert_eq!(
+            classify_observer_vk(0x53, 0, false, false, false, true),
+            ObserverKeyClass::Edit
+        );
+        assert_eq!(
+            classify_observer_vk(0x5A, 0, true, false, false, false),
+            ObserverKeyClass::Edit
+        );
+
+        // Navigation, Esc, F-keys, Ctrl+C/A, Alt+Tab, Win+D -> Ignore (no Chrome UIA wakeup!).
+        assert_eq!(
+            classify_observer_vk(0x1B, 0, false, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x25, 0, false, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x43, 0, true, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x09, 0, false, true, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x44, 0, false, false, true, false),
+            ObserverKeyClass::Ignore
+        );
     }
 }

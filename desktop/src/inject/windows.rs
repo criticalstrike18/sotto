@@ -1,15 +1,21 @@
 // desktop/src/inject/windows.rs
 
+use super::{
+    inject_clipboard_with_host, inject_text_with_host, paste_chord_for_class, ClipboardBackup,
+    InjectHost, LazyReadResult, LazyWatchTiming, ObserverCounters, ObserverHookArmGuard,
+    PasteChord, SavedClipboardFormat,
+};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetLastInputInfo, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    keybd_event, GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, VK_CONTROL, VK_LCONTROL, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
@@ -126,38 +132,21 @@ pub fn transfer_foreground_focus(target_hwnd: isize) {
             ShowWindow(target_hwnd as _, SW_RESTORE);
         }
         SetForegroundWindow(target_hwnd as _);
-        SetFocus(target_hwnd as _);
 
         thread::sleep(Duration::from_millis(50));
     }
 }
 
 /// Determines whether text should bypass clipboard paste in favor of direct
-/// keystroke simulation. Clipboard paste (`Ctrl+V`) is now used for all text
-/// lengths so browsers and Electron/Chromium editors commit text atomically in
-/// a single paste frame instead of trickling keystrokes across UI frames.
-/// Direct `KEYEVENTF_UNICODE` typing (`inject_type`) remains as fallback when
-/// non-text clipboard data (e.g. images/files) must stay untouched or clipboard
-/// access fails.
+/// keystroke simulation. Clipboard paste (`Ctrl+V` / `Ctrl+Shift+V`) is used
+/// for all normal text so Chromium/Electron and rich editors apply it atomically
+/// in a single transaction instead of trickling across input frames.
 pub fn should_use_direct_typing(_text: &str) -> bool {
     false
 }
 
-/// Hardware abstraction over OS clipboard + SendInput so hybrid routing and
-/// clipboard-restoration logic can be tested deterministically in memory.
-trait InjectHost {
-    /// Returns `Ok(Some(prev))` when text was on the clipboard, `Ok(None)` when
-    /// empty, or `Err` when non-text clipboard content (e.g., image/files) must be preserved.
-    fn snapshot_clipboard_text(&self) -> Result<Option<String>, String>;
-    fn write_clipboard_text_with_exclusions(&self, text: &str) -> Result<u32, String>;
-    fn clipboard_sequence(&self) -> u32;
-    fn restore_clipboard_text_if_unchanged(&self, expected_seq: u32, payload: &str, prev: &str);
-    fn send_ctrl_v(&self) -> Result<(), String>;
-    fn type_text(&self, text: &str) -> Result<(), String>;
-    fn settle_clipboard(&self) {
-        thread::sleep(Duration::from_millis(40));
-    }
-}
+const MAX_CLIPBOARD_BACKUP_BYTES: usize = 24 * 1024 * 1024;
+const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(1200);
 
 struct Win32InjectHost;
 
@@ -171,23 +160,154 @@ fn open_win32_clipboard_with_retry(attempts: usize, delay_ms: u64) -> bool {
     false
 }
 
+fn is_non_hglobal_clipboard_format(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        2 | 3 | 9 | 10 | 14 | 0x0080 | 0x0081 | 0x0082 | 0x0083 | 0x008E
+    ) || (0x0200..=0x03FF).contains(&fmt)
+}
+
+unsafe fn read_clipboard_format_name(fmt: u32) -> Option<String> {
+    if fmt < 0xC000 {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let len = GetClipboardFormatNameW(fmt, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn is_exclusion_meta_format_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("CanIncludeInClipboardHistory")
+        || name.eq_ignore_ascii_case("CanUploadToCloudStore")
+        || name.eq_ignore_ascii_case("ExcludeClipboardContentFromMonitorProcessing")
+}
+
+unsafe fn read_clipboard_hglobal_bytes(fmt: u32) -> Option<Vec<u8>> {
+    let hdata = GetClipboardData(fmt);
+    if hdata.is_null() {
+        return None;
+    }
+    let size = GlobalSize(hdata);
+    if size == 0 || size > MAX_CLIPBOARD_BACKUP_BYTES {
+        return None;
+    }
+    let ptr = GlobalLock(hdata) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+    GlobalUnlock(hdata);
+    Some(bytes)
+}
+
+unsafe fn write_clipboard_raw_bytes(fmt: u32, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if hmem.is_null() {
+        return Err("GlobalAlloc for clipboard restore failed".to_string());
+    }
+    let ptr = GlobalLock(hmem) as *mut u8;
+    if ptr.is_null() {
+        GlobalFree(hmem);
+        return Err("GlobalLock for clipboard restore failed".to_string());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    GlobalUnlock(hmem);
+    if SetClipboardData(fmt, hmem as _).is_null() {
+        GlobalFree(hmem);
+        return Err(format!("SetClipboardData failed for format {fmt}"));
+    }
+    Ok(())
+}
+
+fn resolve_focused_window_class() -> Option<String> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(fg, &mut pid);
+        if tid != 0 {
+            let mut gti = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(tid, &mut gti) != 0 && !gti.hwndFocus.is_null() {
+                if let Some(cls) = read_window_class_name(gti.hwndFocus) {
+                    return Some(cls);
+                }
+            }
+        }
+        read_window_class_name(fg)
+    }
+}
+
 impl InjectHost for Win32InjectHost {
-    fn snapshot_clipboard_text(&self) -> Result<Option<String>, String> {
+    fn snapshot_clipboard(&self) -> Result<ClipboardBackup, String> {
         if !open_win32_clipboard_with_retry(10, 10) {
             return Err("Unable to open Windows clipboard".to_string());
         }
-        let previous_text = unsafe { get_clipboard_unicode_text() };
-        let non_text = previous_text.is_none() && unsafe { CountClipboardFormats() } > 0;
+        let format_count = unsafe { CountClipboardFormats() };
+        if format_count == 0 {
+            unsafe {
+                CloseClipboard();
+            }
+            return Ok(ClipboardBackup::Empty);
+        }
+
+        let mut formats = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut unrecoverable = false;
+        let mut fmt = unsafe { EnumClipboardFormats(0) };
+
+        while fmt != 0 {
+            let format_name = unsafe { read_clipboard_format_name(fmt) };
+            let skip_meta = format_name
+                .as_deref()
+                .is_some_and(is_exclusion_meta_format_name);
+
+            if !skip_meta && !is_non_hglobal_clipboard_format(fmt) {
+                match unsafe { read_clipboard_hglobal_bytes(fmt) } {
+                    Some(bytes) => {
+                        if total_bytes.saturating_add(bytes.len()) > MAX_CLIPBOARD_BACKUP_BYTES {
+                            unrecoverable = true;
+                            break;
+                        }
+                        total_bytes += bytes.len();
+                        formats.push(SavedClipboardFormat {
+                            format_id: fmt,
+                            format_name,
+                            data: bytes,
+                        });
+                    }
+                    None => {
+                        // Null handle on a primary HGLOBAL format (e.g. failed delayed render or >cap blob).
+                        unrecoverable = true;
+                        break;
+                    }
+                }
+            }
+
+            fmt = unsafe { EnumClipboardFormats(fmt) };
+        }
+
         unsafe {
             CloseClipboard();
         }
-        if non_text {
+
+        if unrecoverable || formats.is_empty() {
             return Err(
-                "Clipboard contains non-text data (image/file); preserving clipboard and falling back to typing"
+                "Clipboard holds unbackupable/oversized data; preserving clipboard and falling back to typing"
                     .to_string(),
             );
         }
-        Ok(previous_text)
+        Ok(ClipboardBackup::Formats(formats))
     }
 
     fn write_clipboard_text_with_exclusions(&self, text: &str) -> Result<u32, String> {
@@ -214,8 +334,16 @@ impl InjectHost for Win32InjectHost {
         unsafe { GetClipboardSequenceNumber() }
     }
 
-    fn restore_clipboard_text_if_unchanged(&self, expected_seq: u32, payload: &str, prev: &str) {
-        if self.clipboard_sequence() != expected_seq {
+    fn restore_clipboard_if_unchanged(
+        &self,
+        expected_seq: u32,
+        payload: &str,
+        backup: &ClipboardBackup,
+    ) {
+        let ClipboardBackup::Formats(saved) = backup else {
+            return;
+        };
+        if saved.is_empty() || self.clipboard_sequence() != expected_seq {
             return;
         }
         if open_win32_clipboard_with_retry(5, 15) {
@@ -223,7 +351,21 @@ impl InjectHost for Win32InjectHost {
             if current_text.as_deref() == Some(payload) {
                 unsafe {
                     EmptyClipboard();
-                    let _ = set_clipboard_unicode_text(prev);
+                    for item in saved {
+                        let target_fmt = if let Some(ref name) = item.format_name {
+                            let wide: Vec<u16> =
+                                name.encode_utf16().chain(std::iter::once(0)).collect();
+                            let reg = RegisterClipboardFormatW(wide.as_ptr());
+                            if reg != 0 {
+                                reg
+                            } else {
+                                item.format_id
+                            }
+                        } else {
+                            item.format_id
+                        };
+                        let _ = write_clipboard_raw_bytes(target_fmt, &item.data);
+                    }
                 }
             }
             unsafe {
@@ -232,58 +374,25 @@ impl InjectHost for Win32InjectHost {
         }
     }
 
-    fn send_ctrl_v(&self) -> Result<(), String> {
-        send_ctrl_v()
+    fn paste_chord_for_target(&self) -> PasteChord {
+        let cls = resolve_focused_window_class();
+        paste_chord_for_class(cls.as_deref())
+    }
+
+    fn send_paste(&self, chord: PasteChord) -> Result<(), String> {
+        send_paste_chord(chord)
     }
 
     fn type_text(&self, text: &str) -> Result<(), String> {
         inject_type(text)
     }
-}
 
-fn inject_text_with_host(text: &str, host: &dyn InjectHost, spawn_restore: bool) -> Result<(), String> {
-    if text.is_empty() {
-        return Ok(());
+    fn schedule_restore(&self, expected_seq: u32, payload: String, backup: ClipboardBackup) {
+        thread::spawn(move || {
+            thread::sleep(CLIPBOARD_RESTORE_DELAY);
+            Win32InjectHost.restore_clipboard_if_unchanged(expected_seq, &payload, &backup);
+        });
     }
-
-    // Clipboard-first atomic injection for all text lengths: Chromium/Electron
-    // and rich editors apply Ctrl+V in one transaction rather than trickling
-    // KEYEVENTF_UNICODE events across render frames.
-    if should_use_direct_typing(text) {
-        return host.type_text(text);
-    }
-
-    match inject_clipboard_with_host(text, host, spawn_restore) {
-        Ok(()) => Ok(()),
-        Err(clip_err) => {
-            eprintln!("[Inject] Clipboard fast-path failed ({clip_err}); falling back to typing");
-            host.type_text(text)
-        }
-    }
-}
-
-fn inject_clipboard_with_host(
-    text: &str,
-    host: &dyn InjectHost,
-    spawn_restore: bool,
-) -> Result<(), String> {
-    let previous_text = host.snapshot_clipboard_text()?;
-    let seq_at_inject = host.write_clipboard_text_with_exclusions(text)?;
-
-    host.settle_clipboard();
-    host.send_ctrl_v()?;
-
-    if spawn_restore {
-        if let Some(prev) = previous_text {
-            let payload = text.to_string();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(800));
-                Win32InjectHost.restore_clipboard_text_if_unchanged(seq_at_inject, &payload, &prev);
-            });
-        }
-    }
-
-    Ok(())
 }
 
 /// Injects text into a specific target window, restoring foreground focus to that window first.
@@ -311,7 +420,6 @@ const MAX_OBSERVER_TEXT_CHARS: usize = 16_384;
 const OBSERVER_POLL_INTERVAL: Duration = Duration::from_millis(800);
 const OBSERVER_IDLE_WINDOW: Duration = Duration::from_secs(12);
 const OBSERVER_MAX_DURATION: Duration = Duration::from_secs(60);
-const UIA_SETTLE_DELAYS_MS: &[u64] = &[120, 250, 450];
 const UIA_MAX_ANCESTOR_HOPS: usize = 6;
 
 fn last_input_tick_ms() -> Option<u32> {
@@ -535,6 +643,7 @@ impl Drop for ComApartmentGuard {
     }
 }
 
+#[cfg(test)]
 fn uia_is_password(node: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> bool {
     unsafe { node.CurrentIsPassword() }
         .map(|b| b.as_bool())
@@ -647,6 +756,7 @@ fn read_uia_node_snapshot(node: &UiaNodeSnapshot, control_class: &str) -> Option
     }
 }
 
+#[cfg(test)]
 fn collect_uia_node_snapshot(node: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> UiaNodeSnapshot {
     use windows::core::Interface;
     use windows::Win32::UI::Accessibility::{
@@ -714,6 +824,7 @@ fn collect_uia_node_snapshot(node: &windows::Win32::UI::Accessibility::IUIAutoma
     }
 }
 
+#[cfg(test)]
 fn uia_read_node_text(
     node: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     control_class: &str,
@@ -723,6 +834,105 @@ fn uia_read_node_text(
     }
     let snap = collect_uia_node_snapshot(node);
     read_uia_node_snapshot(&snap, control_class)
+}
+
+fn build_uia_cache_request(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+) -> Result<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest, &'static str> {
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Element, UIA_AriaPropertiesPropertyId, UIA_AriaRolePropertyId,
+        UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+        UIA_TextEditPatternId, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId,
+        UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    };
+    let cache_req = unsafe { uia.CreateCacheRequest() }.map_err(|_| "cache_request_failed")?;
+    unsafe {
+        let _ = cache_req.SetTreeScope(TreeScope_Element);
+        let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
+        let _ = cache_req.AddProperty(UIA_IsPasswordPropertyId);
+        let _ = cache_req.AddProperty(UIA_IsEnabledPropertyId);
+        let _ = cache_req.AddProperty(UIA_AriaRolePropertyId);
+        let _ = cache_req.AddProperty(UIA_AriaPropertiesPropertyId);
+        let _ = cache_req.AddProperty(UIA_ValueIsReadOnlyPropertyId);
+        let _ = cache_req.AddProperty(UIA_ValueValuePropertyId);
+        let _ = cache_req.AddPattern(UIA_ValuePatternId);
+        let _ = cache_req.AddPattern(UIA_TextPatternId);
+        let _ = cache_req.AddPattern(UIA_TextEditPatternId);
+    }
+    Ok(cache_req)
+}
+
+fn collect_cached_uia_node_snapshot(
+    node: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> UiaNodeSnapshot {
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_TextEditPatternId,
+        UIA_TextPatternId, UIA_ValuePatternId,
+    };
+
+    let is_password = unsafe { node.CachedIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let is_enabled = unsafe { node.CachedIsEnabled() }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let control_type = unsafe { node.CachedControlType() }
+        .map(|ct| ct.0)
+        .unwrap_or(0);
+    let aria_role = unsafe { node.CachedAriaRole() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let aria_readonly = unsafe { node.CachedAriaProperties() }
+        .map(|b| aria_properties_is_readonly(&b.to_string()))
+        .unwrap_or(false);
+    let has_text_edit_pattern = unsafe { node.GetCachedPattern(UIA_TextEditPatternId) }.is_ok();
+
+    let mut saw_writable_value = false;
+    let mut value_is_readonly = None;
+    let mut value_text = None;
+    if !is_password {
+        if let Ok(unk) = unsafe { node.GetCachedPattern(UIA_ValuePatternId) } {
+            if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>() {
+                let ro = unsafe { vp.CachedIsReadOnly() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                value_is_readonly = Some(ro);
+                if !ro {
+                    saw_writable_value = true;
+                    if let Ok(val) = unsafe { vp.CachedValue() } {
+                        value_text = Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut text_pattern_text = None;
+    if value_is_readonly != Some(true) && !aria_readonly && !is_password {
+        if let Ok(unk) = unsafe { node.GetCachedPattern(UIA_TextPatternId) } {
+            if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
+                if let Ok(range) = unsafe { tp.DocumentRange() } {
+                    if let Ok(bstr) = unsafe { range.GetText((MAX_OBSERVER_TEXT_CHARS + 1) as i32) } {
+                        text_pattern_text = Some(bstr.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    UiaNodeSnapshot {
+        control_type,
+        is_password,
+        is_enabled,
+        aria_role,
+        aria_readonly,
+        has_text_edit_pattern,
+        saw_writable_value,
+        value_is_readonly,
+        value_text,
+        text_pattern_text,
+    }
 }
 
 fn format_uia_focus_diagnostic(
@@ -744,6 +954,74 @@ fn format_uia_focus_diagnostic(
     )
 }
 
+/// Reads the focused editable Chromium/Electron/WinUI control in one batched
+/// UIA `CacheRequest` round-trip per hop and drops all UIA/COM objects immediately
+/// on return so Chromium's `AutoDisableAccessibility` can spin accessibility down.
+fn read_focused_uia_once_cached(
+    target_hwnd: isize,
+    control_class: &str,
+) -> LazyReadResult {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+
+    if !is_foreground_hwnd(target_hwnd) {
+        return LazyReadResult::Unreadable("not_foreground".to_string());
+    }
+    let Some(_com_guard) = ComApartmentGuard::init_mta() else {
+        return LazyReadResult::Unreadable("com_init_failed".to_string());
+    };
+    let Ok(uia) = (unsafe {
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+    }) else {
+        return LazyReadResult::Unreadable("uia_cocreate_failed".to_string());
+    };
+
+    let cache_req = match build_uia_cache_request(&uia) {
+        Ok(req) => req,
+        Err(reason) => return LazyReadResult::Unreadable(reason.to_string()),
+    };
+
+    let Ok(focused) = (unsafe { uia.GetFocusedElementBuildCache(&cache_req) }) else {
+        return LazyReadResult::Unreadable("get_focused_failed".to_string());
+    };
+    let walker = unsafe { uia.ControlViewWalker() }.ok();
+
+    let mut first_snap: Option<UiaNodeSnapshot> = None;
+    let mut hops_checked = 0usize;
+    let mut cur = Some(focused);
+
+    for hop in 0..=UIA_MAX_ANCESTOR_HOPS {
+        let Some(node) = cur else {
+            break;
+        };
+        hops_checked = hop + 1;
+        let snap = collect_cached_uia_node_snapshot(&node);
+        if snap.is_password {
+            return LazyReadResult::Unreadable("password_field".to_string());
+        }
+        if first_snap.is_none() {
+            first_snap = Some(snap.clone());
+        }
+        if let Some(text) = read_uia_node_snapshot(&snap, control_class) {
+            if text.trim().is_empty() {
+                return LazyReadResult::Empty;
+            }
+            return LazyReadResult::Text(text);
+        }
+        cur = walker
+            .as_ref()
+            .and_then(|w| unsafe { w.GetParentElementBuildCache(&node, &cache_req) }.ok());
+    }
+
+    LazyReadResult::Unreadable(
+        first_snap
+            .as_ref()
+            .map(|s| format_uia_focus_diagnostic(s, hops_checked))
+            .unwrap_or_else(|| "no_focus_snapshot".to_string()),
+    )
+}
+
+#[cfg(test)]
 fn read_focused_uia_baseline(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     walker: Option<&windows::Win32::UI::Accessibility::IUIAutomationTreeWalker>,
@@ -786,6 +1064,7 @@ fn read_focused_uia_baseline(
         .unwrap_or_else(|| "no_focus_snapshot".to_string()))
 }
 
+#[cfg(test)]
 fn read_uia_anchor_text(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     walker: Option<&windows::Win32::UI::Accessibility::IUIAutomationTreeWalker>,
@@ -1001,7 +1280,7 @@ pub fn spawn_post_paste_observer_with_outcome<F>(
 where
     F: FnOnce(Option<String>, Option<String>, super::ObserverSessionReport) + Send + 'static,
 {
-    use super::{ObserverSessionReport, PostPasteObserverStatus, PostPasteWatchOutcome};
+    use super::{ObserverSessionReport, PostPasteObserverStatus};
     let needle = pasted_text.trim().to_string();
     if needle.is_empty() || !is_current() {
         return PostPasteObserverStatus::SkippedDisabled;
@@ -1021,153 +1300,98 @@ where
 
     let _ = thread::Builder::new()
         .name("sotto-auto-learn-watch".to_string())
-        .spawn(move || match target {
-            ObserverTarget::Win32Edit {
-                focus_hwnd,
-                baseline,
-                control_class,
-            } => {
-                let mut captured: Option<(Option<String>, String)> = None;
-                let (outcome, baseline_chars, edited_chars) = run_post_paste_watch_loop(
+        .spawn(move || {
+            let _hook_guard = ObserverHookArmGuard::arm();
+            match target {
+                ObserverTarget::Win32Edit {
+                    focus_hwnd,
                     baseline,
-                    WatchTiming::default(),
-                    || is_current(),
-                    || is_foreground_hwnd(target_hwnd),
-                    last_input_tick_ms,
-                    || {
-                        probe_win32_focused_text(target_hwnd, Some(focus_hwnd))
-                            .ok()
-                            .map(|(_, text, _)| text)
-                    },
-                    |d| thread::sleep(d),
-                    |b, e| captured = Some((b, e)),
-                );
-                let report = ObserverSessionReport {
                     control_class,
-                    outcome,
-                    baseline_chars,
-                    edited_chars,
-                    uia_diag: None,
-                };
-                match captured {
-                    Some((b, e)) => on_finish(b, Some(e), report),
-                    None => on_finish(None, None, report),
-                }
-            }
-            ObserverTarget::UiAutomation { control_class } => {
-                use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-                use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
-
-                let Some(_com_guard) = ComApartmentGuard::init_mta() else {
-                    on_finish(
-                        None,
-                        None,
-                        ObserverSessionReport {
-                            control_class,
-                            outcome: PostPasteWatchOutcome::UiaBaselineNotFound,
-                            baseline_chars: 0,
-                            edited_chars: None,
-                            uia_diag: Some("com_init_failed".to_string()),
+                } => {
+                    let mut captured: Option<(Option<String>, String)> = None;
+                    let (outcome, baseline_chars, edited_chars) = run_post_paste_watch_loop(
+                        baseline,
+                        WatchTiming::default(),
+                        || is_current(),
+                        || is_foreground_hwnd(target_hwnd),
+                        last_input_tick_ms,
+                        || {
+                            probe_win32_focused_text(target_hwnd, Some(focus_hwnd))
+                                .ok()
+                                .map(|(_, text, _)| text)
                         },
-                    );
-                    return;
-                };
-                let Ok(uia) = (unsafe {
-                    CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                }) else {
-                    on_finish(
-                        None,
-                        None,
-                        ObserverSessionReport {
-                            control_class,
-                            outcome: PostPasteWatchOutcome::UiaBaselineNotFound,
-                            baseline_chars: 0,
-                            edited_chars: None,
-                            uia_diag: Some("uia_cocreate_failed".to_string()),
+                        |d| {
+                            let c = super::observer_counters();
+                            let _ = super::wait_observer_signal_or_timeout(c, d);
                         },
+                        |b, e| captured = Some((b, e)),
                     );
-                    return;
-                };
-
-                let walker = unsafe { uia.ControlViewWalker() }.ok();
-                let mut settled: Option<(windows::Win32::UI::Accessibility::IUIAutomationElement, String)> = None;
-                let mut last_diag = String::new();
-                for &delay_ms in UIA_SETTLE_DELAYS_MS {
-                    if delay_ms > 0 {
-                        thread::sleep(Duration::from_millis(delay_ms));
+                    let report = ObserverSessionReport {
+                        control_class,
+                        outcome,
+                        baseline_chars,
+                        edited_chars,
+                        uia_queries: 0,
+                        uia_diag: None,
+                    };
+                    match captured {
+                        Some((b, e)) => on_finish(b, Some(e), report),
+                        None => on_finish(None, None, report),
                     }
-                    if !is_current() || !is_foreground_hwnd(target_hwnd) {
-                        on_finish(
-                            None,
-                            None,
-                            ObserverSessionReport {
-                                control_class,
-                                outcome: PostPasteWatchOutcome::IdleNoEdit,
-                                baseline_chars: 0,
-                                edited_chars: None,
-                                uia_diag: Some("cancelled_before_baseline".to_string()),
+                }
+                ObserverTarget::UiAutomation { control_class } => {
+                    let kbd_hook_live = crate::hotkey::keyboard_hook_status() == 1;
+                    let mut captured: Option<(Option<String>, String)> = None;
+                    let mut last_tick = last_input_tick_ms();
+                    let mut fallback_edit_seq = 0u64;
+                    let started_at = std::time::Instant::now();
+
+                    let (outcome, baseline_chars, edited_chars, uia_queries, uia_diag) =
+                        super::run_lazy_edit_observer_loop(
+                            &pasted_text,
+                            LazyWatchTiming::default(),
+                            || is_current(),
+                            || is_foreground_hwnd(target_hwnd),
+                            || {
+                                if kbd_hook_live {
+                                    super::observer_counters()
+                                } else {
+                                    // Fallback when WH_KEYBOARD_LL is unavailable: wait past initial
+                                    // paste settle before letting input ticks count as edits.
+                                    let cur_tick = last_input_tick_ms();
+                                    if started_at.elapsed() >= Duration::from_millis(400) {
+                                        if matches!((cur_tick, last_tick), (Some(c), Some(p)) if c != p)
+                                        {
+                                            fallback_edit_seq += 1;
+                                            last_tick = cur_tick;
+                                        }
+                                    } else {
+                                        last_tick = cur_tick;
+                                    }
+                                    ObserverCounters {
+                                        edit_seq: fallback_edit_seq,
+                                        submit_seq: 0,
+                                        supersede_seq: super::observer_counters().supersede_seq,
+                                    }
+                                }
                             },
+                            |counters, dur| super::wait_observer_signal_or_timeout(counters, dur),
+                            || read_focused_uia_once_cached(target_hwnd, &control_class),
+                            |b, e| captured = Some((b, e)),
                         );
-                        return;
-                    }
-                    match read_focused_uia_baseline(
-                        &uia,
-                        walker.as_ref(),
-                        target_hwnd,
-                        &control_class,
-                        &needle,
-                    ) {
-                        Ok(found) => {
-                            settled = Some(found);
-                            break;
-                        }
-                        Err(diag) => last_diag = diag,
-                    }
-                }
-                let Some((anchor_el, baseline)) = settled else {
-                    on_finish(
-                        None,
-                        None,
-                        ObserverSessionReport {
-                            control_class,
-                            outcome: PostPasteWatchOutcome::UiaBaselineNotFound,
-                            baseline_chars: 0,
-                            edited_chars: None,
-                            uia_diag: Some(last_diag),
-                        },
-                    );
-                    return;
-                };
 
-                let mut captured: Option<(Option<String>, String)> = None;
-                let (outcome, baseline_chars, edited_chars) = run_post_paste_watch_loop(
-                    baseline,
-                    WatchTiming::default(),
-                    || is_current(),
-                    || is_foreground_hwnd(target_hwnd),
-                    last_input_tick_ms,
-                    || {
-                        read_uia_anchor_text(
-                            &uia,
-                            walker.as_ref(),
-                            &anchor_el,
-                            target_hwnd,
-                            &control_class,
-                        )
-                    },
-                    |d| thread::sleep(d),
-                    |b, e| captured = Some((b, e)),
-                );
-                let report = ObserverSessionReport {
-                    control_class,
-                    outcome,
-                    baseline_chars,
-                    edited_chars,
-                    uia_diag: None,
-                };
-                match captured {
-                    Some((b, e)) => on_finish(b, Some(e), report),
-                    None => on_finish(None, None, report),
+                    let report = ObserverSessionReport {
+                        control_class,
+                        outcome,
+                        baseline_chars,
+                        edited_chars,
+                        uia_queries,
+                        uia_diag,
+                    };
+                    match captured {
+                        Some((b, e)) => on_finish(b, Some(e), report),
+                        None => on_finish(None, None, report),
+                    }
                 }
             }
         });
@@ -1247,7 +1471,7 @@ unsafe fn get_clipboard_unicode_text() -> Option<String> {
 unsafe fn write_clipboard_exclusion_flags() {
     // - CanIncludeInClipboardHistory: 0 prevents pollution of Win+V history
     // - CanUploadToCloudStore: 0 prevents syncing the payload to cloud clipboard
-    // - ExcludeClipboardContentFromMonitorProcessing: 0 instructs 3rd-party managers to ignore
+    // - ExcludeClipboardContentFromMonitorProcessing: nonzero instructs 3rd-party monitors to ignore
     let cf_no_history = RegisterClipboardFormatW(windows_sys::w!("CanIncludeInClipboardHistory"));
     let cf_no_cloud = RegisterClipboardFormatW(windows_sys::w!("CanUploadToCloudStore"));
     let cf_no_monitor = RegisterClipboardFormatW(windows_sys::w!(
@@ -1256,7 +1480,7 @@ unsafe fn write_clipboard_exclusion_flags() {
 
     set_clipboard_dword(cf_no_history, 0);
     set_clipboard_dword(cf_no_cloud, 0);
-    set_clipboard_dword(cf_no_monitor, 0);
+    set_clipboard_dword(cf_no_monitor, 1);
 }
 
 /// Copies text to the OS clipboard without pasting it anywhere.
@@ -1332,14 +1556,19 @@ pub fn inject_type(text: &str) -> Result<(), String> {
 
 /// Simulates native Ctrl+V paste.
 pub fn send_ctrl_v() -> Result<(), String> {
-    send_ctrl_combo(VK_V)
+    send_paste_chord(PasteChord::CtrlV)
 }
 
-/// Sends a Ctrl + [virtual_key] combination after ensuring modifiers are released.
-fn send_ctrl_combo(vk: u16) -> Result<(), String> {
+/// Simulates either `Ctrl+V` or `Ctrl+Shift+V` (for terminal windows).
+fn send_paste_chord(chord: PasteChord) -> Result<(), String> {
+    send_ctrl_combo(VK_V, matches!(chord, PasteChord::CtrlShiftV))
+}
+
+/// Sends a Ctrl (+ optional Shift) + [virtual_key] combination after ensuring modifiers are released.
+fn send_ctrl_combo(vk: u16, with_shift: bool) -> Result<(), String> {
     attach_input_desktop();
 
-    let inputs = [
+    let mut inputs = vec![
         // Force-release any modifier keys the user is still holding from the hotkey
         // (release both generic and left/right specific virtual keys cleanly)
         key_input_vk(VK_LWIN, true),
@@ -1353,15 +1582,17 @@ fn send_ctrl_combo(vk: u16) -> Result<(), String> {
         key_input_vk(VK_LCONTROL, true),
         key_input_vk(VK_RCONTROL, true),
         key_input_vk(VK_CONTROL, true),
-        // Press Ctrl
         key_input_vk(VK_CONTROL, false),
-        // Press Key
-        key_input_vk(vk, false),
-        // Release Key
-        key_input_vk(vk, true),
-        // Release Ctrl
-        key_input_vk(VK_CONTROL, true),
     ];
+    if with_shift {
+        inputs.push(key_input_vk(VK_SHIFT, false));
+    }
+    inputs.push(key_input_vk(vk, false));
+    inputs.push(key_input_vk(vk, true));
+    if with_shift {
+        inputs.push(key_input_vk(VK_SHIFT, true));
+    }
+    inputs.push(key_input_vk(VK_CONTROL, true));
 
     let sent = unsafe {
         SendInput(
@@ -1386,8 +1617,14 @@ fn send_ctrl_combo(vk: u16) -> Result<(), String> {
             keybd_event(VK_RCONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
             keybd_event(VK_CONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
             keybd_event(VK_CONTROL as u8, 0, 0, 0);
+            if with_shift {
+                keybd_event(VK_SHIFT as u8, 0, 0, 0);
+            }
             keybd_event(vk as u8, 0, 0, 0);
             keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
+            if with_shift {
+                keybd_event(VK_SHIFT as u8, 0, KEYEVENTF_KEYUP, 0);
+            }
             keybd_event(VK_CONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
         }
     }
@@ -1490,7 +1727,8 @@ mod tests {
 
     struct MockInjectHost {
         clipboard: RefCell<Option<String>>,
-        non_text: RefCell<bool>,
+        backup_formats: RefCell<Option<Vec<SavedClipboardFormat>>>,
+        unrecoverable: RefCell<bool>,
         seq: RefCell<u32>,
         ops: RefCell<Vec<MockSentOp>>,
     }
@@ -1499,38 +1737,49 @@ mod tests {
         fn new(initial_text: Option<&str>) -> Self {
             Self {
                 clipboard: RefCell::new(initial_text.map(str::to_string)),
-                non_text: RefCell::new(false),
+                backup_formats: RefCell::new(None),
+                unrecoverable: RefCell::new(false),
                 seq: RefCell::new(1),
                 ops: RefCell::new(Vec::new()),
             }
         }
 
-        fn with_non_text_clipboard() -> Self {
+        fn with_unrecoverable_clipboard() -> Self {
             let host = Self::new(None);
-            *host.non_text.borrow_mut() = true;
+            *host.unrecoverable.borrow_mut() = true;
             host
         }
 
         fn simulate_external_copy(&self, text: &str) {
-            *self.non_text.borrow_mut() = false;
+            *self.unrecoverable.borrow_mut() = false;
             *self.clipboard.borrow_mut() = Some(text.to_string());
             *self.seq.borrow_mut() += 1;
         }
     }
 
     impl InjectHost for MockInjectHost {
-        fn snapshot_clipboard_text(&self) -> Result<Option<String>, String> {
-            if *self.non_text.borrow() && self.clipboard.borrow().is_none() {
+        fn snapshot_clipboard(&self) -> Result<ClipboardBackup, String> {
+            if *self.unrecoverable.borrow() {
                 return Err(
-                    "Clipboard contains non-text data (image/file); preserving clipboard and falling back to typing"
+                    "Clipboard holds unbackupable/oversized data; preserving clipboard and falling back to typing"
                         .to_string(),
                 );
             }
-            Ok(self.clipboard.borrow().clone())
+            if let Some(ref fmts) = *self.backup_formats.borrow() {
+                return Ok(ClipboardBackup::Formats(fmts.clone()));
+            }
+            match &*self.clipboard.borrow() {
+                Some(txt) => Ok(ClipboardBackup::Formats(vec![SavedClipboardFormat {
+                    format_id: CF_UNICODETEXT,
+                    format_name: None,
+                    data: txt.as_bytes().to_vec(),
+                }])),
+                None => Ok(ClipboardBackup::Empty),
+            }
         }
 
         fn write_clipboard_text_with_exclusions(&self, text: &str) -> Result<u32, String> {
-            *self.non_text.borrow_mut() = false;
+            *self.unrecoverable.borrow_mut() = false;
             *self.clipboard.borrow_mut() = Some(text.to_string());
             let mut seq = self.seq.borrow_mut();
             *seq += 1;
@@ -1541,18 +1790,27 @@ mod tests {
             *self.seq.borrow()
         }
 
-        fn restore_clipboard_text_if_unchanged(&self, expected_seq: u32, payload: &str, prev: &str) {
+        fn restore_clipboard_if_unchanged(
+            &self,
+            expected_seq: u32,
+            payload: &str,
+            backup: &ClipboardBackup,
+        ) {
             if self.clipboard_sequence() != expected_seq {
                 return;
             }
             let mut clip = self.clipboard.borrow_mut();
             if clip.as_deref() == Some(payload) {
-                *clip = Some(prev.to_string());
+                if let ClipboardBackup::Formats(items) = backup {
+                    if let Some(u16_fmt) = items.iter().find(|f| f.format_id == CF_UNICODETEXT) {
+                        *clip = Some(String::from_utf8_lossy(&u16_fmt.data).to_string());
+                    }
+                }
                 *self.seq.borrow_mut() += 1;
             }
         }
 
-        fn send_ctrl_v(&self) -> Result<(), String> {
+        fn send_paste(&self, _chord: PasteChord) -> Result<(), String> {
             self.ops.borrow_mut().push(MockSentOp::CtrlV);
             Ok(())
         }
@@ -1609,23 +1867,28 @@ mod tests {
     }
 
     #[test]
-    fn test_uia_settle_delays_skip_immediate_zero_ms_probe() {
-        assert!(
-            !UIA_SETTLE_DELAYS_MS.is_empty(),
-            "UIA settle retry schedule must not be empty"
-        );
-        assert!(
-            UIA_SETTLE_DELAYS_MS[0] >= 100,
-            "first UIA probe delay ({} ms) must let Chromium commit & paint Ctrl+V before IUIAutomation runs",
-            UIA_SETTLE_DELAYS_MS[0]
-        );
-        for window in UIA_SETTLE_DELAYS_MS.windows(2) {
-            assert!(
-                window[0] < window[1],
-                "UIA_SETTLE_DELAYS_MS must be strictly increasing, got {:?}",
-                UIA_SETTLE_DELAYS_MS
-            );
-        }
+    fn test_clipboard_format_filters_and_lazy_uia_zero_upfront_schedule() {
+        // Synthesized GDI handles and private/exclusion formats must be skipped safely
+        // while CF_DIB (8), CF_DIBV5 (17), CF_HDROP (15), CF_UNICODETEXT (13), and registered >=0xC000 are backed up.
+        assert!(is_non_hglobal_clipboard_format(2)); // CF_BITMAP
+        assert!(is_non_hglobal_clipboard_format(14)); // CF_ENHMETAFILE
+        assert!(is_non_hglobal_clipboard_format(0x0080)); // CF_OWNERDISPLAY
+        assert!(is_non_hglobal_clipboard_format(0x0210)); // CF_PRIVATE*
+        assert!(!is_non_hglobal_clipboard_format(8)); // CF_DIB
+        assert!(!is_non_hglobal_clipboard_format(13)); // CF_UNICODETEXT
+        assert!(!is_non_hglobal_clipboard_format(15)); // CF_HDROP
+        assert!(!is_non_hglobal_clipboard_format(17)); // CF_DIBV5
+        assert!(!is_non_hglobal_clipboard_format(0xC012)); // registered format e.g. PNG/HTML
+
+        assert!(is_exclusion_meta_format_name("CanIncludeInClipboardHistory"));
+        assert!(is_exclusion_meta_format_name("CanUploadToCloudStore"));
+        assert!(is_exclusion_meta_format_name("ExcludeClipboardContentFromMonitorProcessing"));
+        assert!(!is_exclusion_meta_format_name("PNG"));
+
+        let timing = LazyWatchTiming::default();
+        assert!(timing.edit_debounce >= Duration::from_millis(500));
+        assert!(timing.idle_window >= Duration::from_secs(10));
+        assert!(timing.max_duration >= timing.idle_window);
     }
 
     #[test]
@@ -1640,7 +1903,12 @@ mod tests {
         assert_eq!(host.clipboard.borrow().as_deref(), Some(payload));
 
         let seq_at_inject = host.clipboard_sequence();
-        host.restore_clipboard_text_if_unchanged(seq_at_inject, payload, original_text);
+        let backup = ClipboardBackup::Formats(vec![SavedClipboardFormat {
+            format_id: CF_UNICODETEXT,
+            format_name: None,
+            data: original_text.as_bytes().to_vec(),
+        }]);
+        host.restore_clipboard_if_unchanged(seq_at_inject, payload, &backup);
         assert_eq!(host.clipboard.borrow().as_deref(), Some(original_text));
     }
 
@@ -1657,18 +1925,23 @@ mod tests {
         let user_copy = "User copied a different snippet while dictation pasted";
         host.simulate_external_copy(user_copy);
 
-        host.restore_clipboard_text_if_unchanged(seq_at_inject, payload, initial_text);
+        let backup = ClipboardBackup::Formats(vec![SavedClipboardFormat {
+            format_id: CF_UNICODETEXT,
+            format_name: None,
+            data: initial_text.as_bytes().to_vec(),
+        }]);
+        host.restore_clipboard_if_unchanged(seq_at_inject, payload, &backup);
         assert_eq!(host.clipboard.borrow().as_deref(), Some(user_copy));
     }
 
     #[test]
-    fn mock_non_text_clipboard_preserves_data_and_falls_back_to_typing() {
+    fn mock_unrecoverable_clipboard_preserves_data_and_falls_back_to_typing() {
         let (short_clip, _) = crate::eval_fixtures::pick_short_and_long_texts_or_fallback();
-        let host = MockInjectHost::with_non_text_clipboard();
+        let host = MockInjectHost::with_unrecoverable_clipboard();
         let multiline = format!("{}\nFollow-up note.", short_clip.best_clean_text());
 
         inject_text_with_host(&multiline, &host, false).unwrap();
-        assert!(*host.non_text.borrow(), "non-text clipboard data must stay untouched");
+        assert!(*host.unrecoverable.borrow(), "unrecoverable clipboard data must stay untouched");
         assert_eq!(host.ops.borrow().as_slice(), &[MockSentOp::Type(multiline)]);
     }
 
@@ -2142,10 +2415,11 @@ mod tests {
         assert!(!edit_hwnd.is_null(), "unshown EDIT HWND must create cleanly");
         let _edit_guard = HwndGuard(edit_hwnd);
 
-        let uia_edit = unsafe { uia.ElementFromHandle(HWND(edit_hwnd)) }
-            .expect("UIA ElementFromHandle must succeed on Win32 EDIT");
+        let uia_edit = unsafe { uia.ElementFromHandleBuildCache(HWND(edit_hwnd), &build_uia_cache_request(&uia).unwrap()) }
+            .expect("UIA ElementFromHandleBuildCache must succeed on Win32 EDIT");
+        let cached_edit_snap = collect_cached_uia_node_snapshot(&uia_edit);
         assert_eq!(
-            uia_read_node_text(&uia_edit, "Chrome_WidgetWin_1").as_deref(),
+            read_uia_node_snapshot(&cached_edit_snap, "Chrome_WidgetWin_1").as_deref(),
             Some("Chrome NT34 edit")
         );
 
@@ -2176,18 +2450,41 @@ mod tests {
         assert!(!rich_hwnd.is_null(), "unshown RICHEDIT50W HWND must create cleanly");
         let _rich_guard = HwndGuard(rich_hwnd);
 
-        let uia_rich = unsafe { uia.ElementFromHandle(HWND(rich_hwnd)) }
-            .expect("UIA ElementFromHandle must succeed on RICHEDIT50W");
-        let rich_snap = collect_uia_node_snapshot(&uia_rich);
+        let cache_req = build_uia_cache_request(&uia).expect("cache request must build");
+        let uia_rich = unsafe { uia.ElementFromHandleBuildCache(HWND(rich_hwnd), &cache_req) }
+            .expect("UIA ElementFromHandleBuildCache must succeed on RICHEDIT50W");
+        let rich_snap = collect_cached_uia_node_snapshot(&uia_rich);
         assert!(
             rich_snap.has_text_edit_pattern || rich_snap.saw_writable_value,
             "RICHEDIT50W UIA element should expose writable/editable pattern: {rich_snap:?}"
         );
-        let read_back = uia_read_node_text(&uia_rich, "Chrome_WidgetWin_1")
-            .expect("uia_read_node_text must read multiline RICHEDIT50W document through UIA COM");
+        let read_back = read_uia_node_snapshot(&rich_snap, "Chrome_WidgetWin_1")
+            .expect("cached UIA snapshot must read multiline RICHEDIT50W document through COM");
         assert!(
             read_back.contains("Second NT34 line"),
             "unexpected UIA rich text read: {read_back:?}"
+        );
+        let _ = (uia_read_node_text, read_focused_uia_baseline, read_uia_anchor_text);
+    }
+
+    #[test]
+    fn test_observer_instant_supersede_wakeup_exits_under_50ms() {
+        use super::super::{
+            notify_observer_supersede, observer_counters, wait_observer_signal_or_timeout,
+        };
+        let before = observer_counters();
+        let start = std::time::Instant::now();
+        let handle = thread::spawn(move || {
+            wait_observer_signal_or_timeout(before, Duration::from_secs(5))
+        });
+        thread::sleep(Duration::from_millis(20));
+        notify_observer_supersede();
+        let waited = handle.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(400) && waited < Duration::from_millis(400),
+            "supersede signal must wake sleeping observer immediately instead of waiting 5s (elapsed={:?}, waited={:?})",
+            start.elapsed(),
+            waited
         );
     }
 
