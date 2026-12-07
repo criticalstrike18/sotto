@@ -8428,6 +8428,7 @@ fn load_or_create_ipc_token() -> String {
     // 2. Load persisted customization settings, then initialize the in-memory
     // audio recorder with the selected capture strategy.
     let app_cfg = config::AppConfig::load();
+    startup::reconcile_startup_registration();
     ACTIVE_CAPTURE_MODE.store(app_cfg.capture_mode.as_i32() as u8, Ordering::Relaxed);
     telemetry::init(app_cfg.telemetry_enabled);
     media::init(app_cfg.media_pause_enabled);
