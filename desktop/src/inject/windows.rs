@@ -772,10 +772,10 @@ fn collect_uia_node_snapshot(node: &windows::Win32::UI::Accessibility::IUIAutoma
         .map(|ct| ct.0)
         .unwrap_or(0);
     let aria_role = unsafe { node.CurrentAriaRole() }
-        .map(|b| b.to_string())
+        .map(|b| b.display().to_string())
         .unwrap_or_default();
     let aria_readonly = unsafe { node.CurrentAriaProperties() }
-        .map(|b| aria_properties_is_readonly(&b.to_string()))
+        .map(|b| aria_properties_is_readonly(&b.display().to_string()))
         .unwrap_or(false);
     let has_text_edit_pattern = unsafe { node.GetCurrentPattern(UIA_TextEditPatternId) }.is_ok();
 
@@ -791,7 +791,7 @@ fn collect_uia_node_snapshot(node: &windows::Win32::UI::Accessibility::IUIAutoma
             if !ro {
                 saw_writable_value = true;
                 if let Ok(val) = unsafe { vp.CurrentValue() } {
-                    value_text = Some(val.to_string());
+                    value_text = Some(val.display().to_string());
                 }
             }
         }
@@ -803,7 +803,7 @@ fn collect_uia_node_snapshot(node: &windows::Win32::UI::Accessibility::IUIAutoma
             if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
                 if let Ok(range) = unsafe { tp.DocumentRange() } {
                     if let Ok(bstr) = unsafe { range.GetText((MAX_OBSERVER_TEXT_CHARS + 1) as i32) } {
-                        text_pattern_text = Some(bstr.to_string());
+                        text_pattern_text = Some(bstr.display().to_string());
                     }
                 }
             }
@@ -881,10 +881,10 @@ fn collect_cached_uia_node_snapshot(
         .map(|ct| ct.0)
         .unwrap_or(0);
     let aria_role = unsafe { node.CachedAriaRole() }
-        .map(|b| b.to_string())
+        .map(|b| b.display().to_string())
         .unwrap_or_default();
     let aria_readonly = unsafe { node.CachedAriaProperties() }
-        .map(|b| aria_properties_is_readonly(&b.to_string()))
+        .map(|b| aria_properties_is_readonly(&b.display().to_string()))
         .unwrap_or(false);
     let has_text_edit_pattern = unsafe { node.GetCachedPattern(UIA_TextEditPatternId) }.is_ok();
 
@@ -901,7 +901,7 @@ fn collect_cached_uia_node_snapshot(
                 if !ro {
                     saw_writable_value = true;
                     if let Ok(val) = unsafe { vp.CachedValue() } {
-                        value_text = Some(val.to_string());
+                        value_text = Some(val.display().to_string());
                     }
                 }
             }
@@ -914,7 +914,7 @@ fn collect_cached_uia_node_snapshot(
             if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
                 if let Ok(range) = unsafe { tp.DocumentRange() } {
                     if let Ok(bstr) = unsafe { range.GetText((MAX_OBSERVER_TEXT_CHARS + 1) as i32) } {
-                        text_pattern_text = Some(bstr.to_string());
+                        text_pattern_text = Some(bstr.display().to_string());
                     }
                 }
             }
