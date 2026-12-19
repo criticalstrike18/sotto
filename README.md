@@ -58,7 +58,7 @@ All numbers below come directly from v0.1.2 `--release` runs executed on Decembe
 
 ### End-to-End Local Eval (`sotto-eval --release`, 3 consecutive runs)
 
-- **Dataset**: `desktop/evals/golden_clips.jsonl` — 30 real spoken audio clips totaling **816.52 s** (~13.6 minutes)
+- **Dataset**: [`criticalstrike18/sotto-evals`](https://github.com/criticalstrike18/sotto-evals) → `desktop/evals/golden_clips.jsonl` — 30 real spoken audio clips totaling **816.52 s** (~13.6 minutes). Clone the public dataset into `desktop/evals/` to reproduce.
 - **Hardware / Config**: NVIDIA RTX 3050 Laptop GPU (4 GB VRAM), Windows 11, `parakeet-tdt-0.6b-v2` (`FP16`, `TensorRT-RTX`, `--trim-between`)
 
 | Metric | Run 1 | Run 2 | Run 3 | Notes |
@@ -160,6 +160,7 @@ cargo test --manifest-path desktop/Cargo.toml --no-fail-fast
 cargo test --manifest-path desktop/Cargo.toml --release --test pipeline_perf -- --nocapture
 
 # Local 30-clip accuracy & speed evaluation (requires local model artifacts)
+git clone https://github.com/criticalstrike18/sotto-evals.git desktop/evals
 cargo run --manifest-path desktop/Cargo.toml --release --bin sotto-eval -- \
   --dataset=desktop/evals/golden_clips.jsonl --trim-between
 ```

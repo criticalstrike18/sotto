@@ -39,7 +39,7 @@ Sotto is a native Rust + Slint desktop voice-to-text application featuring local
   `cargo test --manifest-path desktop/Cargo.toml --no-fail-fast`
 - Headless pipeline microbenchmarks (`desktop/tests/pipeline_perf.rs`, 9 tests):
   `cargo test --manifest-path desktop/Cargo.toml --release --test pipeline_perf -- --nocapture`
-- Local 30-clip benchmark (`desktop/src/bin/sotto_eval.rs` against `desktop/evals/golden_clips.jsonl`, 816.52s audio):
+- Local 30-clip benchmark (`desktop/src/bin/sotto_eval.rs` against `desktop/evals/golden_clips.jsonl`, 816.52s audio; public dataset: https://github.com/criticalstrike18/sotto-evals, clone into `desktop/evals/`):
   `cargo run --manifest-path desktop/Cargo.toml --release --bin sotto-eval -- --dataset=desktop/evals/golden_clips.jsonl --trim-between`
 
 ## Platform & CI Rules
