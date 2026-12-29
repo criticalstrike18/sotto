@@ -2363,7 +2363,9 @@ enum KvTensor {
 impl KvTensor {
     fn zeros(dtype: TensorElementType, batch: usize, heads: usize, seq: usize, dim: usize) -> Self {
         match dtype {
-            TensorElementType::Float16 => Self::F16(Array4::<f16>::zeros((batch, heads, seq, dim))),
+            TensorElementType::Float16 => {
+                Self::F16(Array4::from_elem((batch, heads, seq, dim), f16::ZERO))
+            }
             _ => Self::F32(Array4::<f32>::zeros((batch, heads, seq, dim))),
         }
     }
