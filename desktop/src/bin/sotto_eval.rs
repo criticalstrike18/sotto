@@ -16,7 +16,7 @@ use sotto_desktop::config::AppConfig;
 use sotto_desktop::eval_fixtures::{synth_speech_mono, synthetic_fallback_clips};
 use sotto_desktop::router::hardware::detect_hardware_profile;
 use sotto_desktop::router::local_catalog::{
-    find_model, find_precision, ExecutionBackend, PrecisionTier,
+    find_model, find_precision, resolve_precision_for_hardware, ExecutionBackend, PrecisionTier,
 };
 use sotto_desktop::router::local_downloader::{
     download_runtime_and_model, is_model_and_runtime_ready, LocalSetupProgress,
@@ -1163,7 +1163,13 @@ fn main() -> Result<(), String> {
     }
 
     let hw = detect_hardware_profile();
-    let requested_backend = args.backend.unwrap_or(hw.preferred_backend);
+    let requested_backend = args.backend.unwrap_or_else(|| {
+        find_model(&args.model_id)
+            .and_then(|ms| find_precision(ms, args.precision))
+            .and_then(|ps| resolve_precision_for_hardware(ps, hw))
+            .map(|r| r.backend)
+            .unwrap_or(hw.preferred_backend)
+    });
 
     if args.download {
         let model_spec = find_model(&args.model_id)

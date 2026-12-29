@@ -97,6 +97,8 @@ fn estimated_model_vram_mb(precision: router::local_catalog::PrecisionTier) -> f
         router::local_catalog::PrecisionTier::Int8 => 850.0,
         router::local_catalog::PrecisionTier::Fp16 => 1450.0,
         router::local_catalog::PrecisionTier::Fp32 => 2400.0,
+        router::local_catalog::PrecisionTier::Q4f16 => 1700.0,
+        router::local_catalog::PrecisionTier::Q4 => 2400.0,
     }
 }
 
@@ -1700,6 +1702,14 @@ fn local_models_equal(model: &ModelRc<LocalModelItem>, next: &[LocalModelItem]) 
                 && e.fp32_badge == n.fp32_badge
                 && e.fp32_downloaded == n.fp32_downloaded
                 && e.fp32_selected == n.fp32_selected
+                && e.has_q4f16 == n.has_q4f16
+                && e.q4f16_badge == n.q4f16_badge
+                && e.q4f16_downloaded == n.q4f16_downloaded
+                && e.q4f16_selected == n.q4f16_selected
+                && e.has_q4 == n.has_q4
+                && e.q4_badge == n.q4_badge
+                && e.q4_downloaded == n.q4_downloaded
+                && e.q4_selected == n.q4_selected
         })
     })
 }
@@ -2168,21 +2178,30 @@ fn sync_local_ui_state(
     use router::hardware::detect_hardware_profile;
     use router::language::language_display_name;
     use router::local_catalog::{
-        coerce_model_and_precision, find_model, find_precision, ranked_models_for_language_and_hardware,
-        resolve_precision_for_hardware, LocalCompany, PrecisionTier,
+        coerce_model_and_precision_for_company, find_model, find_precision,
+        ranked_models_for_language_and_hardware, resolve_precision_for_hardware, LocalCompany,
+        PrecisionTier,
     };
     use router::local_downloader::is_model_and_runtime_ready;
 
     let hw = detect_hardware_profile();
-    let company = LocalCompany::Nvidia;
+    let company = LocalCompany::from_id(&cfg.local_company);
     let lang = cfg.transcription_language.clone();
     let lang_label = language_display_name(&lang).to_ascii_uppercase();
 
-    s.set_local_company("nvidia".into());
+    s.set_local_company(company.id().into());
     s.set_local_hardware_summary(hw.capability_summary.clone().into());
-    s.set_local_section_title(format!("NVIDIA MODELS · {}", lang_label).into());
+    s.set_local_section_title(
+        format!("{} MODELS · {}", company.display_name().to_ascii_uppercase(), lang_label).into(),
+    );
 
-    let coerced = coerce_model_and_precision(&cfg.local_model_id, &cfg.local_precision, &lang, hw);
+    let coerced = coerce_model_and_precision_for_company(
+        company,
+        &cfg.local_model_id,
+        &cfg.local_precision,
+        &lang,
+        hw,
+    );
     let (sel_model_id, sel_prec) = match coerced {
         Some((m_id, p)) => {
             let changed = cfg.local_model_id != m_id || cfg.local_precision != p.id();
@@ -2231,6 +2250,8 @@ fn sync_local_ui_state(
         let (has_int8, int8_badge, int8_dl, int8_sel, int8_mb) = opt_for(PrecisionTier::Int8);
         let (has_fp16, fp16_badge, fp16_dl, fp16_sel, fp16_mb) = opt_for(PrecisionTier::Fp16);
         let (has_fp32, fp32_badge, fp32_dl, fp32_sel, fp32_mb) = opt_for(PrecisionTier::Fp32);
+        let (has_q4f16, q4f16_badge, q4f16_dl, q4f16_sel, q4f16_mb) = opt_for(PrecisionTier::Q4f16);
+        let (has_q4, q4_badge, q4_dl, q4_sel, q4_mb) = opt_for(PrecisionTier::Q4);
 
         if is_model_selected {
             if let Some(opt) = m.available_precisions.iter().find(|o| o.precision == sel_prec) {
@@ -2248,6 +2269,14 @@ fn sync_local_ui_state(
                 PrecisionTier::Fp32 => {
                     sel_ready = fp32_dl;
                     sel_download_mb = fp32_mb;
+                }
+                PrecisionTier::Q4f16 => {
+                    sel_ready = q4f16_dl;
+                    sel_download_mb = q4f16_mb;
+                }
+                PrecisionTier::Q4 => {
+                    sel_ready = q4_dl;
+                    sel_download_mb = q4_mb;
                 }
             }
         }
@@ -2272,6 +2301,14 @@ fn sync_local_ui_state(
             fp32_badge: fp32_badge.into(),
             fp32_downloaded: fp32_dl,
             fp32_selected: fp32_sel,
+            has_q4f16,
+            q4f16_badge: q4f16_badge.into(),
+            q4f16_downloaded: q4f16_dl,
+            q4f16_selected: q4f16_sel,
+            has_q4,
+            q4_badge: q4_badge.into(),
+            q4_downloaded: q4_dl,
+            q4_selected: q4_sel,
         });
     }
 
@@ -5020,6 +5057,7 @@ fn wire_studio_window(
 
     // Local Model callbacks (Company selection, Precision variant selection, Download+Warmup, Cancel, Delete)
     let s_weak_lc = s_weak.clone();
+    let engine_state_lc = Arc::clone(engine_state);
     studio.on_select_local_company(move |company| {
         if let Some(s) = s_weak_lc.upgrade() {
             let mut cfg = match config::AppConfig::update_locked(|cfg| {
@@ -5030,6 +5068,9 @@ fn wire_studio_window(
                 Err(_) => config::AppConfig::load(),
             };
             sync_local_ui_state(&s, &mut cfg, None, true);
+            if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
+                spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lc), "company_selected");
+            }
             telemetry::record_event(
                 "local_company_selected",
                 serde_json::json!({ "company": cfg.local_company }),
@@ -5261,6 +5302,7 @@ fn wire_studio_window(
                         Ok(active_backend) => {
                             let mut cfg = match config::AppConfig::update_locked(|cfg| {
                                 cfg.active_provider = router::PROVIDER_LOCAL.to_string();
+                                cfg.local_company = model_spec.company.id().to_string();
                                 cfg.local_model_id = model_spec.id.to_string();
                                 cfg.local_precision = prec.id().to_string();
                                 cfg.clone()
@@ -5293,10 +5335,29 @@ fn wire_studio_window(
                             s2.set_provider_status_ok(true);
                         }
                         Err(e) => {
-                            let mut cfg = config::AppConfig::load();
+                            let needs_restart = e.contains("Restart Sotto once");
+                            let mut cfg = if needs_restart {
+                                match config::AppConfig::update_locked(|cfg| {
+                                    cfg.active_provider = router::PROVIDER_LOCAL.to_string();
+                                    cfg.local_company = model_spec.company.id().to_string();
+                                    cfg.local_model_id = model_spec.id.to_string();
+                                    cfg.local_precision = prec.id().to_string();
+                                    cfg.clone()
+                                }) {
+                                    Ok(c) => c,
+                                    Err(_) => config::AppConfig::load(),
+                                }
+                            } else {
+                                config::AppConfig::load()
+                            };
                             sync_local_ui_state(&s2, &mut cfg, None, false);
-                            s2.set_provider_status(format!("✗ Local setup error: {}", e).into());
-                            s2.set_provider_status_ok(false);
+                            if needs_restart {
+                                s2.set_provider_status(format!("✓ Downloaded! {}", e).into());
+                                s2.set_provider_status_ok(true);
+                            } else {
+                                s2.set_provider_status(format!("✗ Local setup error: {}", e).into());
+                                s2.set_provider_status_ok(false);
+                            }
                         }
                     }
                     wake_scroll_driver();
@@ -7760,9 +7821,14 @@ fn main() -> Result<(), slint::PlatformError> {
             }),
         );
 
+        let resolved_backend = router::local_catalog::find_model(&model_id)
+            .and_then(|ms| router::local_catalog::find_precision(ms, prec))
+            .and_then(|ps| router::local_catalog::resolve_precision_for_hardware(ps, hw))
+            .map(|r| r.backend)
+            .unwrap_or(hw.preferred_backend);
         let eng = router::local_engine::LocalSttEngine::new();
         let active_backend = eng
-            .warmup_and_load(&model_id, prec, hw.preferred_backend, None)
+            .warmup_and_load(&model_id, prec, resolved_backend, None)
             .map_err(slint::PlatformError::Other)?;
         let warmup_steps = eng.take_last_warmup_steps();
 
@@ -8090,7 +8156,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ]))));
         studio.set_gemini_models(slint::ModelRc::from(std::rc::Rc::new(slint::VecModel::from(vec![
             slint::SharedString::from("gemini-3.5-transcribe"),
-            slint::SharedString::from("gemini-2.5-flash"),
+            slint::SharedString::from("gemini-3.5-flash-lite"),
         ]))));
         studio.set_groq_model_index(0);
         studio.set_gemini_model_index(0);
@@ -8860,7 +8926,8 @@ fn load_or_create_ipc_token() -> String {
     )));
     if let Ok(mut t) = transcriber.lock() {
         let hw = router::hardware::detect_hardware_profile();
-        if let Some((lmodel, lprec)) = router::local_catalog::coerce_model_and_precision(
+        if let Some((lmodel, lprec)) = router::local_catalog::coerce_model_and_precision_for_company(
+            router::local_catalog::LocalCompany::from_id(&app_cfg.local_company),
             &app_cfg.local_model_id,
             &app_cfg.local_precision,
             &app_cfg.transcription_language,

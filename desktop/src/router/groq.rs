@@ -350,7 +350,7 @@ impl GroqClient {
         })
     }
 
-    /// Uses Groq's high-speed LLM (Qwen 2.5 / GPT-OSS) to polish, punctuate, or format transcriptions.
+    /// Uses Groq's high-speed LLM (Qwen 3.8 / GPT-OSS) to polish, punctuate, or format transcriptions.
     pub async fn rewrite_or_format(
         &self,
         text: &str,
@@ -388,15 +388,7 @@ impl GroqClient {
         };
 
         let framed_user_prompt = format!("<transcript>\n{}\n</transcript>", text);
-        let payload = serde_json::json!({
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": framed_user_prompt}
-            ],
-            "temperature": 0.0,
-            "max_tokens": max_tokens
-        });
+        let payload = build_rewrite_payload(model, &system_prompt, &framed_user_prompt, max_tokens);
 
         let chat_endpoint = self
             .chat_endpoint_override
@@ -558,6 +550,31 @@ pub(crate) fn merge_vocab_and_session(
     merged
 }
 
+/// Builds the Groq chat-completions payload with explicit low/disabled reasoning effort
+/// so thinking tokens do not burn Sotto's 1.45s post-processing budget.
+fn build_rewrite_payload(
+    model: &str,
+    system_prompt: &str,
+    framed_user_prompt: &str,
+    max_tokens: u32,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": framed_user_prompt}
+        ],
+        "temperature": 0.0,
+        "max_tokens": max_tokens
+    });
+    if model.contains("gpt-oss") {
+        payload["reasoning_effort"] = serde_json::json!("low");
+    } else if model.contains("qwen3.8") {
+        payload["reasoning_effort"] = serde_json::json!("none");
+    }
+    payload
+}
+
 /// Builds a Whisper prompt staying well inside its ~224-token budget while combining
 /// optional custom vocabulary biasing and any chunk-continuation tail.
 #[cfg(test)]
@@ -670,5 +687,20 @@ mod tests {
             None,
         );
         assert!(ctx_prompt.starts_with("App: Code - filter.rs - whiper-mobile. Vocabulary: Sotto, TensorRT, evals."));
+    }
+
+    #[test]
+    fn groq_rewrite_payload_sets_reasoning_effort() {
+        let gpt_120 = build_rewrite_payload("openai/gpt-oss-120b", "sys", "usr", 256);
+        assert_eq!(gpt_120["reasoning_effort"], "low");
+
+        let gpt_20 = build_rewrite_payload("openai/gpt-oss-20b", "sys", "usr", 256);
+        assert_eq!(gpt_20["reasoning_effort"], "low");
+
+        let qwen = build_rewrite_payload("qwen/qwen3.8-27b", "sys", "usr", 128);
+        assert_eq!(qwen["reasoning_effort"], "none");
+
+        let other = build_rewrite_payload("llama-custom", "sys", "usr", 128);
+        assert!(other.get("reasoning_effort").is_none());
     }
 }

@@ -1745,6 +1745,45 @@ export component StudioWindow inherits Window {
                                         }
                                     }
                                 }
+
+                                Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: root.local-company == "cohere" ? Theme.selected-bg : Theme.sunken-bg;
+                                    border-width: 1px;
+                                    border-color: root.local-company == "cohere" ? Theme.accent : Theme.line;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-12;
+                                        padding-right: Theme.space-12;
+                                        spacing: Theme.space-8;
+                                        alignment: center;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Image {
+                                                source: @image-url("../assets/icons/cohere.svg");
+                                                width: 16px;
+                                                height: 16px;
+                                                image-fit: contain;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Cohere";
+                                            font-size: Theme.type-label.size;
+                                            font-weight: 600;
+                                            color: Theme.ink-primary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-local-company("cohere");
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -1769,7 +1808,7 @@ export component StudioWindow inherits Window {
                                 spacing: Theme.space-4;
 
                                 Text {
-                                    text: "Selected language is not supported by NVIDIA local models yet.";
+                                    text: "Selected language is not supported by this local engine yet.";
                                     font-size: Theme.type-title.size;
                                     font-weight: 600;
                                     color: Theme.ink-primary;
@@ -1979,6 +2018,86 @@ export component StudioWindow inherits Window {
                                                 enabled: !root.local-downloading;
                                                 clicked => {
                                                     root.select-local-variant(lm.id, "fp32");
+                                                }
+                                            }
+                                        }
+
+                                        if lm.has-q4f16 : Rectangle {
+                                            height: 30px;
+                                            border-radius: Theme.radius-sm;
+                                            background: lm.q4f16-selected ? Theme.chrome-bg : Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: lm.q4f16-selected ? Theme.accent : (lm.q4f16-downloaded ? Theme.success-deep : Theme.line);
+                                            opacity: root.local-downloading && !lm.q4f16-selected ? 0.5 : 1.0;
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                spacing: Theme.space-6;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: "Q4F16 · " + lm.q4f16-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: lm.q4f16-selected ? 600 : 500;
+                                                    color: lm.q4f16-selected ? Theme.ink-primary : Theme.ink-alt;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if lm.q4f16-downloaded : Text {
+                                                    text: "✓";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 700;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            q4f16-touch := TouchArea {
+                                                enabled: !root.local-downloading;
+                                                clicked => {
+                                                    root.select-local-variant(lm.id, "q4f16");
+                                                }
+                                            }
+                                        }
+
+                                        if lm.has-q4 : Rectangle {
+                                            height: 30px;
+                                            border-radius: Theme.radius-sm;
+                                            background: lm.q4-selected ? Theme.chrome-bg : Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: lm.q4-selected ? Theme.accent : (lm.q4-downloaded ? Theme.success-deep : Theme.line);
+                                            opacity: root.local-downloading && !lm.q4-selected ? 0.5 : 1.0;
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                spacing: Theme.space-6;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: "Q4 · " + lm.q4-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: lm.q4-selected ? 600 : 500;
+                                                    color: lm.q4-selected ? Theme.ink-primary : Theme.ink-alt;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if lm.q4-downloaded : Text {
+                                                    text: "✓";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 700;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            q4-touch := TouchArea {
+                                                enabled: !root.local-downloading;
+                                                clicked => {
+                                                    root.select-local-variant(lm.id, "q4");
                                                 }
                                             }
                                         }
@@ -2621,7 +2740,7 @@ export component StudioWindow inherits Window {
                                             border-color: root.post-process-llm-model == "qwen/qwen3.8-27b" ? Theme.accent : Theme.line;
                                             horizontal-stretch: 1;
                                             Text {
-                                                text: "qwen/qwen3.8-27b (Recommended)";
+                                                text: "qwen/qwen3.8-27b (Rec)";
                                                 font-size: Theme.type-body.size;
                                                 font-family: Theme.font-mono;
                                                 font-weight: root.post-process-llm-model == "qwen/qwen3.8-27b" ? 600 : 400;
@@ -2632,6 +2751,29 @@ export component StudioWindow inherits Window {
                                             TouchArea {
                                                 clicked => {
                                                     root.set-post-process-model("qwen/qwen3.8-27b");
+                                                }
+                                            }
+                                        }
+                                        // GPT-OSS 20B (fastest / lowest cost)
+                                        Rectangle {
+                                            height: 32px;
+                                            border-radius: Theme.radius-sm;
+                                            background: root.post-process-llm-model == "openai/gpt-oss-20b" ? Theme.selected-bg : Theme.chrome-bg;
+                                            border-width: 1px;
+                                            border-color: root.post-process-llm-model == "openai/gpt-oss-20b" ? Theme.accent : Theme.line;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: "openai/gpt-oss-20b (Fast)";
+                                                font-size: Theme.type-body.size;
+                                                font-family: Theme.font-mono;
+                                                font-weight: root.post-process-llm-model == "openai/gpt-oss-20b" ? 600 : 400;
+                                                color: root.post-process-llm-model == "openai/gpt-oss-20b" ? Theme.accent : Theme.ink-primary;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.set-post-process-model("openai/gpt-oss-20b");
                                                 }
                                             }
                                         }
@@ -2685,49 +2827,26 @@ export component StudioWindow inherits Window {
                                                 }
                                             }
                                         }
-                                        // Gemini 2.5 Pro
+                                        // Gemini 3.8 Flash
                                         Rectangle {
                                             height: 32px;
                                             border-radius: Theme.radius-sm;
-                                            background: root.post-process-llm-model == "gemini-2.5-pro" ? Theme.selected-bg : Theme.chrome-bg;
+                                            background: root.post-process-llm-model == "gemini-3.8-flash" ? Theme.selected-bg : Theme.chrome-bg;
                                             border-width: 1px;
-                                            border-color: root.post-process-llm-model == "gemini-2.5-pro" ? Theme.accent : Theme.line;
+                                            border-color: root.post-process-llm-model == "gemini-3.8-flash" ? Theme.accent : Theme.line;
                                             horizontal-stretch: 1;
                                             Text {
-                                                text: "gemini-2.5-pro (High Limits)";
+                                                text: "gemini-3.8-flash (High Precision)";
                                                 font-size: Theme.type-body.size;
                                                 font-family: Theme.font-mono;
-                                                font-weight: root.post-process-llm-model == "gemini-2.5-pro" ? 600 : 400;
-                                                color: root.post-process-llm-model == "gemini-2.5-pro" ? Theme.accent : Theme.ink-primary;
+                                                font-weight: root.post-process-llm-model == "gemini-3.8-flash" ? 600 : 400;
+                                                color: root.post-process-llm-model == "gemini-3.8-flash" ? Theme.accent : Theme.ink-primary;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
                                             }
                                             TouchArea {
                                                 clicked => {
-                                                    root.set-post-process-model("gemini-2.5-pro");
-                                                }
-                                            }
-                                        }
-                                        // Gemini 2.0 Flash
-                                        Rectangle {
-                                            height: 32px;
-                                            border-radius: Theme.radius-sm;
-                                            background: root.post-process-llm-model == "gemini-2.0-flash" ? Theme.selected-bg : Theme.chrome-bg;
-                                            border-width: 1px;
-                                            border-color: root.post-process-llm-model == "gemini-2.0-flash" ? Theme.accent : Theme.line;
-                                            horizontal-stretch: 1;
-                                            Text {
-                                                text: "gemini-2.0-flash";
-                                                font-size: Theme.type-body.size;
-                                                font-family: Theme.font-mono;
-                                                font-weight: root.post-process-llm-model == "gemini-2.0-flash" ? 600 : 400;
-                                                color: root.post-process-llm-model == "gemini-2.0-flash" ? Theme.accent : Theme.ink-primary;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                            TouchArea {
-                                                clicked => {
-                                                    root.set-post-process-model("gemini-2.0-flash");
+                                                    root.set-post-process-model("gemini-3.8-flash");
                                                 }
                                             }
                                         }

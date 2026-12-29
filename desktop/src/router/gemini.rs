@@ -467,7 +467,7 @@ impl GeminiClient {
                 .post(&endpoint)
                 .header("x-goog-api-key", key.as_str())
                 .json(&payload)
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_millis(1450))
                 .send()
                 .await
                 .map_err(|e| format!("Gemini LLM HTTP request failed: {}", e));

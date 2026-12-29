@@ -14,11 +14,11 @@ use crate::router::local_downloader::{
     LocalSetupProgress, SetupProgressCallback, RUNTIME_MANIFEST_VERSION,
 };
 use half::f16;
-use ndarray::{s, Array, Array1, Array2, Array3, ArrayD, ArrayView, Dimension, Ix2, Ix3};
+use ndarray::{s, Array, Array1, Array2, Array3, Array4, ArrayD, ArrayView, Dimension, Ix2, Ix3, Ix4};
 use ort::environment::Environment;
 use ort::ep;
 use ort::session::builder::GraphOptimizationLevel;
-use ort::session::{Session, SessionInputValue, SessionOutputs};
+use ort::session::{Session, SessionInputValue, SessionInputs, SessionOutputs};
 use ort::value::{DynValue, Tensor, TensorElementType};
 use std::collections::HashMap;
 use std::fs;
@@ -88,6 +88,64 @@ fn default_max_tokens() -> usize {
     10
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct CohereGenerationConfig {
+    #[serde(default)]
+    max_length: Option<usize>,
+    #[serde(default)]
+    eos_token_id: Option<usize>,
+}
+
+struct CohereTokenizer {
+    id_to_token: Vec<String>,
+    is_special: Vec<bool>,
+    token_to_id: HashMap<String, usize>,
+}
+
+impl CohereTokenizer {
+    fn decode_tokens(&self, token_ids: &[usize]) -> String {
+        let mut out = String::new();
+        let mut pending_bytes: Vec<u8> = Vec::new();
+        let flush_bytes = |pending: &mut Vec<u8>, dst: &mut String| {
+            if !pending.is_empty() {
+                dst.push_str(&String::from_utf8_lossy(pending));
+                pending.clear();
+            }
+        };
+
+        for &id in token_ids {
+            let Some(tok) = self.id_to_token.get(id) else {
+                continue;
+            };
+            if self.is_special.get(id).copied().unwrap_or(false)
+                || tok.is_empty()
+                || tok == "<unk>"
+                || tok == "<pad>"
+                || tok == "<|endoftext|>"
+                || (tok.starts_with("<|") && tok.ends_with("|>"))
+            {
+                continue;
+            }
+            if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+                if let Ok(byte) = u8::from_str_radix(&tok[3..5], 16) {
+                    pending_bytes.push(byte);
+                    continue;
+                }
+            }
+            flush_bytes(&mut pending_bytes, &mut out);
+            for ch in tok.chars() {
+                if ch == '▁' {
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        flush_bytes(&mut pending_bytes, &mut out);
+        out.strip_prefix(' ').unwrap_or(&out).trim_end().to_string()
+    }
+}
+
 struct EnvHolder {
     dll_path: PathBuf,
     backend_family: ExecutionBackend,
@@ -107,7 +165,7 @@ struct LoadedModel {
     backend: ExecutionBackend,
     arch: LocalModelArch,
     max_tokens_per_step: usize,
-    preprocessor_path: PathBuf,
+    preprocessor_path: Option<PathBuf>,
     decoder_path: PathBuf,
     intra_threads: usize,
     preprocessor: Option<Session>,
@@ -117,6 +175,9 @@ struct LoadedModel {
     vocab: Vec<String>,
     token_to_id: HashMap<String, usize>,
     blank_id: usize,
+    cohere_tokenizer: Option<CohereTokenizer>,
+    cohere_max_length: usize,
+    cohere_eos_id: usize,
     last_used: Instant,
 }
 
@@ -360,7 +421,8 @@ impl LocalSttEngine {
                             && m.precision == precision
                             && m.backend == requested_backend =>
                     {
-                        needs_resume = m.preprocessor.is_none() || m.decoder.is_none();
+                        needs_resume = (m.preprocessor_path.is_some() && m.preprocessor.is_none())
+                            || m.decoder.is_none();
                         m.last_used = Instant::now();
                         true
                     }
@@ -424,7 +486,12 @@ impl LocalSttEngine {
             crate::trim_working_set();
         }
 
-        let preprocessor_path = shared_models_dir().join(model_spec.preprocessor_filename);
+        let is_cohere = model_spec.arch == LocalModelArch::CohereAsrV2;
+        let preprocessor_path = if is_cohere {
+            None
+        } else {
+            Some(shared_models_dir().join(model_spec.preprocessor_filename))
+        };
         let encoder_path = artifact_target_path(
             model_spec,
             precision,
@@ -444,21 +511,46 @@ impl LocalSttEngine {
                 .ok_or_else(|| "Decoder artifact missing from catalog".to_string())?,
         );
         let model_root = crate::router::local_downloader::model_dir(model_spec.id, precision);
-        let vocab_path = model_root.join("vocab.txt");
-        let config_path = model_root.join("config.json");
 
-        let (vocab, token_to_id, blank_id) = load_vocab_txt(&vocab_path)?;
-        let nemo_cfg = fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<NeMoConfig>(&raw).ok());
-        let features_size = nemo_cfg
-            .as_ref()
-            .and_then(|c| c.features_size)
-            .unwrap_or(model_spec.features_size);
-        let max_tokens_per_step = nemo_cfg
-            .as_ref()
-            .map(|c| c.max_tokens_per_step.clamp(1, 20))
-            .unwrap_or(10);
+        let (vocab, token_to_id, blank_id, cohere_tokenizer, cohere_max_length, cohere_eos_id, features_size, max_tokens_per_step) =
+            if is_cohere {
+                let tok = load_cohere_tokenizer(&model_root.join("tokenizer.json"))?;
+                let gen_cfg = fs::read_to_string(model_root.join("generation_config.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<CohereGenerationConfig>(&raw).ok());
+                let max_len = gen_cfg
+                    .as_ref()
+                    .and_then(|c| c.max_length)
+                    .unwrap_or(512)
+                    .clamp(64, 1024);
+                let eos_id = gen_cfg.as_ref().and_then(|c| c.eos_token_id).unwrap_or(3);
+                (
+                    Vec::new(),
+                    tok.token_to_id.clone(),
+                    0usize,
+                    Some(tok),
+                    max_len,
+                    eos_id,
+                    model_spec.features_size,
+                    1usize,
+                )
+            } else {
+                let vocab_path = model_root.join("vocab.txt");
+                let config_path = model_root.join("config.json");
+                let (v, t2i, b) = load_vocab_txt(&vocab_path)?;
+                let nemo_cfg = fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<NeMoConfig>(&raw).ok());
+                let fsz = nemo_cfg
+                    .as_ref()
+                    .and_then(|c| c.features_size)
+                    .unwrap_or(model_spec.features_size);
+                let max_tok = nemo_cfg
+                    .as_ref()
+                    .map(|c| c.max_tokens_per_step.clamp(1, 20))
+                    .unwrap_or(10);
+                (v, t2i, b, None, 0usize, 3usize, fsz, max_tok)
+            };
 
         let intra_threads = cpu_intra_threads();
         let candidates = backend_fallback_candidates(
@@ -472,25 +564,34 @@ impl LocalSttEngine {
 
         for (idx, candidate_backend) in candidates.iter().copied().enumerate() {
             report(92, "Initializing acoustic feature extractor...");
-            let preprocessor =
-                match build_cpu_session(&env, &preprocessor_path, intra_threads.min(4), false, false)
-                {
-                    Ok(sess) => sess,
-                    Err(e) => {
-                        return Err(format!(
-                            "Failed loading preprocessor ({:?}) on {}/{}: {}",
-                            preprocessor_path,
-                            std::env::consts::OS,
-                            std::env::consts::ARCH,
-                            e
-                        ));
-                    }
-                };
-            trace.mark_and_emit(
-                "local_setup_step",
-                "warmup_preprocessor_loaded",
-                Some(serde_json::json!({ "backend": "CPU" })),
-            );
+            let preprocessor = if let Some(ref prep_path) = preprocessor_path {
+                let sess =
+                    match build_cpu_session(&env, prep_path, intra_threads.min(4), false, false) {
+                        Ok(sess) => sess,
+                        Err(e) => {
+                            return Err(format!(
+                                "Failed loading preprocessor ({:?}) on {}/{}: {}",
+                                prep_path,
+                                std::env::consts::OS,
+                                std::env::consts::ARCH,
+                                e
+                            ));
+                        }
+                    };
+                trace.mark_and_emit(
+                    "local_setup_step",
+                    "warmup_preprocessor_loaded",
+                    Some(serde_json::json!({ "backend": "CPU" })),
+                );
+                Some(sess)
+            } else {
+                trace.mark_and_emit(
+                    "local_setup_step",
+                    "warmup_preprocessor_loaded",
+                    Some(serde_json::json!({ "backend": "Rust-FFT" })),
+                );
+                None
+            };
 
             let stage_msg = if idx == 0 {
                 match candidate_backend {
@@ -566,13 +667,20 @@ impl LocalSttEngine {
                 preprocessor_path: preprocessor_path.clone(),
                 decoder_path: decoder_path.clone(),
                 intra_threads,
-                preprocessor: Some(preprocessor),
+                preprocessor,
                 encoder,
                 decoder: Some(decoder),
                 cpu_compacted: false,
                 vocab: vocab.clone(),
                 token_to_id: token_to_id.clone(),
                 blank_id,
+                cohere_tokenizer: cohere_tokenizer.as_ref().map(|t| CohereTokenizer {
+                    id_to_token: t.id_to_token.clone(),
+                    is_special: t.is_special.clone(),
+                    token_to_id: t.token_to_id.clone(),
+                }),
+                cohere_max_length,
+                cohere_eos_id,
                 last_used: Instant::now(),
             };
 
@@ -839,7 +947,9 @@ impl LocalSttEngine {
             .ok_or_else(|| ("Local model failed to stay loaded".to_string(), false))?;
         let was_gpu = loaded.backend != ExecutionBackend::Cpu;
 
-        if loaded.preprocessor.is_none() || loaded.decoder.is_none() {
+        if (loaded.preprocessor_path.is_some() && loaded.preprocessor.is_none())
+            || loaded.decoder.is_none()
+        {
             let (env, _) = ensure_ort_environment(loaded.backend).map_err(|e| (e, false))?;
             ensure_cpu_sessions_loaded(&env, loaded).map_err(|e| (e, false))?;
             trace.mark("local_cpu_resumed", None);
@@ -1764,15 +1874,11 @@ fn extract_array_i64_2d(val: &DynValue, label: &str) -> Result<Array2<i64>, Stri
 
 fn ensure_cpu_sessions_loaded(env: &Arc<Environment>, loaded: &mut LoadedModel) -> Result<(), String> {
     if loaded.preprocessor.is_none() {
-        let prep = build_cpu_session(
-            env,
-            &loaded.preprocessor_path,
-            loaded.intra_threads.min(4),
-            false,
-            false,
-        )
-        .map_err(|e| format!("Failed resuming preprocessor: {}", e))?;
-        loaded.preprocessor = Some(prep);
+        if let Some(ref prep_path) = loaded.preprocessor_path {
+            let prep = build_cpu_session(env, prep_path, loaded.intra_threads.min(4), false, false)
+                .map_err(|e| format!("Failed resuming preprocessor: {}", e))?;
+            loaded.preprocessor = Some(prep);
+        }
     }
     if loaded.decoder.is_none() {
         let dec = build_decoder_session_exact(
@@ -1797,6 +1903,21 @@ fn run_inference_on_loaded(
 ) -> Result<String, String> {
     if samples.is_empty() {
         return Ok(String::new());
+    }
+
+    if loaded.arch == LocalModelArch::CohereAsrV2 {
+        let input_features = extract_cohere_log_mel_features(samples);
+        let feat_frames = input_features.shape()[1];
+        if let Some(ref mut tr) = trace {
+            tr.mark(
+                &format!("{step_prefix}_preprocessor_done"),
+                Some(serde_json::json!({
+                    "feature_frames": feat_frames,
+                    "bucket_frames": feat_frames,
+                })),
+            );
+        }
+        return decode_cohere_asr_v2(loaded, &input_features, language, trace.as_deref_mut(), step_prefix);
     }
 
     // 1. Preprocessor (`waveforms: [1, T]`, `waveforms_lens: [1]`)
@@ -1864,6 +1985,7 @@ fn run_inference_on_loaded(
         LocalModelArch::NemoConformerAed => {
             decode_canary_aed(loaded, &enc_features, feat_len, language, subtrace, step_prefix)
         }
+        LocalModelArch::CohereAsrV2 => unreachable!("handled via CohereAsrFeatureExtractor above"),
     }
 }
 
@@ -2231,6 +2353,547 @@ fn inspect_canary_mems_dims(decoder: &Session) -> (usize, usize) {
         }
     }
     (10, 1024)
+}
+
+enum KvTensor {
+    F16(Array4<f16>),
+    F32(Array4<f32>),
+}
+
+impl KvTensor {
+    fn zeros(dtype: TensorElementType, batch: usize, heads: usize, seq: usize, dim: usize) -> Self {
+        match dtype {
+            TensorElementType::Float16 => Self::F16(Array4::<f16>::zeros((batch, heads, seq, dim))),
+            _ => Self::F32(Array4::<f32>::zeros((batch, heads, seq, dim))),
+        }
+    }
+
+    fn from_dyn(val: &DynValue, label: &str) -> Result<Self, String> {
+        match val.dtype().tensor_type() {
+            Some(TensorElementType::Float16) => val
+                .try_extract_array::<f16>()
+                .map_err(|e| format!("f16 KV extract '{}': {}", label, e))?
+                .into_dimensionality::<Ix4>()
+                .map(|a| Self::F16(a.to_owned()))
+                .map_err(|e| format!("4D f16 KV cast '{}': {}", label, e)),
+            Some(TensorElementType::Float32) => val
+                .try_extract_array::<f32>()
+                .map_err(|e| format!("f32 KV extract '{}': {}", label, e))?
+                .into_dimensionality::<Ix4>()
+                .map(|a| Self::F32(a.to_owned()))
+                .map_err(|e| format!("4D f32 KV cast '{}': {}", label, e)),
+            other => Err(format!("Unsupported KV cache dtype {:?} for '{}'", other, label)),
+        }
+    }
+
+    fn to_input(&self) -> Result<SessionInputValue<'static>, String> {
+        match self {
+            Self::F16(a) => Ok(Tensor::from_array(a.to_owned())
+                .map_err(|e| e.to_string())?
+                .into()),
+            Self::F32(a) => Ok(Tensor::from_array(a.to_owned())
+                .map_err(|e| e.to_string())?
+                .into()),
+        }
+    }
+}
+
+fn build_cohere_prompt_ids(
+    token_to_id: &HashMap<String, usize>,
+    language: &str,
+) -> Result<Vec<i64>, String> {
+    let norm_lang = normalize_language_code(language);
+    let lang_tok = if norm_lang == "auto" {
+        "<|unklang|>".to_string()
+    } else {
+        format!("<|{}|>", norm_lang)
+    };
+    if !token_to_id.contains_key(&lang_tok) {
+        return Err(format!(
+            "Cohere Transcribe 2.0 does not support language '{}' (missing prompt token {})",
+            norm_lang, lang_tok
+        ));
+    }
+
+    // Verified from Cohere processor_config.json + generation_config.json:
+    // ["▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|clean|>", "<|lang|>"]
+    let prompt_strs = [
+        "▁",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|pnc|>",
+        "<|clean|>",
+        lang_tok.as_str(),
+    ];
+    let mut prompt_ids = Vec::with_capacity(prompt_strs.len());
+    for tok in prompt_strs {
+        let &id = token_to_id
+            .get(tok)
+            .ok_or_else(|| format!("Cohere tokenizer missing prompt token '{}'", tok))?;
+        prompt_ids.push(id as i64);
+    }
+    Ok(prompt_ids)
+}
+
+fn inspect_cohere_decoder_layout(decoder: &Session) -> (usize, usize, usize, usize, TensorElementType) {
+    let mut num_layers = 0usize;
+    while decoder
+        .inputs()
+        .iter()
+        .any(|o| o.name() == format!("past_key_values.{num_layers}.decoder.key"))
+    {
+        num_layers += 1;
+    }
+    if num_layers == 0 {
+        num_layers = 4;
+    }
+    let dec_outlet = decoder
+        .inputs()
+        .iter()
+        .find(|o| o.name() == "past_key_values.0.decoder.key");
+    let dec_heads = dec_outlet
+        .and_then(|o| o.dtype().tensor_shape())
+        .and_then(|s| s.get(1).copied())
+        .filter(|&d| d > 0)
+        .unwrap_or(4) as usize;
+    let head_dim = dec_outlet
+        .and_then(|o| o.dtype().tensor_shape())
+        .and_then(|s| s.get(3).copied())
+        .filter(|&d| d > 0)
+        .unwrap_or(128) as usize;
+    let kv_dtype = dec_outlet
+        .and_then(|o| o.dtype().tensor_type())
+        .unwrap_or(TensorElementType::Float16);
+    let enc_heads = decoder
+        .inputs()
+        .iter()
+        .find(|o| o.name() == "past_key_values.0.encoder.key")
+        .and_then(|o| o.dtype().tensor_shape())
+        .and_then(|s| s.get(1).copied())
+        .filter(|&d| d > 0)
+        .unwrap_or(8) as usize;
+    (num_layers, dec_heads, enc_heads, head_dim, kv_dtype)
+}
+
+fn decode_cohere_asr_v2(
+    loaded: &mut LoadedModel,
+    input_features: &Array3<f32>,
+    language: &str,
+    mut trace: Option<&mut crate::telemetry::StepTrace>,
+    step_prefix: &str,
+) -> Result<String, String> {
+    let prompt_ids = build_cohere_prompt_ids(&loaded.token_to_id, language)?;
+    let enc_hidden = {
+        let feat_val = make_float_input(&loaded.encoder, "input_features", input_features.view())?;
+        let outs = loaded
+            .encoder
+            .run(ort::inputs!["input_features" => feat_val])
+            .map_err(|e| format!("Cohere encoder error: {}", e))?;
+        let hidden_val = select_output(&outs, &["last_hidden_state"], Some(0), "cohere.last_hidden_state")?;
+        extract_float_array_3d(hidden_val, "cohere.last_hidden_state")?
+    };
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_encoder_done"),
+            Some(serde_json::json!({
+                "encoder_frames": enc_hidden.shape().get(1).copied().unwrap_or(0),
+            })),
+        );
+    }
+
+    let eos_id = loaded.cohere_eos_id;
+    let max_tokens = loaded.cohere_max_length.max(1);
+    let decoder = loaded
+        .decoder
+        .as_mut()
+        .ok_or_else(|| "Cohere decoder session missing".to_string())?;
+    let (num_layers, dec_heads, enc_heads, head_dim, kv_dtype) =
+        inspect_cohere_decoder_layout(decoder);
+
+    let mut past_dec_k: Vec<KvTensor> = (0..num_layers)
+        .map(|_| KvTensor::zeros(kv_dtype, 1, dec_heads, 0, head_dim))
+        .collect();
+    let mut past_dec_v: Vec<KvTensor> = (0..num_layers)
+        .map(|_| KvTensor::zeros(kv_dtype, 1, dec_heads, 0, head_dim))
+        .collect();
+    let mut past_enc_k: Vec<KvTensor> = (0..num_layers)
+        .map(|_| KvTensor::zeros(kv_dtype, 1, enc_heads, 0, head_dim))
+        .collect();
+    let mut past_enc_v: Vec<KvTensor> = (0..num_layers)
+        .map(|_| KvTensor::zeros(kv_dtype, 1, enc_heads, 0, head_dim))
+        .collect();
+
+    let mut cur_ids = prompt_ids;
+    let mut generated: Vec<usize> = Vec::new();
+
+    for step in 0..max_tokens {
+        let step_len = cur_ids.len();
+        let ids_arr =
+            Array2::from_shape_vec((1, step_len), cur_ids.clone()).map_err(|e| e.to_string())?;
+        let mut inputs: Vec<(String, SessionInputValue<'static>)> =
+            Vec::with_capacity(2 + num_layers * 4);
+        inputs.push((
+            "input_ids".to_string(),
+            make_int_2d_input(decoder, "input_ids", &ids_arr)?,
+        ));
+        inputs.push((
+            "encoder_hidden_states".to_string(),
+            make_float_input(decoder, "encoder_hidden_states", enc_hidden.view())?,
+        ));
+        for layer in 0..num_layers {
+            inputs.push((
+                format!("past_key_values.{layer}.decoder.key"),
+                past_dec_k[layer].to_input()?,
+            ));
+            inputs.push((
+                format!("past_key_values.{layer}.decoder.value"),
+                past_dec_v[layer].to_input()?,
+            ));
+            inputs.push((
+                format!("past_key_values.{layer}.encoder.key"),
+                past_enc_k[layer].to_input()?,
+            ));
+            inputs.push((
+                format!("past_key_values.{layer}.encoder.value"),
+                past_enc_v[layer].to_input()?,
+            ));
+        }
+
+        let outs = decoder
+            .run(SessionInputs::from(inputs))
+            .map_err(|e| format!("Cohere decoder error: {}", e))?;
+        let logits_val = select_output(&outs, &["logits"], Some(0), "cohere.logits")?;
+        let logits = extract_float_array_3d(logits_val, "cohere.logits")?;
+        let shape = logits.shape();
+        if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
+            return Err("Cohere decoder returned empty logits".to_string());
+        }
+        let next_tok = argmax_f32_iter(logits.slice(s![0, shape[1] - 1, ..]).iter().copied());
+
+        for layer in 0..num_layers {
+            let dk_name = format!("present.{layer}.decoder.key");
+            let dv_name = format!("present.{layer}.decoder.value");
+            let dk = select_output(&outs, &[dk_name.as_str()], None, &dk_name)?;
+            let dv = select_output(&outs, &[dv_name.as_str()], None, &dv_name)?;
+            past_dec_k[layer] = KvTensor::from_dyn(dk, &dk_name)?;
+            past_dec_v[layer] = KvTensor::from_dyn(dv, &dv_name)?;
+            if step == 0 {
+                // Cross-attention encoder K/V is constant across all decoding steps.
+                let ek_name = format!("present.{layer}.encoder.key");
+                let ev_name = format!("present.{layer}.encoder.value");
+                let ek = select_output(&outs, &[ek_name.as_str()], None, &ek_name)?;
+                let ev = select_output(&outs, &[ev_name.as_str()], None, &ev_name)?;
+                past_enc_k[layer] = KvTensor::from_dyn(ek, &ek_name)?;
+                past_enc_v[layer] = KvTensor::from_dyn(ev, &ev_name)?;
+            }
+        }
+
+        if next_tok == eos_id {
+            break;
+        }
+        generated.push(next_tok);
+        cur_ids = vec![next_tok as i64];
+    }
+
+    let text = loaded
+        .cohere_tokenizer
+        .as_ref()
+        .map(|t| t.decode_tokens(&generated))
+        .unwrap_or_default();
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_decoder_done"),
+            Some(serde_json::json!({
+                "tokens": generated.len(),
+                "chars": text.chars().count(),
+            })),
+        );
+    }
+    Ok(text)
+}
+
+fn load_cohere_tokenizer(path: &Path) -> Result<CohereTokenizer, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading Cohere tokenizer {:?}: {}", path, e))?;
+    let json: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid Cohere tokenizer JSON {:?}: {}", path, e))?;
+
+    let mut entries: Vec<(usize, String, bool)> = Vec::new();
+    let mut token_to_id = HashMap::new();
+
+    if let Some(vocab_obj) = json
+        .get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(|v| v.as_object())
+    {
+        for (tok, id_val) in vocab_obj {
+            if let Some(id) = id_val.as_u64() {
+                let id_u = id as usize;
+                token_to_id.insert(tok.clone(), id_u);
+                entries.push((id_u, tok.clone(), false));
+            }
+        }
+    }
+
+    if let Some(added_arr) = json.get("added_tokens").and_then(|a| a.as_array()) {
+        for item in added_arr {
+            let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let Some(content) = item.get("content").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let special = item
+                .get("special")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let id_u = id as usize;
+            token_to_id.insert(content.to_string(), id_u);
+            entries.push((id_u, content.to_string(), special));
+        }
+    }
+
+    if entries.is_empty() {
+        return Err(format!("Cohere tokenizer {:?} has empty vocab", path));
+    }
+    let max_id = entries.iter().map(|(id, _, _)| *id).max().unwrap_or(0);
+    if max_id > 1_000_000 {
+        return Err(format!(
+            "Cohere tokenizer {:?} has excessive token id {}",
+            path, max_id
+        ));
+    }
+    let mut id_to_token = vec![String::new(); max_id + 1];
+    let mut is_special = vec![false; max_id + 1];
+    for (id, tok, special) in entries {
+        id_to_token[id] = tok;
+        is_special[id] = special;
+    }
+    Ok(CohereTokenizer {
+        id_to_token,
+        is_special,
+        token_to_id,
+    })
+}
+
+fn hz_to_mel_slaney(freq: f64) -> f64 {
+    const MIN_LOG_HZ: f64 = 1000.0;
+    const MIN_LOG_MEL: f64 = 15.0;
+    let log_step = 27.0 / 6.4_f64.ln();
+    if freq < MIN_LOG_HZ {
+        3.0 * freq / 200.0
+    } else {
+        MIN_LOG_MEL + (freq / MIN_LOG_HZ).ln() * log_step
+    }
+}
+
+fn mel_to_hz_slaney(mel: f64) -> f64 {
+    const MIN_LOG_HZ: f64 = 1000.0;
+    const MIN_LOG_MEL: f64 = 15.0;
+    let log_step = 6.4_f64.ln() / 27.0;
+    if mel < MIN_LOG_MEL {
+        200.0 * mel / 3.0
+    } else {
+        MIN_LOG_HZ * ((mel - MIN_LOG_MEL) * log_step).exp()
+    }
+}
+
+/// 128 x 257 Slaney-normalized Slaney-scale mel filterbank matching
+/// `transformers.audio_utils.mel_filter_bank(257, 128, 0.0, 8000.0, 16000, norm="slaney", mel_scale="slaney")`.
+fn cohere_slaney_mel_filters() -> &'static [f32] {
+    static FILTERS: OnceLock<Vec<f32>> = OnceLock::new();
+    FILTERS.get_or_init(|| {
+        const N_MELS: usize = 128;
+        const N_FREQS: usize = 257; // 512 / 2 + 1
+        let mel_min = hz_to_mel_slaney(0.0);
+        let mel_max = hz_to_mel_slaney(8000.0);
+        let n_pts = N_MELS + 2;
+        let filter_freqs: Vec<f64> = (0..n_pts)
+            .map(|i| {
+                let m = mel_min + (mel_max - mel_min) * (i as f64) / ((n_pts - 1) as f64);
+                mel_to_hz_slaney(m)
+            })
+            .collect();
+        let fft_freqs: Vec<f64> = (0..N_FREQS)
+            .map(|k| 8000.0 * (k as f64) / ((N_FREQS - 1) as f64))
+            .collect();
+
+        let mut weights = vec![0.0_f32; N_MELS * N_FREQS];
+        for m in 0..N_MELS {
+            let f_left = filter_freqs[m];
+            let f_center = filter_freqs[m + 1];
+            let f_right = filter_freqs[m + 2];
+            let denom_left = (f_center - f_left).max(1e-12);
+            let denom_right = (f_right - f_center).max(1e-12);
+            let enorm = 2.0 / (f_right - f_left).max(1e-12);
+            for k in 0..N_FREQS {
+                let f = fft_freqs[k];
+                let down = (f - f_left) / denom_left;
+                let up = (f_right - f) / denom_right;
+                let tri = down.min(up).max(0.0);
+                weights[m * N_FREQS + k] = (tri * enorm) as f32;
+            }
+        }
+        weights
+    })
+}
+
+fn fft_512_inplace(re: &mut [f32; 512], im: &mut [f32; 512]) {
+    let mut j = 0usize;
+    for i in 1..512 {
+        let mut bit = 256usize;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= 512 {
+        let half = len / 2;
+        let angle = -2.0 * std::f32::consts::PI / (len as f32);
+        let wlen_re = angle.cos();
+        let wlen_im = angle.sin();
+        let mut start = 0usize;
+        while start < 512 {
+            let mut w_re = 1.0_f32;
+            let mut w_im = 0.0_f32;
+            for k in 0..half {
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let v_re = re[start + k + half] * w_re - im[start + k + half] * w_im;
+                let v_im = re[start + k + half] * w_im + im[start + k + half] * w_re;
+                re[start + k] = u_re + v_re;
+                im[start + k] = u_im + v_im;
+                re[start + k + half] = u_re - v_re;
+                im[start + k + half] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+}
+
+/// Pure-Rust implementation of HuggingFace `CohereAsrFeatureExtractor` returning
+/// `[1, frames, 128]` normalized log-mel features for 16 kHz mono waveforms.
+pub(crate) fn extract_cohere_log_mel_features(samples: &[f32]) -> Array3<f32> {
+    const N_FFT: usize = 512;
+    const WIN_LEN: usize = 400;
+    const HOP_LEN: usize = 160;
+    const N_FREQS: usize = 257;
+    const N_MELS: usize = 128;
+    const PAD: usize = N_FFT / 2; // 256 (center=True, pad_mode="constant")
+    const WIN_OFFSET: usize = (N_FFT - WIN_LEN) / 2; // 56
+    const PREEMPH: f32 = 0.97;
+    const DITHER: f32 = 1e-5;
+    const LOG_GUARD: f32 = 1.0 / (16_777_216.0_f32); // 2^-24
+    const NORM_EPS: f32 = 1e-5;
+
+    if samples.is_empty() {
+        return Array3::<f32>::zeros((1, 1, N_MELS));
+    }
+
+    // Deterministic Gaussian dither seeded by waveform length (matches PyTorch manual_seed).
+    let mut rng_state = (samples.len() as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0x517C_C1B7_2722_0A95;
+    if rng_state == 0 {
+        rng_state = 1;
+    }
+    let mut next_u01 = || -> f32 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        ((rng_state >> 40) as f32 + 0.5) / ((1u64 << 24) as f32)
+    };
+
+    let mut dithered = Vec::with_capacity(samples.len());
+    let mut i = 0usize;
+    while i < samples.len() {
+        let u1 = next_u01().clamp(1e-7, 1.0);
+        let u2 = next_u01();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * std::f32::consts::PI * u2;
+        dithered.push(samples[i] + DITHER * r * theta.cos());
+        if i + 1 < samples.len() {
+            dithered.push(samples[i + 1] + DITHER * r * theta.sin());
+        }
+        i += 2;
+    }
+
+    // Preemphasis (0.97) with zero-padded STFT borders (`center=True, pad_mode="constant"`).
+    let mut padded = vec![0.0_f32; samples.len() + PAD * 2];
+    padded[PAD] = dithered[0];
+    for t in 1..dithered.len() {
+        padded[PAD + t] = dithered[t] - PREEMPH * dithered[t - 1];
+    }
+
+    // Symmetric Hann window (periodic=False), length 400.
+    let window: [f32; WIN_LEN] = std::array::from_fn(|n| {
+        0.5 - 0.5 * (2.0 * std::f32::consts::PI * (n as f32) / ((WIN_LEN - 1) as f32)).cos()
+    });
+
+    let valid_frames = (samples.len() / HOP_LEN).max(1);
+    let filters = cohere_slaney_mel_filters();
+    let mut mel = Array3::<f32>::zeros((1, valid_frames, N_MELS));
+    let mut re = [0.0_f32; N_FFT];
+    let mut im = [0.0_f32; N_FFT];
+    let mut power = [0.0_f32; N_FREQS];
+
+    for frame in 0..valid_frames {
+        re.fill(0.0);
+        im.fill(0.0);
+        let base = frame * HOP_LEN + WIN_OFFSET;
+        for n in 0..WIN_LEN {
+            if let Some(&s) = padded.get(base + n) {
+                re[WIN_OFFSET + n] = s * window[n];
+            }
+        }
+        fft_512_inplace(&mut re, &mut im);
+        for k in 0..N_FREQS {
+            power[k] = re[k] * re[k] + im[k] * im[k];
+        }
+        for m in 0..N_MELS {
+            let row = &filters[m * N_FREQS..(m + 1) * N_FREQS];
+            let mut sum = 0.0_f32;
+            for k in 0..N_FREQS {
+                sum += row[k] * power[k];
+            }
+            mel[[0, frame, m]] = (sum + LOG_GUARD).ln();
+        }
+    }
+
+    // Per-mel-bin unbiased mean/std normalization along the valid time axis.
+    let count_f = valid_frames as f32;
+    let var_denom = valid_frames.saturating_sub(1).max(1) as f32;
+    for m in 0..N_MELS {
+        let mut mean = 0.0_f32;
+        for frame in 0..valid_frames {
+            mean += mel[[0, frame, m]];
+        }
+        mean /= count_f;
+
+        let mut var_sum = 0.0_f32;
+        for frame in 0..valid_frames {
+            let d = mel[[0, frame, m]] - mean;
+            var_sum += d * d;
+        }
+        let std = (var_sum / var_denom).sqrt();
+        let inv_std = 1.0 / (std + NORM_EPS);
+        for frame in 0..valid_frames {
+            mel[[0, frame, m]] = (mel[[0, frame, m]] - mean) * inv_std;
+        }
+    }
+
+    mel
 }
 
 fn argmax_f32(slice: &[f32]) -> usize {
@@ -2739,5 +3402,64 @@ mod tests {
         assert!(!engine.unload_if_idle(Duration::ZERO));
         assert!(!engine.is_loaded());
         assert!(!engine.has_gpu_resident_model());
+    }
+
+    #[test]
+    fn test_cohere_feature_extractor_shape_and_norm() {
+        // 1.0s of 440 Hz tone @ 16 kHz -> 100 frames x 128 mels, zero-mean per bin
+        let tone: Vec<f32> = (0..16_000)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let feats = extract_cohere_log_mel_features(&tone);
+        assert_eq!(feats.shape(), &[1, 100, 128]);
+        assert!(feats.iter().all(|v| v.is_finite()));
+        let bin_mean: f32 = (0..100).map(|t| feats[[0, t, 10]]).sum::<f32>() / 100.0;
+        assert!(bin_mean.abs() < 1e-4, "expected ~0 mean per mel bin, got {bin_mean}");
+
+        // Empty and very short clips stay finite and non-empty
+        let empty = extract_cohere_log_mel_features(&[]);
+        assert_eq!(empty.shape(), &[1, 1, 128]);
+        let silence = extract_cohere_log_mel_features(&vec![0.0; 1_600]);
+        assert_eq!(silence.shape(), &[1, 10, 128]);
+        assert!(silence.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_cohere_tokenizer_byte_fallback_and_prompt() {
+        let mut token_to_id = HashMap::new();
+        for (tok, id) in [
+            ("▁", 13764usize),
+            ("<|startofcontext|>", 7),
+            ("<|startoftranscript|>", 4),
+            ("<|pnc|>", 5),
+            ("<|clean|>", 222),
+            ("<|en|>", 62),
+            ("<|unklang|>", 21),
+        ] {
+            token_to_id.insert(tok.to_string(), id);
+        }
+        assert_eq!(
+            build_cohere_prompt_ids(&token_to_id, "en").unwrap(),
+            vec![13764, 7, 4, 5, 222, 62]
+        );
+        assert_eq!(
+            build_cohere_prompt_ids(&token_to_id, "auto").unwrap(),
+            vec![13764, 7, 4, 5, 222, 21]
+        );
+        assert!(build_cohere_prompt_ids(&token_to_id, "hi").is_err());
+
+        let tok = CohereTokenizer {
+            id_to_token: vec![
+                "<|startoftranscript|>".into(),
+                "▁Caf".into(),
+                "<0xC3>".into(),
+                "<0xA9>".into(),
+                "▁Sotto.".into(),
+                "<|endoftext|>".into(),
+            ],
+            is_special: vec![true, false, false, false, false, true],
+            token_to_id,
+        };
+        assert_eq!(tok.decode_tokens(&[0, 1, 2, 3, 4, 5]), "Café Sotto.");
     }
 }
