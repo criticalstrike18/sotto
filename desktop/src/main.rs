@@ -3184,6 +3184,7 @@ fn refresh_provider_models(
 use sotto_desktop::{trim_working_set, InactivityTracker};
 
 static HANDOFF_STUDIO_RECT: std::sync::OnceLock<(i32, i32, i32, i32)> = std::sync::OnceLock::new();
+#[cfg(target_os = "windows")]
 static HANDOFF_RECT_APPLIED: AtomicBool = AtomicBool::new(false);
 
 fn capture_studio_window_rect() -> Option<(i32, i32, i32, i32)> {

@@ -17,8 +17,9 @@ use half::f16;
 use ndarray::{s, Array, Array1, Array2, Array3, Array4, ArrayD, ArrayView, Dimension, Ix2, Ix3, Ix4};
 use ort::environment::Environment;
 use ort::ep;
+use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::builder::GraphOptimizationLevel;
-use ort::session::{Session, SessionInputValue, SessionInputs, SessionOutputs};
+use ort::session::{IoBinding, Session, SessionInputValue, SessionInputs, SessionOutputs};
 use ort::value::{DynValue, Tensor, TensorElementType};
 use std::collections::HashMap;
 use std::fs;
@@ -1557,6 +1558,7 @@ fn build_encoder_session_exact(
             let cuda_ep = ep::CUDA::default()
                 .with_device_id(0)
                 .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+                .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
                 .with_conv_max_workspace(false)
                 .with_tf32(true)
                 .build()
@@ -1587,10 +1589,14 @@ fn build_decoder_session_exact(
         let cuda_ep = ep::CUDA::default()
             .with_device_id(0)
             .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+            .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
+            .with_conv_max_workspace(false)
+            .with_tf32(true)
             .build();
         if let Ok(sess) = (|| -> ort::Result<Session> {
             let b = Session::builder(env)?;
             let b = b.with_optimization_level(GraphOptimizationLevel::Level3)?;
+            let b = b.with_memory_pattern(false)?;
             let mut b = b.with_execution_providers([
                 cuda_ep,
                 ep::CPU::default().with_arena_allocator(true).build(),
@@ -2479,6 +2485,369 @@ fn inspect_cohere_decoder_layout(decoder: &Session) -> (usize, usize, usize, usi
     (num_layers, dec_heads, enc_heads, head_dim, kv_dtype)
 }
 
+fn make_int_2d_dyn_value(
+    session: &Session,
+    input_name: &str,
+    arr: &Array2<i64>,
+) -> Result<DynValue, String> {
+    let dtype = session_input_element_type(session, input_name).unwrap_or(TensorElementType::Int64);
+    match dtype {
+        TensorElementType::Int32 => {
+            let cast = arr.mapv(|v| v as i32);
+            Ok(Tensor::from_array(cast).map_err(|e| e.to_string())?.into_dyn())
+        }
+        TensorElementType::Bool => {
+            let cast = arr.mapv(|v| v != 0);
+            Ok(Tensor::from_array(cast).map_err(|e| e.to_string())?.into_dyn())
+        }
+        _ => {
+            let cloned = arr.to_owned();
+            Ok(Tensor::from_array(cloned).map_err(|e| e.to_string())?.into_dyn())
+        }
+    }
+}
+
+fn make_float_dyn_value<D: Dimension + 'static>(
+    session: &Session,
+    input_name: &str,
+    arr: ArrayView<'_, f32, D>,
+) -> Result<DynValue, String> {
+    let dtype = session_input_element_type(session, input_name).unwrap_or(TensorElementType::Float32);
+    match dtype {
+        TensorElementType::Float16 => {
+            let shape = arr.raw_dim();
+            let data: Vec<f16> = arr.iter().copied().map(f16::from_f32).collect();
+            let owned = Array::from_shape_vec(shape, data).map_err(|e| e.to_string())?;
+            Ok(Tensor::from_array(owned).map_err(|e| e.to_string())?.into_dyn())
+        }
+        _ => {
+            let owned = arr.to_owned();
+            Ok(Tensor::from_array(owned).map_err(|e| e.to_string())?.into_dyn())
+        }
+    }
+}
+
+fn make_empty_kv_dyn_value(
+    dtype: TensorElementType,
+    batch: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Result<DynValue, String> {
+    match dtype {
+        TensorElementType::Float16 => Tensor::from_array(Array4::<f16>::from_elem(
+            (batch, heads, 0, head_dim),
+            f16::ZERO,
+        ))
+        .map(|t| t.into_dyn())
+        .map_err(|e| e.to_string()),
+        _ => Tensor::from_array(Array4::<f32>::zeros((batch, heads, 0, head_dim)))
+            .map(|t| t.into_dyn())
+            .map_err(|e| e.to_string()),
+    }
+}
+
+fn argmax_last_row_logits(val: &DynValue, label: &str) -> Result<usize, String> {
+    match val.dtype().tensor_type() {
+        Some(TensorElementType::Float16) => {
+            let view = val
+                .try_extract_array::<f16>()
+                .map_err(|e| format!("Failed extracting f16 logits '{}': {}", label, e))?
+                .into_dimensionality::<Ix3>()
+                .map_err(|e| format!("3D cast error on '{}': {}", label, e))?;
+            let shape = view.shape();
+            if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
+                return Err(format!("Cohere decoder returned empty logits {:?}", shape));
+            }
+            Ok(argmax_f32_iter(
+                view.slice(s![0, shape[1] - 1, ..])
+                    .iter()
+                    .copied()
+                    .map(f16::to_f32),
+            ))
+        }
+        Some(TensorElementType::Float32) => {
+            let view = val
+                .try_extract_array::<f32>()
+                .map_err(|e| format!("Failed extracting f32 logits '{}': {}", label, e))?
+                .into_dimensionality::<Ix3>()
+                .map_err(|e| format!("3D cast error on '{}': {}", label, e))?;
+            let shape = view.shape();
+            if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
+                return Err(format!("Cohere decoder returned empty logits {:?}", shape));
+            }
+            Ok(argmax_f32_iter(
+                view.slice(s![0, shape[1] - 1, ..]).iter().copied(),
+            ))
+        }
+        other => Err(format!("Unsupported dtype {:?} for logits '{}'", other, label)),
+    }
+}
+
+fn bind_cohere_decoder_outputs(
+    binding: &mut IoBinding,
+    cpu_mem: &MemoryInfo<'_>,
+    cuda_mem: &MemoryInfo<'_>,
+    pres_dk_names: &[String],
+    pres_dv_names: &[String],
+    pres_ek_names: Option<&[String]>,
+    pres_ev_names: Option<&[String]>,
+) -> Result<(), String> {
+    binding
+        .bind_output_to_device("logits", cpu_mem)
+        .map_err(|e| format!("Cohere IoBinding bind logits failed: {}", e))?;
+    for (dk, dv) in pres_dk_names.iter().zip(pres_dv_names.iter()) {
+        binding
+            .bind_output_to_device(dk.as_str(), cuda_mem)
+            .map_err(|e| format!("Cohere IoBinding bind '{}' failed: {}", dk, e))?;
+        binding
+            .bind_output_to_device(dv.as_str(), cuda_mem)
+            .map_err(|e| format!("Cohere IoBinding bind '{}' failed: {}", dv, e))?;
+    }
+    if let (Some(ek_names), Some(ev_names)) = (pres_ek_names, pres_ev_names) {
+        for (ek, ev) in ek_names.iter().zip(ev_names.iter()) {
+            binding
+                .bind_output_to_device(ek.as_str(), cuda_mem)
+                .map_err(|e| format!("Cohere IoBinding bind '{}' failed: {}", ek, e))?;
+            binding
+                .bind_output_to_device(ev.as_str(), cuda_mem)
+                .map_err(|e| format!("Cohere IoBinding bind '{}' failed: {}", ev, e))?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_cohere_asr_v2_cuda_iobinding(
+    loaded: &mut LoadedModel,
+    input_features: &Array3<f32>,
+    prompt_ids: &[i64],
+    cuda_mem: &MemoryInfo<'_>,
+    cpu_mem: &MemoryInfo<'_>,
+    mut enc_binding: IoBinding,
+    mut dec_binding: IoBinding,
+    mut trace: Option<&mut crate::telemetry::StepTrace>,
+    step_prefix: &str,
+) -> Result<String, String> {
+    // 1. Run encoder keeping `last_hidden_state` directly on CUDA VRAM and leaving
+    // unused `word_timestamp_logits` (~9.4 MB) / `word_boundary_logits` unbound.
+    let feat_val = make_float_dyn_value(&loaded.encoder, "input_features", input_features.view())?;
+    enc_binding
+        .bind_input("input_features", &feat_val)
+        .map_err(|e| format!("Cohere encoder IoBinding input error: {}", e))?;
+    enc_binding
+        .bind_output_to_device("last_hidden_state", cuda_mem)
+        .map_err(|e| format!("Cohere encoder IoBinding output error: {}", e))?;
+    let mut enc_outs = loaded
+        .encoder
+        .run_binding(&enc_binding)
+        .map_err(|e| format!("Cohere encoder IoBinding error: {}", e))?;
+    enc_binding
+        .synchronize_outputs()
+        .map_err(|e| format!("Cohere encoder sync error: {}", e))?;
+    let enc_hidden = enc_outs
+        .remove("last_hidden_state")
+        .ok_or_else(|| "Missing encoder output 'last_hidden_state'".to_string())?;
+    let encoder_frames = enc_hidden
+        .dtype()
+        .tensor_shape()
+        .and_then(|s| s.get(1).copied())
+        .unwrap_or(0);
+    drop(enc_outs);
+    drop(enc_binding);
+    drop(feat_val);
+
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_encoder_done"),
+            Some(serde_json::json!({
+                "encoder_frames": encoder_frames,
+                "iobinding": true,
+            })),
+        );
+    }
+
+    // 2. Autoregressive decoder keeping `encoder_hidden_states`, cross-attention
+    // encoder K/V (frozen after step 0), and self-attention decoder K/V on CUDA VRAM.
+    // Only tiny `input_ids` (upload) and `logits` (~32 KB download) cross PCIe.
+    let eos_id = loaded.cohere_eos_id;
+    let max_tokens = loaded.cohere_max_length.max(1);
+    let decoder = loaded
+        .decoder
+        .as_mut()
+        .ok_or_else(|| "Cohere decoder session missing".to_string())?;
+    let (num_layers, dec_heads, enc_heads, head_dim, kv_dtype) =
+        inspect_cohere_decoder_layout(decoder);
+
+    let past_dk_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("past_key_values.{l}.decoder.key"))
+        .collect();
+    let past_dv_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("past_key_values.{l}.decoder.value"))
+        .collect();
+    let past_ek_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("past_key_values.{l}.encoder.key"))
+        .collect();
+    let past_ev_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("past_key_values.{l}.encoder.value"))
+        .collect();
+    let pres_dk_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("present.{l}.decoder.key"))
+        .collect();
+    let pres_dv_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("present.{l}.decoder.value"))
+        .collect();
+    let pres_ek_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("present.{l}.encoder.key"))
+        .collect();
+    let pres_ev_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("present.{l}.encoder.value"))
+        .collect();
+
+    dec_binding
+        .bind_input("encoder_hidden_states", &enc_hidden)
+        .map_err(|e| format!("Cohere decoder bind encoder_hidden_states error: {}", e))?;
+    drop(enc_hidden);
+
+    let empty_dec_k = make_empty_kv_dyn_value(kv_dtype, 1, dec_heads, head_dim)?;
+    let empty_dec_v = make_empty_kv_dyn_value(kv_dtype, 1, dec_heads, head_dim)?;
+    let empty_enc_k = make_empty_kv_dyn_value(kv_dtype, 1, enc_heads, head_dim)?;
+    let empty_enc_v = make_empty_kv_dyn_value(kv_dtype, 1, enc_heads, head_dim)?;
+    for l in 0..num_layers {
+        dec_binding
+            .bind_input(past_dk_names[l].as_str(), &empty_dec_k)
+            .map_err(|e| format!("Cohere bind initial '{}' error: {}", past_dk_names[l], e))?;
+        dec_binding
+            .bind_input(past_dv_names[l].as_str(), &empty_dec_v)
+            .map_err(|e| format!("Cohere bind initial '{}' error: {}", past_dv_names[l], e))?;
+        dec_binding
+            .bind_input(past_ek_names[l].as_str(), &empty_enc_k)
+            .map_err(|e| format!("Cohere bind initial '{}' error: {}", past_ek_names[l], e))?;
+        dec_binding
+            .bind_input(past_ev_names[l].as_str(), &empty_enc_v)
+            .map_err(|e| format!("Cohere bind initial '{}' error: {}", past_ev_names[l], e))?;
+    }
+    drop((empty_dec_k, empty_dec_v, empty_enc_k, empty_enc_v));
+
+    bind_cohere_decoder_outputs(
+        &mut dec_binding,
+        cpu_mem,
+        cuda_mem,
+        &pres_dk_names,
+        &pres_dv_names,
+        Some(&pres_ek_names),
+        Some(&pres_ev_names),
+    )?;
+
+    let mut cur_ids: Vec<i64> = prompt_ids.to_vec();
+    let mut generated: Vec<usize> = Vec::new();
+    let mut new_dec_k: Vec<DynValue> = Vec::with_capacity(num_layers);
+    let mut new_dec_v: Vec<DynValue> = Vec::with_capacity(num_layers);
+    let mut new_enc_k: Vec<DynValue> = Vec::with_capacity(num_layers);
+    let mut new_enc_v: Vec<DynValue> = Vec::with_capacity(num_layers);
+
+    for step in 0..max_tokens {
+        let ids_arr = Array2::from_shape_vec((1, cur_ids.len()), cur_ids.clone())
+            .map_err(|e| e.to_string())?;
+        let ids_val = make_int_2d_dyn_value(decoder, "input_ids", &ids_arr)?;
+        dec_binding
+            .bind_input("input_ids", &ids_val)
+            .map_err(|e| format!("Cohere bind input_ids error: {}", e))?;
+
+        let mut outs = decoder
+            .run_binding(&dec_binding)
+            .map_err(|e| format!("Cohere decoder IoBinding error: {}", e))?;
+        dec_binding
+            .synchronize_outputs()
+            .map_err(|e| format!("Cohere decoder sync error: {}", e))?;
+
+        let logits_val = select_output(&outs, &["logits"], Some(0), "cohere.logits")?;
+        let next_tok = argmax_last_row_logits(logits_val, "cohere.logits")?;
+
+        if next_tok == eos_id {
+            break;
+        }
+        generated.push(next_tok);
+        cur_ids = vec![next_tok as i64];
+
+        new_dec_k.clear();
+        new_dec_v.clear();
+        for l in 0..num_layers {
+            let dk = outs
+                .remove(pres_dk_names[l].as_str())
+                .ok_or_else(|| format!("Missing '{}'", pres_dk_names[l]))?;
+            let dv = outs
+                .remove(pres_dv_names[l].as_str())
+                .ok_or_else(|| format!("Missing '{}'", pres_dv_names[l]))?;
+            new_dec_k.push(dk);
+            new_dec_v.push(dv);
+            if step == 0 {
+                let ek = outs
+                    .remove(pres_ek_names[l].as_str())
+                    .ok_or_else(|| format!("Missing '{}'", pres_ek_names[l]))?;
+                let ev = outs
+                    .remove(pres_ev_names[l].as_str())
+                    .ok_or_else(|| format!("Missing '{}'", pres_ev_names[l]))?;
+                new_enc_k.push(ek);
+                new_enc_v.push(ev);
+            }
+        }
+        drop(outs);
+
+        // Clearing outputs forces fresh BFCArena allocations on the next step so
+        // `present.*` never aliases `past_key_values.*` held in `dec_binding`.
+        dec_binding.clear_outputs();
+        bind_cohere_decoder_outputs(
+            &mut dec_binding,
+            cpu_mem,
+            cuda_mem,
+            &pres_dk_names,
+            &pres_dv_names,
+            None,
+            None,
+        )?;
+        for l in 0..num_layers {
+            dec_binding
+                .bind_input(past_dk_names[l].as_str(), &new_dec_k[l])
+                .map_err(|e| format!("Cohere rebind '{}' error: {}", past_dk_names[l], e))?;
+            dec_binding
+                .bind_input(past_dv_names[l].as_str(), &new_dec_v[l])
+                .map_err(|e| format!("Cohere rebind '{}' error: {}", past_dv_names[l], e))?;
+            if step == 0 {
+                dec_binding
+                    .bind_input(past_ek_names[l].as_str(), &new_enc_k[l])
+                    .map_err(|e| format!("Cohere rebind '{}' error: {}", past_ek_names[l], e))?;
+                dec_binding
+                    .bind_input(past_ev_names[l].as_str(), &new_enc_v[l])
+                    .map_err(|e| format!("Cohere rebind '{}' error: {}", past_ev_names[l], e))?;
+            }
+        }
+        new_dec_k.clear();
+        new_dec_v.clear();
+        if step == 0 {
+            new_enc_k.clear();
+            new_enc_v.clear();
+        }
+    }
+
+    drop(dec_binding);
+
+    let text = loaded
+        .cohere_tokenizer
+        .as_ref()
+        .map(|t| t.decode_tokens(&generated))
+        .unwrap_or_default();
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_decoder_done"),
+            Some(serde_json::json!({
+                "tokens": generated.len(),
+                "chars": text.chars().count(),
+                "iobinding": true,
+            })),
+        );
+    }
+    Ok(text)
+}
+
 fn decode_cohere_asr_v2(
     loaded: &mut LoadedModel,
     input_features: &Array3<f32>,
@@ -2487,6 +2856,51 @@ fn decode_cohere_asr_v2(
     step_prefix: &str,
 ) -> Result<String, String> {
     let prompt_ids = build_cohere_prompt_ids(&loaded.token_to_id, language)?;
+    if loaded.backend == ExecutionBackend::Cuda {
+        let bindings = (|| -> ort::Result<_> {
+            let cuda_mem = MemoryInfo::new(
+                AllocationDevice::CUDA,
+                0,
+                AllocatorType::Device,
+                MemoryType::Default,
+            )?;
+            let cpu_mem = MemoryInfo::new(
+                AllocationDevice::CPU,
+                0,
+                AllocatorType::Device,
+                MemoryType::CPUOutput,
+            )?;
+            let enc_binding = loaded.encoder.create_binding()?;
+            let dec_binding = loaded
+                .decoder
+                .as_ref()
+                .ok_or_else(|| ort::Error::new("Cohere decoder session missing"))?
+                .create_binding()?;
+            Ok((cuda_mem, cpu_mem, enc_binding, dec_binding))
+        })();
+        match bindings {
+            Ok((cuda_mem, cpu_mem, enc_binding, dec_binding)) => {
+                return decode_cohere_asr_v2_cuda_iobinding(
+                    loaded,
+                    input_features,
+                    &prompt_ids,
+                    &cuda_mem,
+                    &cpu_mem,
+                    enc_binding,
+                    dec_binding,
+                    trace,
+                    step_prefix,
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[Local STT] Cohere CUDA IoBinding unavailable ({}); falling back to standard run.",
+                    e
+                );
+            }
+        }
+    }
+
     let enc_hidden = {
         let feat_val = make_float_input(&loaded.encoder, "input_features", input_features.view())?;
         let outs = loaded
@@ -2501,6 +2915,7 @@ fn decode_cohere_asr_v2(
             &format!("{step_prefix}_encoder_done"),
             Some(serde_json::json!({
                 "encoder_frames": enc_hidden.shape().get(1).copied().unwrap_or(0),
+                "iobinding": false,
             })),
         );
     }
@@ -2567,12 +2982,13 @@ fn decode_cohere_asr_v2(
             .run(SessionInputs::from(inputs))
             .map_err(|e| format!("Cohere decoder error: {}", e))?;
         let logits_val = select_output(&outs, &["logits"], Some(0), "cohere.logits")?;
-        let logits = extract_float_array_3d(logits_val, "cohere.logits")?;
-        let shape = logits.shape();
-        if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
-            return Err("Cohere decoder returned empty logits".to_string());
+        let next_tok = argmax_last_row_logits(logits_val, "cohere.logits")?;
+
+        if next_tok == eos_id {
+            break;
         }
-        let next_tok = argmax_f32_iter(logits.slice(s![0, shape[1] - 1, ..]).iter().copied());
+        generated.push(next_tok);
+        cur_ids = vec![next_tok as i64];
 
         for layer in 0..num_layers {
             let dk_name = format!("present.{layer}.decoder.key");
@@ -2591,12 +3007,6 @@ fn decode_cohere_asr_v2(
                 past_enc_v[layer] = KvTensor::from_dyn(ev, &ev_name)?;
             }
         }
-
-        if next_tok == eos_id {
-            break;
-        }
-        generated.push(next_tok);
-        cur_ids = vec![next_tok as i64];
     }
 
     let text = loaded
@@ -2610,6 +3020,7 @@ fn decode_cohere_asr_v2(
             Some(serde_json::json!({
                 "tokens": generated.len(),
                 "chars": text.chars().count(),
+                "iobinding": false,
             })),
         );
     }
