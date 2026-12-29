@@ -2422,10 +2422,7 @@ fn sync_provider_ui(
     router::groq::sort_groq_models_by_accuracy(&mut groq_models);
     let mut gemini_models =
         db.cached_model_list(router::PROVIDER_GEMINI, router::FALLBACK_GEMINI_MODELS);
-    gemini_models.retain(|id| {
-        let lower = id.to_ascii_lowercase();
-        !lower.contains("gemini-2.0") && !lower.contains("gemini-4-argon")
-    });
+    gemini_models.retain(|id| router::gemini::is_dedicated_transcription_model(id));
     if gemini_models.is_empty() {
         gemini_models = router::FALLBACK_GEMINI_MODELS
             .iter()

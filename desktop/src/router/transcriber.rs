@@ -24,9 +24,6 @@ pub const FALLBACK_GROQ_MODELS: &[&str] = &["whisper-large-v3", "whisper-large-v
 pub const FALLBACK_GEMINI_MODELS: &[&str] = &[
     DEFAULT_GEMINI_MODEL,
     "gemini-3.5-transcribe",
-    "gemini-helium",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
 ];
 
 /// Local inference runs cleanly on <= 20s-26s pause-split WAV segments (~640-832 KB PCM16).

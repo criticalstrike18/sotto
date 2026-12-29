@@ -814,10 +814,25 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Keeps models that can transcribe speech over unary generateContent REST:
-/// dedicated transcribe models first, then general flash models.
-/// Live-API-only models (`*-live*`, native-audio) are websocket-exclusive and
-/// would fail a generateContent call, so they are excluded, not hidden.
+/// Returns true only for dedicated unary REST speech-to-text models
+/// (`gemini-transcribe-1`, `gemini-3.5-transcribe`), excluding general
+/// multimodal/AI Polish models (Helium, Flash, Flash-Lite, Neon, etc.) and
+/// WebSocket-only Live API variants (`*-live*`, `realtime`).
+pub fn is_dedicated_transcription_model(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.contains("transcribe")
+        && !lower.contains("embedding")
+        && !lower.contains("aqa")
+        && !lower.contains("imagen")
+        && !lower.contains("tts")
+        && !lower.contains("-live")
+        && !lower.contains("realtime")
+}
+
+/// Keeps only dedicated speech-to-text models that work over unary
+/// generateContent REST (`gemini-transcribe-1`, `gemini-3.5-transcribe`).
+/// General multimodal/polish models (Helium, Flash, Flash-Lite) and
+/// Live-API-only websocket models (`*-live*`, `realtime`) are excluded.
 pub fn filter_transcription_models(models: Vec<GeminiModelInfo>) -> Vec<String> {
     let mut ids: Vec<String> = models
         .into_iter()
@@ -828,19 +843,7 @@ pub fn filter_transcription_models(models: Vec<GeminiModelInfo>) -> Vec<String> 
             if !methods.iter().any(|method| method == "generateContent") {
                 return None;
             }
-            let lower = id.to_lowercase();
-            if lower.contains("embedding")
-                || lower.contains("aqa")
-                || lower.contains("imagen")
-                || lower.contains("tts")
-                || lower.contains("-live")
-                || lower.contains("realtime")
-                || lower.contains("gemini-2.0")
-                || lower.contains("gemini-4-argon")
-            {
-                return None;
-            }
-            Some(id)
+            is_dedicated_transcription_model(&id).then_some(id)
         })
         .collect();
 
@@ -1000,6 +1003,7 @@ mod tests {
         let ranked = filter_transcription_models(vec![
             mk("gemini-2.0-flash"),
             mk("gemini-4-argon"),
+            mk("gemini-4-neon"),
             mk("gemini-3.5-flash-lite"),
             mk("gemini-3.5-transcribe"),
             mk("gemini-3.8-flash"),
@@ -1012,9 +1016,6 @@ mod tests {
             vec![
                 "gemini-transcribe-1",
                 "gemini-3.5-transcribe",
-                "gemini-helium",
-                "gemini-3.8-flash",
-                "gemini-3.5-flash-lite",
             ]
         );
     }
