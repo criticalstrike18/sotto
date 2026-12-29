@@ -878,7 +878,7 @@ const COHERE_2_0_Q4F16_FILES: &[ModelArtifact] = &[
         filename: "onnx/decoder_model_merged_q4f16.onnx_data",
         url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/decoder_model_merged_q4f16.onnx_data",
         expected_bytes: 118_489_088,
-        sha256: Some("68ae51c928a3415fb40f73445571130406609401a7573e04d6bbffb96778e30040"),
+        sha256: Some("68ae51c928a3415fb40ad97690f2aa3d6956e4be93607aee53fdd6887adc0e0"),
         shared_slot: false,
     },
     ModelArtifact {
