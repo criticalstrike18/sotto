@@ -3183,7 +3183,7 @@ fn refresh_provider_models(
 
 use sotto_desktop::{trim_working_set, InactivityTracker};
 
-static HANDOFF_STUDIO_RECT: OnceLock<(i32, i32, i32, i32)> = OnceLock::new();
+static HANDOFF_STUDIO_RECT: std::sync::OnceLock<(i32, i32, i32, i32)> = std::sync::OnceLock::new();
 static HANDOFF_RECT_APPLIED: AtomicBool = AtomicBool::new(false);
 
 fn capture_studio_window_rect() -> Option<(i32, i32, i32, i32)> {
@@ -3191,7 +3191,8 @@ fn capture_studio_window_rect() -> Option<(i32, i32, i32, i32)> {
     {
         return with_studio(|studio| {
             let win = studio.window();
-            let handle = win.window_handle().window_handle().ok()?;
+            let wrapper = win.window_handle();
+            let handle = wrapper.window_handle().ok()?;
             let RawWindowHandle::Win32(win32_handle) = handle.as_raw() else {
                 return None;
             };
@@ -3218,7 +3219,8 @@ fn capture_studio_window_rect() -> Option<(i32, i32, i32, i32)> {
 #[cfg(target_os = "windows")]
 fn set_studio_dwm_transitions_disabled(studio: &StudioWindow, disabled: bool) {
     let win = studio.window();
-    if let Ok(handle) = win.window_handle().window_handle() {
+    let wrapper = win.window_handle();
+    if let Ok(handle) = wrapper.window_handle() {
         if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
             let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
             let flag: windows_sys::core::BOOL = if disabled { 1 } else { 0 };
@@ -3251,7 +3253,7 @@ fn bring_studio_to_front(studio: &StudioWindow) {
                             set_studio_dwm_transitions_disabled(studio, true);
                             SetWindowPos(
                                 hwnd,
-                                HWND_TOP,
+                                0 as _,
                                 hx,
                                 hy,
                                 hw,
@@ -6669,13 +6671,14 @@ fn toggle_studio_window(
             if let Some(&(hx, hy, hw, hh)) = HANDOFF_STUDIO_RECT.get() {
                 if !HANDOFF_RECT_APPLIED.load(Ordering::SeqCst) {
                     set_studio_dwm_transitions_disabled(s, true);
-                    if let Ok(handle) = s.window().window_handle().window_handle() {
+                    let wrapper = s.window().window_handle();
+                    if let Ok(handle) = wrapper.window_handle() {
                         if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
                             let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
                             unsafe {
                                 windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
                                     hwnd,
-                                    windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOP,
+                                    0 as _,
                                     hx,
                                     hy,
                                     hw,
