@@ -847,6 +847,11 @@ export component StudioWindow inherits Window {
     in-out property <string> about-release-notes: "";
     in-out property <float> about-download-progress: 0.0;
     in-out property <string> about-release-url: "";
+    in-out property <bool> update-overlay-active: false;
+    in-out property <string> update-overlay-title: "";
+    in-out property <string> update-overlay-stage: "";
+    in-out property <float> update-overlay-progress: 0.0;
+    in-out property <bool> update-overlay-error: false;
     callback check-for-updates();
     callback install-or-restart-update();
     callback toggle-auto-update();
@@ -5229,7 +5234,7 @@ export component StudioWindow inherits Window {
                                                     alignment: center;
 
                                                     Text {
-                                                        text: root.about-update-state == "ready" ? "Restart to Update" : (root.about-update-state == "downloading" ? "Downloading..." : "Download & Update");
+                                                        text: root.about-update-state == "ready" ? "Update Now" : (root.about-update-state == "downloading" ? "Downloading..." : "Download & Update");
                                                         font-size: Theme.type-label.size;
                                                         font-weight: 600;
                                                         color: root.about-update-state == "downloading" ? Theme.ink-muted : Theme.input-bg;
@@ -5356,7 +5361,7 @@ export component StudioWindow inherits Window {
                                 // Background Auto-Updates Switch
                                 StudioPreferenceRow {
                                     title: "Background Auto-Updates";
-                                    description: "Download channel updates in the background and restart silently after 5 minutes of idle.";
+                                    description: "Download and apply channel updates automatically in the background after 5 minutes of idle, keeping your model warm.";
                                     row-hovered: auto_update_touch.has-hover;
 
                                     auto_update_switch := SottoSwitch {
@@ -5441,6 +5446,99 @@ export component StudioWindow inherits Window {
                             let norm_y = avail > 0px ? Math.min(1.0, Math.max(0.0, (self.mouse-y - thumb-h * 0.5) / avail)) : 0.0;
                             root.about-drag-scroll(norm_y);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Full-window always-on-top loading screen for on-click updates and post-update model warmup
+    if (root.update-overlay-active) : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.input-bg;
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: Theme.space-24;
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: Theme.space-8;
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 32px;
+                        height: 32px;
+                        source: @image-url("../assets/icons/sotto-tray-dark.svg");
+                        colorize: Theme.ink-primary;
+                        image-fit: contain;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 100px;
+                        height: 32px;
+                        source: @image-url("../assets/icons/sotto-wordmark.svg");
+                        colorize: Theme.ink-primary;
+                        image-fit: contain;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: Theme.space-8;
+                padding-left: Theme.space-24;
+                padding-right: Theme.space-24;
+
+                Text {
+                    text: root.update-overlay-title;
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: Theme.ink-primary;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.update-overlay-stage;
+                    font-size: Theme.type-label.size;
+                    font-weight: Theme.type-label.weight;
+                    color: root.update-overlay-error ? Theme.danger : Theme.ink-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: Math.min(360px, root.width - 120px);
+                    height: 6px;
+                    border-radius: Theme.radius-pill;
+                    background: Theme.sunken-bg;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: parent.height;
+                        width: parent.width * Math.max(0.03, Math.min(1.0, root.update-overlay-progress));
+                        border-radius: Theme.radius-pill;
+                        background: root.update-overlay-error ? Theme.danger : Theme.accent;
+                        animate width { duration: 160ms; }
                     }
                 }
             }

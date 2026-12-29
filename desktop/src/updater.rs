@@ -941,16 +941,67 @@ pub fn rollback_swapped_binary(
 }
 
 /// Spawns the newly swapped binary after releasing locks, optionally keeping it silent in
-/// `--startup` tray mode for unattended 5-minute idle updates.
-pub fn spawn_updated_binary(staged: &StagedUpdate, silent_background: bool) -> Result<(), String> {
+/// `--startup` tray mode for unattended 5-minute idle updates, or passing handoff metadata
+/// so an interactive update keeps a seamless always-on-top loading screen across the swap.
+pub fn spawn_updated_binary_with_handoff(
+    staged: &StagedUpdate,
+    silent_background: bool,
+    handoff_port: Option<u16>,
+) -> Result<(), String> {
     let mut cmd = Command::new(&staged.target_exe);
     cmd.arg(format!("--updated-from={}", std::process::id()));
     if silent_background {
         cmd.arg("--startup");
+    } else {
+        cmd.arg(format!("--update-handoff={}", staged.version));
+        if let Some(port) = handoff_port {
+            cmd.arg(format!("--handoff-port={}", port));
+        }
     }
     cmd.spawn()
         .map_err(|e| format!("Failed launching updated Sotto binary: {}", e))?;
     Ok(())
+}
+
+/// Spawns the newly swapped binary after releasing locks, optionally keeping it silent in
+/// `--startup` tray mode for unattended 5-minute idle updates.
+pub fn spawn_updated_binary(staged: &StagedUpdate, silent_background: bool) -> Result<(), String> {
+    spawn_updated_binary_with_handoff(staged, silent_background, None)
+}
+
+pub fn parse_update_handoff_version(args: &[String]) -> Option<String> {
+    for arg in args {
+        if let Some(v) = arg.strip_prefix("--update-handoff=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_handoff_port(args: &[String]) -> Option<u16> {
+    for arg in args {
+        if let Some(v) = arg.strip_prefix("--handoff-port=") {
+            if let Ok(port) = v.trim().parse::<u16>() {
+                if port > 0 {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Signals the predecessor process's ephemeral loopback listener that the new
+/// update loading screen is painted on screen so the predecessor can exit cleanly.
+pub fn signal_handoff_ready(port: u16) {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+        let _ = stream.write_all(b"READY\n");
+        let _ = stream.flush();
+    }
 }
 
 /// Waits briefly for a replaced predecessor process to exit when `--updated-from=<pid>` is passed.
@@ -1534,5 +1585,36 @@ mod tests {
 
         cleanup_stale_update_files_near(&target_exe);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_handoff_arg_parsing_and_tcp_ready_signal() {
+        use std::net::TcpListener;
+
+        let args = vec![
+            "sotto.exe".to_string(),
+            "--updated-from=1234".to_string(),
+            "--update-handoff=0.1.3-staging.87".to_string(),
+            "--handoff-port=54321".to_string(),
+        ];
+        assert_eq!(parse_updated_from_pid(&args), Some(1234));
+        assert_eq!(
+            parse_update_handoff_version(&args).as_deref(),
+            Some("0.1.3-staging.87")
+        );
+        assert_eq!(parse_handoff_port(&args), Some(54321));
+        assert_eq!(parse_update_handoff_version(&["sotto.exe".to_string()]), None);
+        assert_eq!(parse_handoff_port(&["--handoff-port=0".to_string()]), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let waiter = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 16];
+            let n = stream.read(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        signal_handoff_ready(port);
+        assert_eq!(waiter.join().unwrap(), "READY\n");
     }
 }

@@ -34,10 +34,10 @@ use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitialize, CLSCTX_INP
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindowVisible,
-    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
-    SW_SHOWNOACTIVATE, SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, SPI_GETWORKAREA,
+    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE, SystemParametersInfoW, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, SPI_GETWORKAREA,
 };
 #[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -46,6 +46,7 @@ const IPC_ADDR: &str = "127.0.0.1:49281";
 
 static LOCAL_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_PREWARM_RUNNING: AtomicBool = AtomicBool::new(false);
+static STUDIO_TOPMOST_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOCAL_SETUP_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static AUTO_LEARN_ENABLED: AtomicBool = AtomicBool::new(true);
 static LEARNED_SUGGESTIONS_COUNT: std::sync::atomic::AtomicUsize =
@@ -457,6 +458,7 @@ fn drop_studio_instance(studio_visible: &Arc<AtomicBool>) {
             drop(s);
         }
     });
+    STUDIO_TOPMOST_ACTIVE.store(false, Ordering::Relaxed);
     studio_visible.store(false, Ordering::SeqCst);
     trim_working_set();
     telemetry::record_event("studio_closed", serde_json::json!({}));
@@ -2933,6 +2935,12 @@ struct OtaRuntimeState {
     applying: bool,
     auto_apply_attempted: bool,
     apply_immediately_when_ready: bool,
+    interactive_apply: bool,
+    overlay_active: bool,
+    overlay_title: String,
+    overlay_stage: String,
+    overlay_progress: f32,
+    overlay_error: bool,
 }
 
 static GLOBAL_OTA_STATE: std::sync::OnceLock<Mutex<OtaRuntimeState>> = std::sync::OnceLock::new();
@@ -2956,6 +2964,12 @@ fn global_ota_state() -> &'static Mutex<OtaRuntimeState> {
             applying: false,
             auto_apply_attempted: false,
             apply_immediately_when_ready: false,
+            interactive_apply: false,
+            overlay_active: false,
+            overlay_title: String::new(),
+            overlay_stage: String::new(),
+            overlay_progress: 0.0,
+            overlay_error: false,
         })
     })
 }
@@ -3008,6 +3022,238 @@ fn shutdown_ipc_listener() {
     }
 }
 
+fn set_studio_always_on_top(studio: &StudioWindow, topmost: bool) {
+    if STUDIO_TOPMOST_ACTIVE.load(Ordering::Relaxed) == topmost {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let win = studio.window();
+        let win_handle_wrapper = win.window_handle();
+        if let Ok(handle) = win_handle_wrapper.window_handle() {
+            if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                STUDIO_TOPMOST_ACTIVE.store(topmost, Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        STUDIO_TOPMOST_ACTIVE.store(topmost, Ordering::Relaxed);
+        let _ = studio;
+    }
+}
+
+fn exit_process_immediately() -> ! {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0,
+        );
+    }
+    std::process::exit(0);
+}
+
+fn set_update_overlay(active: bool, title: Option<String>, stage: String, progress: f32, is_error: bool) {
+    if let Ok(mut st) = global_ota_state().lock() {
+        st.overlay_active = active;
+        if let Some(t) = title {
+            st.overlay_title = t;
+        }
+        st.overlay_stage = stage;
+        st.overlay_progress = progress.clamp(0.0, 1.0);
+        st.overlay_error = is_error;
+    }
+    notify_about_ui_refresh();
+}
+
+fn dismiss_update_overlay_after(delay: Duration) {
+    let _ = slint::invoke_from_event_loop(move || {
+        slint::Timer::single_shot(delay, move || {
+            if let Ok(mut st) = global_ota_state().lock() {
+                st.overlay_active = false;
+                st.overlay_error = false;
+                st.overlay_progress = 0.0;
+                st.overlay_stage.clear();
+            }
+            with_studio(|s| {
+                sync_about_ui_from_ota(s);
+            });
+        });
+    });
+}
+
+fn spawn_update_handoff_warmup(
+    handoff_ver: String,
+    args: Vec<String>,
+    transcriber: router::SharedTranscriber,
+    engine_state: Arc<AtomicU8>,
+) {
+    std::thread::spawn(move || {
+        // Wait for predecessor process exit so its GPU VRAM (~1.3 GB) and `.old` handle are released.
+        sotto_desktop::updater::wait_for_predecessor_if_updated(&args);
+        if let Ok(exe) = sotto_desktop::updater::current_live_exe_path() {
+            sotto_desktop::updater::cleanup_stale_update_files_near(&exe);
+        }
+
+        let local_snap = transcriber.lock().ok().and_then(|t| {
+            if !t.is_local() || !t.has_usable_key() {
+                return None;
+            }
+            let (model_id, prec, backend) = t.local_selection();
+            if model_id.is_empty() {
+                return None;
+            }
+            let display_name = router::local_catalog::find_model(model_id)
+                .map(|m| m.display_name.to_string())
+                .unwrap_or_else(|| model_id.to_string());
+            Some((
+                model_id.to_string(),
+                display_name,
+                prec,
+                backend,
+                t.local_engine().clone(),
+            ))
+        });
+
+        let Some((model_id, display_name, prec, backend, engine)) = local_snap else {
+            set_update_overlay(
+                true,
+                Some(format!("Updated to v{}", handoff_ver)),
+                "Ready".to_string(),
+                1.0,
+                false,
+            );
+            dismiss_update_overlay_after(Duration::from_millis(450));
+            return;
+        };
+
+        if engine_state.load(Ordering::SeqCst) != 0 || LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+            set_update_overlay(
+                true,
+                Some(format!("Updated to v{}", handoff_ver)),
+                "Ready".to_string(),
+                1.0,
+                false,
+            );
+            dismiss_update_overlay_after(Duration::from_millis(450));
+            return;
+        }
+
+        let acquired = LOCAL_PREWARM_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        struct ResetFlag(bool);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                if self.0 {
+                    LOCAL_PREWARM_RUNNING.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        let _guard = ResetFlag(acquired);
+
+        set_update_overlay(
+            true,
+            Some(format!("Updating to v{}", handoff_ver)),
+            format!("Warming up {} ({})...", display_name, prec.label()),
+            0.72,
+            false,
+        );
+
+        let ver_prog = handoff_ver.clone();
+        let name_prog = display_name.clone();
+        let progress_cb: router::local_downloader::SetupProgressCallback = Arc::new(move |p| {
+            let mapped = if p.percent >= 90 {
+                0.72 + ((p.percent - 90) as f32 / 10.0) * 0.27
+            } else {
+                0.72 + (p.percent as f32 / 100.0) * 0.27
+            };
+            let stage_msg = if p.stage.trim().is_empty() {
+                format!("Warming up {}...", name_prog)
+            } else {
+                p.stage
+            };
+            set_update_overlay(
+                true,
+                Some(format!("Updating to v{}", ver_prog)),
+                stage_msg,
+                mapped.min(0.99),
+                false,
+            );
+        });
+
+        let started = Instant::now();
+        let res = engine.warmup_and_load(&model_id, prec, backend, Some(progress_cb));
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match res {
+            Ok(active_backend) => {
+                println!(
+                    "[Local STT] Post-update handoff warm ready ({}, {} / {} / {}) in {}ms",
+                    handoff_ver,
+                    model_id,
+                    prec.label(),
+                    active_backend.short_label(),
+                    duration_ms
+                );
+                telemetry::record_event(
+                    "local_background_warmup",
+                    serde_json::json!({
+                        "reason": "post_update_handoff",
+                        "model": model_id,
+                        "precision": prec.id(),
+                        "backend": active_backend.short_label(),
+                        "duration_ms": duration_ms,
+                        "ok": true,
+                    }),
+                );
+                set_update_overlay(
+                    true,
+                    Some(format!("Updated to v{}", handoff_ver)),
+                    format!("{} ready on {}", display_name, active_backend.short_label()),
+                    1.0,
+                    false,
+                );
+                dismiss_update_overlay_after(Duration::from_millis(550));
+            }
+            Err(e) => {
+                eprintln!("[Local STT] Post-update warmup failed: {}", e);
+                telemetry::record_event(
+                    "local_background_warmup",
+                    serde_json::json!({
+                        "reason": "post_update_handoff",
+                        "model": model_id,
+                        "precision": prec.id(),
+                        "duration_ms": duration_ms,
+                        "ok": false,
+                        "error": e,
+                    }),
+                );
+                set_update_overlay(
+                    true,
+                    Some(format!("Updated to v{}", handoff_ver)),
+                    format!("Model warmup deferred: {}", e),
+                    1.0,
+                    true,
+                );
+                dismiss_update_overlay_after(Duration::from_millis(1800));
+            }
+        }
+    });
+}
+
 fn trigger_immediate_ota_apply_if_ready() {
     let engine_idle = GLOBAL_ENGINE_STATE
         .get()
@@ -3016,13 +3262,14 @@ fn trigger_immediate_ota_apply_if_ready() {
     if !engine_idle || LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
         return;
     }
-    if let Some((staged, _)) = take_ready_staged_update_for_idle_apply(false) {
+    if let Some((staged, _, interactive)) = take_ready_staged_update_for_idle_apply(false) {
         println!(
-            "[Updater] Apply-update ready -> silently applying v{}",
+            "[Updater] Apply-update ready -> {} applying v{}",
+            if interactive { "interactively" } else { "silently" },
             staged.version
         );
         let _ = std::io::stdout().flush();
-        execute_ota_swap_and_restart(staged, true);
+        execute_ota_swap_and_restart(staged, !interactive);
     }
 }
 
@@ -3037,6 +3284,7 @@ fn sync_about_ui_from_ota(s: &StudioWindow) {
     s.set_about_backend(cached_backend_summary().into());
     s.set_about_auto_update(cfg.auto_update_enabled);
 
+    let mut topmost = false;
     if let Ok(st) = global_ota_state().lock() {
         s.set_about_update_state(st.phase.as_str().into());
         s.set_about_update_status_text(st.status_text.as_str().into());
@@ -3044,25 +3292,34 @@ fn sync_about_ui_from_ota(s: &StudioWindow) {
         s.set_about_release_notes(st.release_notes.as_str().into());
         s.set_about_download_progress(st.download_progress);
         s.set_about_release_url(st.release_url.as_str().into());
+        s.set_update_overlay_active(st.overlay_active);
+        s.set_update_overlay_title(st.overlay_title.as_str().into());
+        s.set_update_overlay_stage(st.overlay_stage.as_str().into());
+        s.set_update_overlay_progress(st.overlay_progress);
+        s.set_update_overlay_error(st.overlay_error);
+        topmost = st.overlay_active;
     }
+    set_studio_always_on_top(s, topmost);
 }
 
 fn take_ready_staged_update_for_idle_apply(
     deep_idle_ready: bool,
-) -> Option<(sotto_desktop::updater::StagedUpdate, bool)> {
+) -> Option<(sotto_desktop::updater::StagedUpdate, bool, bool)> {
     let mut st = global_ota_state().lock().ok()?;
     if st.applying || st.in_flight {
         return None;
     }
     let staged = st.staged.clone()?;
     if st.apply_immediately_when_ready {
+        let interactive = st.interactive_apply;
         st.apply_immediately_when_ready = false;
+        st.interactive_apply = false;
         st.auto_apply_attempted = true;
-        return Some((staged, true));
+        return Some((staged, true, interactive));
     }
     if deep_idle_ready && !st.auto_apply_attempted {
         st.auto_apply_attempted = true;
-        return Some((staged, false));
+        return Some((staged, false, false));
     }
     None
 }
@@ -3076,11 +3333,19 @@ async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
                 last_pct = pct;
                 if let Ok(mut st) = global_ota_state().lock() {
                     st.download_progress = pct;
-                    st.status_text = format!(
+                    let msg = format!(
                         "Downloading v{} ({:.0}%)...",
                         avail.version,
                         pct * 100.0
                     );
+                    st.status_text = msg.clone();
+                    if st.interactive_apply {
+                        st.overlay_active = true;
+                        st.overlay_title = format!("Updating to v{}", avail.version);
+                        st.overlay_stage = msg;
+                        st.overlay_progress = 0.03 + pct * 0.52;
+                        st.overlay_error = false;
+                    }
                 }
                 notify_about_ui_refresh();
             }
@@ -3091,7 +3356,7 @@ async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
     match res {
         Ok(staged) => {
             let ready_msg = format!(
-                "v{} downloaded and SHA-256 verified. Ready to restart.",
+                "v{} downloaded and SHA-256 verified. Ready to update.",
                 staged.version
             );
             telemetry::record_event(
@@ -3107,6 +3372,10 @@ async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
                     st.phase = OtaUiPhase::Ready;
                     st.download_progress = 1.0;
                     st.status_text = ready_msg;
+                    if st.interactive_apply {
+                        st.overlay_stage = format!("Installing v{}...", staged.version);
+                        st.overlay_progress = 0.58;
+                    }
                     st.staged = Some(staged);
                     st.auto_apply_attempted = false;
                     st.apply_immediately_when_ready
@@ -3122,12 +3391,25 @@ async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
         }
         Err(e) => {
             eprintln!("[Updater] Stage download failed: {}", e);
-            if let Ok(mut st) = global_ota_state().lock() {
+            let had_overlay = if let Ok(mut st) = global_ota_state().lock() {
+                let show_err = st.interactive_apply || st.overlay_active;
                 st.in_flight = false;
                 st.apply_immediately_when_ready = false;
+                st.interactive_apply = false;
                 st.phase = OtaUiPhase::Error;
                 st.download_progress = 0.0;
-                st.status_text = e;
+                st.status_text = e.clone();
+                if show_err {
+                    st.overlay_active = true;
+                    st.overlay_stage = format!("Update failed: {}", e);
+                    st.overlay_error = true;
+                }
+                show_err
+            } else {
+                false
+            };
+            if had_overlay {
+                dismiss_update_overlay_after(Duration::from_millis(2400));
             }
         }
     }
@@ -3218,7 +3500,7 @@ fn spawn_ota_check_with_options(auto_stage_if_enabled: bool, force_stage: bool) 
                             st.phase = OtaUiPhase::Ready;
                             st.download_progress = 1.0;
                             st.status_text = format!(
-                                "v{} downloaded and SHA-256 verified. Ready to restart.",
+                                "v{} downloaded and SHA-256 verified. Ready to update.",
                                 avail.version
                             );
                             if st.apply_immediately_when_ready {
@@ -3294,7 +3576,7 @@ fn spawn_ota_check_with_options(auto_stage_if_enabled: bool, force_stage: bool) 
                         {
                             st.phase = OtaUiPhase::Ready;
                             st.status_text = format!(
-                                "Update check failed ({}); staged v{} is still ready to restart.",
+                                "Update check failed ({}); staged v{} is still ready to update.",
                                 e, staged_ver
                             );
                         } else {
@@ -3341,8 +3623,11 @@ fn execute_ota_swap_and_restart(
         if let Ok(mut st) = global_ota_state().lock() {
             if !silent_background {
                 st.status_text =
-                    "Finish or cancel the active dictation before restarting to update."
-                        .to_string();
+                    "Finish or cancel the active dictation before updating.".to_string();
+                st.overlay_active = false;
+                st.overlay_error = false;
+                st.interactive_apply = false;
+                st.apply_immediately_when_ready = false;
             }
         }
         notify_about_ui_refresh();
@@ -3357,6 +3642,16 @@ fn execute_ota_swap_and_restart(
             return;
         }
         st.applying = true;
+        if !silent_background {
+            st.overlay_active = true;
+            st.overlay_title = format!("Updating to v{}", staged.version);
+            st.overlay_stage = format!("Installing v{}...", staged.version);
+            st.overlay_progress = 0.58;
+            st.overlay_error = false;
+        }
+    }
+    if !silent_background {
+        with_studio(sync_about_ui_from_ota);
     }
 
     let backup_path = match sotto_desktop::updater::swap_staged_binary_with_backup(&staged) {
@@ -3366,13 +3661,22 @@ fn execute_ota_swap_and_restart(
             if let Ok(mut st) = global_ota_state().lock() {
                 st.applying = false;
                 st.apply_immediately_when_ready = false;
+                st.interactive_apply = false;
                 if !staged.staged_path.is_file() {
                     st.staged = None;
                 }
                 st.phase = OtaUiPhase::Error;
-                st.status_text = e;
+                st.status_text = e.clone();
+                if !silent_background {
+                    st.overlay_active = true;
+                    st.overlay_stage = format!("Update failed: {}", e);
+                    st.overlay_error = true;
+                }
             }
             notify_about_ui_refresh();
+            if !silent_background {
+                dismiss_update_overlay_after(Duration::from_millis(2400));
+            }
             return;
         }
     };
@@ -3393,7 +3697,21 @@ fn execute_ota_swap_and_restart(
     }
     media::resume_and_wait();
 
-    if let Err(e) = sotto_desktop::updater::spawn_updated_binary(&staged, silent_background) {
+    let handoff_listener = if !silent_background {
+        TcpListener::bind("127.0.0.1:0").ok()
+    } else {
+        None
+    };
+    let handoff_port = handoff_listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port());
+
+    if let Err(e) = sotto_desktop::updater::spawn_updated_binary_with_handoff(
+        &staged,
+        silent_background,
+        handoff_port,
+    ) {
         eprintln!("[Updater] Relaunch failed: {} — rolling back", e);
         if let Err(rb_err) =
             sotto_desktop::updater::rollback_swapped_binary(&staged, backup_path.as_deref())
@@ -3404,13 +3722,22 @@ fn execute_ota_swap_and_restart(
         if let Ok(mut st) = global_ota_state().lock() {
             st.applying = false;
             st.apply_immediately_when_ready = false;
+            st.interactive_apply = false;
             if !staged.staged_path.is_file() {
                 st.staged = None;
             }
             st.phase = OtaUiPhase::Error;
-            st.status_text = e;
+            st.status_text = e.clone();
+            if !silent_background {
+                st.overlay_active = true;
+                st.overlay_stage = format!("Update failed: {}", e);
+                st.overlay_error = true;
+            }
         }
         notify_about_ui_refresh();
+        if !silent_background {
+            dismiss_update_overlay_after(Duration::from_millis(2400));
+        }
         return;
     }
 
@@ -3423,15 +3750,39 @@ fn execute_ota_swap_and_restart(
     shutdown_tray_cleanly();
     media::shutdown();
 
-    #[cfg(target_os = "windows")]
-    unsafe {
-        windows_sys::Win32::System::Threading::TerminateProcess(
-            windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            0,
-        );
+    if let Some(listener) = handoff_listener {
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.overlay_active = true;
+            st.overlay_stage = format!("Starting v{}...", staged.version);
+            st.overlay_progress = 0.65;
+            st.overlay_error = false;
+        }
+        with_studio(sync_about_ui_from_ota);
+        // Keep the always-on-top loading screen painted while the child boots, then exit
+        // as soon as the child signals its own matching loading screen is live (6s fallback).
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = [0u8; 16];
+                        let _ = stream.read(&mut buf);
+                        break;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+            exit_process_immediately();
+        });
+        return;
     }
-    #[cfg(not(target_os = "windows"))]
-    std::process::exit(0);
+
+    exit_process_immediately();
 }
 
 /// Helper to wire callbacks to a newly instantiated StudioWindow
@@ -3818,6 +4169,16 @@ fn wire_studio_window(
         if let Some(staged) = staged_opt {
             execute_ota_swap_and_restart(staged, false);
         } else if let Some(avail) = avail_opt {
+            if let Ok(mut st) = global_ota_state().lock() {
+                st.apply_immediately_when_ready = true;
+                st.interactive_apply = true;
+                st.overlay_active = true;
+                st.overlay_title = format!("Updating to v{}", avail.version);
+                st.overlay_stage = format!("Downloading v{} (0%)...", avail.version);
+                st.overlay_progress = 0.03;
+                st.overlay_error = false;
+            }
+            notify_about_ui_refresh();
             spawn_ota_download(avail);
         }
     });
@@ -3895,6 +4256,12 @@ fn wire_studio_window(
     // 4. Studio Window Close handler: Hide immediately and defer full deallocation cleanly
     let s_vis_close = Arc::clone(studio_visible);
     studio.window().on_close_requested(move || {
+        // Keep the window alive while an interactive update/warmup loading screen is active.
+        if let Ok(st) = global_ota_state().lock() {
+            if st.overlay_active && !st.overlay_error {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+        }
         s_vis_close.store(false, Ordering::SeqCst);
         record_global_activity();
         let vis_drop = Arc::clone(&s_vis_close);
@@ -7351,7 +7718,11 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let args: Vec<String> = std::env::args().collect();
-    sotto_desktop::updater::wait_for_predecessor_if_updated(&args);
+    let update_handoff_version = sotto_desktop::updater::parse_update_handoff_version(&args);
+    let handoff_port = sotto_desktop::updater::parse_handoff_port(&args);
+    if handoff_port.is_none() {
+        sotto_desktop::updater::wait_for_predecessor_if_updated(&args);
+    }
     let is_startup = args.iter().any(|arg| arg == "--startup");
     let is_check_update = args.iter().any(|arg| arg == "--check-update");
     let is_apply_update = args.iter().any(|arg| arg == "--apply-update");
@@ -8421,8 +8792,11 @@ fn load_or_create_ipc_token() -> String {
     }
     // Only the winning primary instance may clean up leftover .old / .new update artifacts;
     // short-lived --check-update / --apply-update / secondary launches exit before here.
-    if let Ok(exe) = sotto_desktop::updater::current_live_exe_path() {
-        sotto_desktop::updater::cleanup_stale_update_files_near(&exe);
+    // During an interactive handoff, cleanup runs right after the predecessor exits.
+    if handoff_port.is_none() {
+        if let Ok(exe) = sotto_desktop::updater::current_live_exe_path() {
+            sotto_desktop::updater::cleanup_stale_update_files_near(&exe);
+        }
     }
 
     println!("Starting Sotto Engine & Floating Pill (startup mode: {})...", is_startup);
@@ -8558,11 +8932,18 @@ fn load_or_create_ipc_token() -> String {
     // Authoritative state machine: 0: Idle, 1: Listening, 2: Transcribing, 3: Success, 4: Error
     let engine_state = Arc::new(AtomicU8::new(0));
     let _ = GLOBAL_ENGINE_STATE.set(Arc::clone(&engine_state));
-    spawn_local_prewarm_if_needed(
-        Arc::clone(&transcriber),
-        Arc::clone(&engine_state),
-        "startup",
-    );
+    if update_handoff_version.is_none() {
+        let prewarm_reason = if is_post_update_launch {
+            "post_update_startup"
+        } else {
+            "startup"
+        };
+        spawn_local_prewarm_if_needed(
+            Arc::clone(&transcriber),
+            Arc::clone(&engine_state),
+            prewarm_reason,
+        );
+    }
     let recording_start = Arc::new(Mutex::new(None::<Instant>));
     let target_hwnd = Arc::new(AtomicIsize::new(0));
     let dictation_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -9443,8 +9824,36 @@ fn load_or_create_ipc_token() -> String {
         }
     };
 
-    // 12. Open Studio Suite if launched manually OR if tray icon is unavailable
-    if !is_startup || _tray.is_none() {
+    // 12. Open Studio Suite with always-on-top update loading screen on interactive OTA handoff,
+    // or normally when launched manually / if tray icon is unavailable.
+    if let Some(handoff_ver) = update_handoff_version.clone() {
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.phase = OtaUiPhase::UpToDate;
+            st.status_text = format!("Updated to v{}.", handoff_ver);
+            st.overlay_active = true;
+            st.overlay_title = format!("Updating to v{}", handoff_ver);
+            st.overlay_stage = format!("Starting v{}...", handoff_ver);
+            st.overlay_progress = 0.68;
+            st.overlay_error = false;
+        }
+        toggle_studio_window(
+            &pill.as_weak(),
+            &engine_state,
+            &studio_visible,
+            &cycle_fn,
+            &history_queue,
+        );
+        let args_handoff = args.clone();
+        let tr_handoff = Arc::clone(&transcriber);
+        let es_handoff = Arc::clone(&engine_state);
+        slint::Timer::single_shot(Duration::from_millis(50), move || {
+            with_studio(sync_about_ui_from_ota);
+            if let Some(port) = handoff_port {
+                sotto_desktop::updater::signal_handoff_ready(port);
+            }
+            spawn_update_handoff_warmup(handoff_ver, args_handoff, tr_handoff, es_handoff);
+        });
+    } else if !is_startup || _tray.is_none() {
         toggle_studio_window(
             &pill.as_weak(),
             &engine_state,
@@ -9615,15 +10024,16 @@ fn load_or_create_ipc_token() -> String {
                     && !local_setup_active
                     && idle_elapsed >= router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT
                     && config::AppConfig::load().auto_update_enabled;
-                if let Some((staged, forced)) = take_ready_staged_update_for_idle_apply(deep_idle_ready) {
+                if let Some((staged, forced, interactive)) = take_ready_staged_update_for_idle_apply(deep_idle_ready) {
                     if forced || !has_retryable_audio {
                         println!(
-                            "[Updater] {} -> silently applying v{}",
+                            "[Updater] {} -> {} applying v{}",
                             if forced { "Apply-update requested" } else { "5m deep-idle window reached" },
+                            if interactive { "interactively" } else { "silently" },
                             staged.version
                         );
                         let _ = std::io::stdout().flush();
-                        execute_ota_swap_and_restart(staged, true);
+                        execute_ota_swap_and_restart(staged, !interactive);
                     } else if let Ok(mut st) = global_ota_state().lock() {
                         // Do not permanently consume the auto-apply flag while retryable audio holds it back.
                         st.auto_apply_attempted = false;
@@ -9951,6 +10361,7 @@ mod tests {
         }
         let forced = take_ready_staged_update_for_idle_apply(false).expect("forced apply must fire");
         assert!(forced.1);
+        assert!(!forced.2);
         assert_eq!(forced.0.version, staged.version);
 
         // Once auto_apply_attempted is set, passive deep-idle does not re-trigger.
@@ -9962,12 +10373,23 @@ mod tests {
         }
         let passive = take_ready_staged_update_for_idle_apply(true).expect("passive deep-idle must fire once");
         assert!(!passive.1);
+        assert!(!passive.2);
         assert!(take_ready_staged_update_for_idle_apply(true).is_none());
+
+        // Interactive click preserves interactive=true.
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.apply_immediately_when_ready = true;
+            st.interactive_apply = true;
+        }
+        let interactive = take_ready_staged_update_for_idle_apply(false).expect("interactive apply must fire");
+        assert!(interactive.1);
+        assert!(interactive.2);
 
         if let Ok(mut st) = global_ota_state().lock() {
             st.staged = None;
             st.auto_apply_attempted = false;
             st.apply_immediately_when_ready = false;
+            st.interactive_apply = false;
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
