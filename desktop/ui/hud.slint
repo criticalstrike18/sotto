@@ -1828,14 +1828,28 @@ export component StudioWindow inherits Window {
                             }
                         }
 
-                        // Ranked Model List Header
-                        Text {
-                            text: root.local-section-title;
-                            font-size: Theme.type-eyebrow.size;
-                            font-weight: Theme.type-eyebrow.weight;
-                            color: Theme.ink-secondary;
-                            font-family: Theme.font-mono;
-                            letter-spacing: 0.5px;
+                        // Ranked Model List Header + inline disk usage
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: Theme.space-8;
+
+                            Text {
+                                text: root.local-section-title;
+                                font-size: Theme.type-eyebrow.size;
+                                font-weight: Theme.type-eyebrow.weight;
+                                color: Theme.ink-secondary;
+                                font-family: Theme.font-mono;
+                                letter-spacing: 0.5px;
+                                vertical-alignment: center;
+                            }
+
+                            if root.local-storage-summary != "" : Text {
+                                text: root.local-storage-summary;
+                                font-size: Theme.type-caption.size;
+                                font-family: Theme.font-mono;
+                                color: Theme.ink-muted;
+                                vertical-alignment: center;
+                            }
                         }
 
                         if root.local-models.length == 0 : Rectangle {
@@ -2197,31 +2211,11 @@ export component StudioWindow inherits Window {
                                         }
                                     }
 
-                                    if !root.local-selected-ready && !root.local-selected-queued : Rectangle {
-                                        height: 36px;
-                                        border-radius: Theme.radius-md;
-                                        background: q-btn-touch.has-hover ? Theme.chrome-bg : Theme.sunken-bg;
-                                        border-width: 1px;
-                                        border-color: Theme.line-strong;
-
-                                        HorizontalLayout {
-                                            padding-left: Theme.space-12;
-                                            padding-right: Theme.space-12;
-                                            alignment: center;
-                                            Text {
-                                                text: "+ Queue";
-                                                font-size: Theme.type-label.size;
-                                                font-weight: 600;
-                                                color: Theme.ink-alt;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-
-                                        q-btn-touch := TouchArea {
-                                            clicked => {
-                                                root.enqueue-local-download(root.local-selected-model-id, root.local-selected-precision, false);
-                                            }
-                                        }
+                                    if !root.local-selected-ready && !root.local-selected-queued : Text {
+                                        text: "Auto-queues if another model is downloading";
+                                        font-size: Theme.type-caption.size;
+                                        color: Theme.ink-muted;
+                                        vertical-alignment: center;
                                     }
                                 }
 
@@ -2267,7 +2261,7 @@ export component StudioWindow inherits Window {
                             }
                         }
 
-                        // Download Manager & Multi-Model Queue Card
+                        // Compact Activity Strip (downloads & queue — flat hairline rows, no nested boxes)
                         if root.local-queue-items.length > 0 || root.local-downloading : Rectangle {
                             border-radius: Theme.radius-lg;
                             background: Theme.card-bg;
@@ -2275,42 +2269,30 @@ export component StudioWindow inherits Window {
                             border-color: root.local-downloading ? Theme.accent : Theme.line;
 
                             VerticalLayout {
-                                padding: Theme.space-12;
-                                spacing: Theme.space-8;
+                                padding-left: Theme.space-12;
+                                padding-right: Theme.space-12;
+                                padding-top: Theme.space-8;
+                                padding-bottom: Theme.space-8;
+                                spacing: Theme.space-6;
 
                                 HorizontalLayout {
                                     alignment: space-between;
                                     spacing: Theme.space-8;
 
-                                    HorizontalLayout {
-                                        spacing: Theme.space-8;
-                                        alignment: start;
-
-                                        Text {
-                                            text: "DOWNLOAD QUEUE";
-                                            font-size: Theme.type-eyebrow.size;
-                                            font-weight: 700;
-                                            font-family: Theme.font-mono;
-                                            color: Theme.ink-secondary;
-                                            letter-spacing: 0.5px;
-                                            vertical-alignment: center;
-                                        }
-
-                                        if root.local-queue-summary != "" : Text {
-                                            text: root.local-queue-summary;
-                                            font-size: Theme.type-caption.size;
-                                            font-family: Theme.font-mono;
-                                            color: Theme.ink-muted;
-                                            vertical-alignment: center;
-                                        }
+                                    Text {
+                                        text: root.local-queue-summary != "" ? ("DOWNLOADS · " + root.local-queue-summary) : "DOWNLOADS";
+                                        font-size: Theme.type-eyebrow.size;
+                                        font-weight: 700;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.ink-secondary;
+                                        letter-spacing: 0.5px;
+                                        vertical-alignment: center;
                                     }
 
                                     if root.local-queue-has-finished : Rectangle {
-                                        height: 24px;
+                                        height: 22px;
                                         border-radius: Theme.radius-sm;
-                                        background: clr-q-touch.has-hover ? Theme.chrome-bg : Theme.sunken-bg;
-                                        border-width: 1px;
-                                        border-color: Theme.line;
+                                        background: clr-q-touch.has-hover ? Theme.chrome-bg : transparent;
 
                                         HorizontalLayout {
                                             padding-left: Theme.space-8;
@@ -2319,7 +2301,7 @@ export component StudioWindow inherits Window {
                                             Text {
                                                 text: "Clear";
                                                 font-size: Theme.type-caption.size;
-                                                color: Theme.ink-secondary;
+                                                color: Theme.ink-muted;
                                                 vertical-alignment: center;
                                             }
                                         }
@@ -2332,9 +2314,9 @@ export component StudioWindow inherits Window {
                                     }
                                 }
 
-                                // Fallback legacy single progress view if preview harness drives local-downloading directly
+                                // Legacy single progress fallback (preserves StudioWindow::cancel-dl-touch for tests)
                                 if root.local-queue-items.length == 0 && root.local-downloading : VerticalLayout {
-                                    spacing: Theme.space-8;
+                                    spacing: Theme.space-6;
 
                                     HorizontalLayout {
                                         alignment: space-between;
@@ -2342,7 +2324,7 @@ export component StudioWindow inherits Window {
 
                                         Text {
                                             text: root.local-progress-text;
-                                            font-size: Theme.type-label.size;
+                                            font-size: Theme.type-caption.size;
                                             color: Theme.ink-primary;
                                             wrap: word-wrap;
                                             horizontal-stretch: 1;
@@ -2351,7 +2333,7 @@ export component StudioWindow inherits Window {
 
                                         Text {
                                             text: root.local-progress-pct-label;
-                                            font-size: Theme.type-meta.size;
+                                            font-size: Theme.type-caption.size;
                                             font-weight: 600;
                                             font-family: Theme.font-mono;
                                             color: root.local-progress-pct >= 0.9 ? Theme.success : Theme.accent;
@@ -2360,7 +2342,7 @@ export component StudioWindow inherits Window {
                                     }
 
                                     Rectangle {
-                                        height: 6px;
+                                        height: 4px;
                                         border-radius: Theme.radius-pill;
                                         background: Theme.sunken-bg;
                                         clip: true;
@@ -2407,123 +2389,108 @@ export component StudioWindow inherits Window {
                                     }
                                 }
 
-                                for qi in root.local-queue-items : Rectangle {
-                                    border-radius: Theme.radius-md;
-                                    background: qi.is-active ? Theme.selected-bg : Theme.sunken-bg;
-                                    border-width: 1px;
-                                    border-color: qi.is-active ? Theme.accent : (qi.is-error ? Theme.danger : Theme.line);
+                                for qi[q-idx] in root.local-queue-items : VerticalLayout {
+                                    spacing: Theme.space-4;
 
-                                    VerticalLayout {
-                                        padding: Theme.space-12;
-                                        spacing: Theme.space-6;
+                                    if q-idx > 0 : Rectangle {
+                                        height: 1px;
+                                        background: Theme.line;
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: Theme.space-8;
+                                        padding-top: Theme.space-4;
+                                        padding-bottom: Theme.space-2;
 
                                         HorizontalLayout {
-                                            alignment: space-between;
+                                            spacing: Theme.space-6;
+                                            alignment: start;
+
+                                            Text {
+                                                text: qi.display-name;
+                                                font-size: Theme.type-label.size;
+                                                font-weight: 600;
+                                                color: Theme.ink-primary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: qi.precision-label;
+                                                font-size: Theme.type-caption.size;
+                                                font-family: Theme.font-mono;
+                                                color: Theme.ink-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
                                             spacing: Theme.space-8;
+                                            alignment: end;
 
-                                            HorizontalLayout {
-                                                spacing: Theme.space-6;
-                                                alignment: start;
-
-                                                Text {
-                                                    text: qi.display-name;
-                                                    font-size: Theme.type-label.size;
-                                                    font-weight: 600;
-                                                    color: Theme.ink-primary;
-                                                    vertical-alignment: center;
-                                                }
-
-                                                Rectangle {
-                                                    height: 20px;
-                                                    border-radius: Theme.radius-sm;
-                                                    background: Theme.chrome-bg;
-                                                    border-width: 1px;
-                                                    border-color: Theme.line;
-                                                    HorizontalLayout {
-                                                        padding-left: Theme.space-6;
-                                                        padding-right: Theme.space-6;
-                                                        alignment: center;
-                                                        Text {
-                                                            text: qi.precision-label + " · " + qi.backend-label;
-                                                            font-size: Theme.type-caption.size;
-                                                            font-family: Theme.font-mono;
-                                                            color: Theme.ink-muted;
-                                                            vertical-alignment: center;
-                                                        }
-                                                    }
-                                                }
+                                            Text {
+                                                text: qi.is-active ? qi.progress-label : qi.status-label;
+                                                font-size: Theme.type-caption.size;
+                                                font-family: Theme.font-mono;
+                                                font-weight: 600;
+                                                color: qi.is-error ? Theme.error-soft : (qi.is-done ? Theme.success : (qi.is-active ? (qi.progress-pct >= 0.9 ? Theme.success : Theme.accent) : Theme.ink-secondary));
+                                                vertical-alignment: center;
                                             }
 
-                                            HorizontalLayout {
-                                                spacing: Theme.space-8;
-                                                alignment: end;
+                                            if qi.is-active || qi.is-queued : Rectangle {
+                                                height: 22px;
+                                                border-radius: Theme.radius-sm;
+                                                background: rm-q-touch.has-hover ? Theme.danger-hover : transparent;
 
-                                                Text {
-                                                    text: qi.is-active ? qi.progress-label : qi.status-label;
-                                                    font-size: Theme.type-caption.size;
-                                                    font-family: Theme.font-mono;
-                                                    font-weight: 600;
-                                                    color: qi.is-error ? Theme.error-soft : (qi.is-done ? Theme.success : (qi.is-active ? (qi.progress-pct >= 0.9 ? Theme.success : Theme.accent) : Theme.ink-secondary));
-                                                    vertical-alignment: center;
+                                                HorizontalLayout {
+                                                    padding-left: Theme.space-6;
+                                                    padding-right: Theme.space-6;
+                                                    alignment: center;
+                                                    Text {
+                                                        text: qi.is-active ? "Cancel" : "Remove";
+                                                        font-size: Theme.type-caption.size;
+                                                        color: Theme.ink-muted;
+                                                        vertical-alignment: center;
+                                                    }
                                                 }
 
-                                                if qi.is-active || qi.is-queued : Rectangle {
-                                                    height: 24px;
-                                                    border-radius: Theme.radius-sm;
-                                                    background: rm-q-touch.has-hover ? Theme.danger-hover : Theme.chrome-bg;
-                                                    border-width: 1px;
-                                                    border-color: Theme.line-strong;
-
-                                                    HorizontalLayout {
-                                                        padding-left: Theme.space-8;
-                                                        padding-right: Theme.space-8;
-                                                        alignment: center;
-                                                        Text {
-                                                            text: qi.is-active ? "Cancel" : "Remove";
-                                                            font-size: Theme.type-caption.size;
-                                                            color: Theme.ink-alt;
-                                                            vertical-alignment: center;
-                                                        }
-                                                    }
-
-                                                    rm-q-touch := TouchArea {
-                                                        clicked => {
-                                                            root.cancel-local-queue-item(qi.job-id);
-                                                        }
+                                                rm-q-touch := TouchArea {
+                                                    clicked => {
+                                                        root.cancel-local-queue-item(qi.job-id);
                                                     }
                                                 }
                                             }
                                         }
+                                    }
 
-                                        if qi.is-active : Rectangle {
-                                            height: 6px;
+                                    if qi.is-active : Rectangle {
+                                        height: 4px;
+                                        border-radius: Theme.radius-pill;
+                                        background: Theme.sunken-bg;
+                                        clip: true;
+
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            height: parent.height;
+                                            width: parent.width * Math.min(1.0, Math.max(0.0, qi.progress-pct));
                                             border-radius: Theme.radius-pill;
-                                            background: Theme.input-bg;
-                                            clip: true;
-
-                                            Rectangle {
-                                                x: 0px;
-                                                y: 0px;
-                                                height: parent.height;
-                                                width: parent.width * Math.min(1.0, Math.max(0.0, qi.progress-pct));
-                                                border-radius: Theme.radius-pill;
-                                                background: qi.progress-pct >= 0.9 ? Theme.success : Theme.action-bg;
-                                            }
+                                            background: qi.progress-pct >= 0.9 ? Theme.success : Theme.action-bg;
                                         }
+                                    }
 
-                                        if qi.detail != "" : Text {
-                                            text: qi.detail;
-                                            font-size: Theme.type-caption.size;
-                                            font-family: qi.is-active ? Theme.font-mono : Theme.font-sans;
-                                            color: qi.is-error ? Theme.error-soft : Theme.ink-secondary;
-                                            wrap: word-wrap;
-                                        }
+                                    if qi.detail != "" : Text {
+                                        text: qi.detail;
+                                        font-size: Theme.type-caption.size;
+                                        font-family: qi.is-active ? Theme.font-mono : Theme.font-sans;
+                                        color: qi.is-error ? Theme.error-soft : Theme.ink-muted;
+                                        wrap: word-wrap;
                                     }
                                 }
                             }
                         }
 
-                        // Installed Models & Disk Storage Manager Card
+                        // Compact Installed Models List (flat hairline rows for quick switch/delete across all engines)
                         if root.local-installed-models.length > 0 : Rectangle {
                             border-radius: Theme.radius-lg;
                             background: Theme.card-bg;
@@ -2531,43 +2498,30 @@ export component StudioWindow inherits Window {
                             border-color: Theme.line;
 
                             VerticalLayout {
-                                padding: Theme.space-12;
-                                spacing: Theme.space-8;
+                                padding-left: Theme.space-12;
+                                padding-right: Theme.space-12;
+                                padding-top: Theme.space-8;
+                                padding-bottom: Theme.space-8;
+                                spacing: Theme.space-4;
 
-                                HorizontalLayout {
-                                    alignment: space-between;
-                                    spacing: Theme.space-8;
-
-                                    Text {
-                                        text: "INSTALLED STORAGE";
-                                        font-size: Theme.type-eyebrow.size;
-                                        font-weight: 700;
-                                        font-family: Theme.font-mono;
-                                        color: Theme.ink-secondary;
-                                        letter-spacing: 0.5px;
-                                        vertical-alignment: center;
-                                    }
-
-                                    Text {
-                                        text: root.local-storage-summary;
-                                        font-size: Theme.type-caption.size;
-                                        font-family: Theme.font-mono;
-                                        color: Theme.ink-muted;
-                                        vertical-alignment: center;
-                                    }
+                                Text {
+                                    text: "INSTALLED";
+                                    font-size: Theme.type-eyebrow.size;
+                                    font-weight: 700;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.ink-secondary;
+                                    letter-spacing: 0.5px;
                                 }
 
-                                for inst in root.local-installed-models : Rectangle {
-                                    border-radius: Theme.radius-md;
-                                    background: inst.is-active ? Theme.selected-bg : Theme.sunken-bg;
-                                    border-width: 1px;
-                                    border-color: inst.is-active ? Theme.success-deep : Theme.line;
+                                for inst[i-idx] in root.local-installed-models : VerticalLayout {
+                                    if i-idx > 0 : Rectangle {
+                                        height: 1px;
+                                        background: Theme.line;
+                                    }
 
                                     HorizontalLayout {
-                                        padding-left: Theme.space-12;
-                                        padding-right: Theme.space-12;
-                                        padding-top: Theme.space-8;
-                                        padding-bottom: Theme.space-8;
+                                        padding-top: Theme.space-6;
+                                        padding-bottom: Theme.space-6;
                                         alignment: space-between;
                                         spacing: Theme.space-8;
 
@@ -2583,37 +2537,17 @@ export component StudioWindow inherits Window {
                                                 vertical-alignment: center;
                                             }
 
-                                            Rectangle {
-                                                height: 20px;
-                                                border-radius: Theme.radius-sm;
-                                                background: Theme.chrome-bg;
-                                                border-width: 1px;
-                                                border-color: Theme.line;
-                                                HorizontalLayout {
-                                                    padding-left: Theme.space-6;
-                                                    padding-right: Theme.space-6;
-                                                    alignment: center;
-                                                    Text {
-                                                        text: inst.precision-label + " · " + inst.backend-label;
-                                                        font-size: Theme.type-caption.size;
-                                                        font-family: Theme.font-mono;
-                                                        color: Theme.ink-muted;
-                                                        vertical-alignment: center;
-                                                    }
-                                                }
-                                            }
-
                                             Text {
-                                                text: inst.size-label;
+                                                text: inst.precision-label + " · " + inst.size-label;
                                                 font-size: Theme.type-caption.size;
                                                 font-family: Theme.font-mono;
-                                                color: Theme.ink-secondary;
+                                                color: Theme.ink-muted;
                                                 vertical-alignment: center;
                                             }
                                         }
 
                                         HorizontalLayout {
-                                            spacing: Theme.space-6;
+                                            spacing: Theme.space-8;
                                             alignment: end;
 
                                             if inst.is-active : Text {
@@ -2625,9 +2559,9 @@ export component StudioWindow inherits Window {
                                             }
 
                                             if !inst.is-active : Rectangle {
-                                                height: 26px;
+                                                height: 24px;
                                                 border-radius: Theme.radius-sm;
-                                                background: use-inst-touch.has-hover ? Theme.chrome-bg : Theme.card-bg;
+                                                background: use-inst-touch.has-hover ? Theme.chrome-bg : transparent;
                                                 border-width: 1px;
                                                 border-color: Theme.line-strong;
 
@@ -2652,11 +2586,9 @@ export component StudioWindow inherits Window {
                                             }
 
                                             Rectangle {
-                                                height: 26px;
+                                                height: 24px;
                                                 border-radius: Theme.radius-sm;
-                                                background: del-inst-touch.pressed ? Theme.danger-pressed : (del-inst-touch.has-hover ? Theme.danger-hover : Theme.card-bg);
-                                                border-width: 1px;
-                                                border-color: Theme.line;
+                                                background: del-inst-touch.pressed ? Theme.danger-pressed : (del-inst-touch.has-hover ? Theme.danger-hover : transparent);
 
                                                 HorizontalLayout {
                                                     padding-left: Theme.space-8;

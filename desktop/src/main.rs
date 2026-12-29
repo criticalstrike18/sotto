@@ -3083,16 +3083,15 @@ fn sync_local_ui_state(
                 })
                 .unwrap_or_else(|| sel_download_mb.saturating_mul(1_048_576));
             let verb = if LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
-                "Queue & Use"
+                "Queue"
             } else {
-                "Download & Use"
+                "Download"
             };
             let action_label = if let Some(est) = storage_est {
                 format!(
-                    "{} · {} ({} disk)",
+                    "{} · {}",
                     verb,
-                    router::local_downloader::format_bytes_human(dl_bytes),
-                    router::local_downloader::format_bytes_human(est.total_disk_footprint_bytes)
+                    router::local_downloader::format_bytes_human(dl_bytes)
                 )
             } else {
                 format!(
@@ -3184,6 +3183,57 @@ fn refresh_provider_models(
 
 use sotto_desktop::{trim_working_set, InactivityTracker};
 
+static HANDOFF_STUDIO_RECT: OnceLock<(i32, i32, i32, i32)> = OnceLock::new();
+static HANDOFF_RECT_APPLIED: AtomicBool = AtomicBool::new(false);
+
+fn capture_studio_window_rect() -> Option<(i32, i32, i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        return with_studio(|studio| {
+            let win = studio.window();
+            let handle = win.window_handle().window_handle().ok()?;
+            let RawWindowHandle::Win32(win32_handle) = handle.as_raw() else {
+                return None;
+            };
+            let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            let mut rect = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) };
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            (ok != 0 && w >= 200 && h >= 200).then_some((rect.left, rect.top, w, h))
+        })
+        .flatten();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_studio_dwm_transitions_disabled(studio: &StudioWindow, disabled: bool) {
+    let win = studio.window();
+    if let Ok(handle) = win.window_handle().window_handle() {
+        if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+            let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            let flag: windows_sys::core::BOOL = if disabled { 1 } else { 0 };
+            unsafe {
+                windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                    hwnd,
+                    windows_sys::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                    &flag as *const _ as _,
+                    4,
+                );
+            }
+        }
+    }
+}
+
 fn bring_studio_to_front(studio: &StudioWindow) {
     #[cfg(target_os = "windows")]
     {
@@ -3194,6 +3244,24 @@ fn bring_studio_to_front(studio: &StudioWindow) {
             if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
                 let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
                 unsafe {
+                    if let Some(&(hx, hy, hw, hh)) = HANDOFF_STUDIO_RECT.get() {
+                        if !HANDOFF_RECT_APPLIED.swap(true, Ordering::SeqCst) {
+                            // Match the predecessor window pixel-identically and disable DWM
+                            // pop-in animation so the swap reads as a single continuous window.
+                            set_studio_dwm_transitions_disabled(studio, true);
+                            SetWindowPos(
+                                hwnd,
+                                HWND_TOP,
+                                hx,
+                                hy,
+                                hw,
+                                hh,
+                                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                            );
+                            SetForegroundWindow(hwnd);
+                            return;
+                        }
+                    }
                     let mut work_area = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     SystemParametersInfoW(
                         SPI_GETWORKAREA,
@@ -4480,10 +4548,16 @@ fn execute_ota_swap_and_restart(
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port());
 
-    if let Err(e) = sotto_desktop::updater::spawn_updated_binary_with_handoff(
+    let handoff_rect = if !silent_background {
+        capture_studio_window_rect()
+    } else {
+        None
+    };
+    if let Err(e) = sotto_desktop::updater::spawn_updated_binary_with_handoff_rect(
         &staged,
         silent_background,
         handoff_port,
+        handoff_rect,
     ) {
         eprintln!("[Updater] Relaunch failed: {} — rolling back", e);
         if let Err(rb_err) =
@@ -6591,6 +6665,28 @@ fn toggle_studio_window(
                 sync_dictionary_ui(s, &cfg);
             }
             sync_about_ui_from_ota(s);
+            #[cfg(target_os = "windows")]
+            if let Some(&(hx, hy, hw, hh)) = HANDOFF_STUDIO_RECT.get() {
+                if !HANDOFF_RECT_APPLIED.load(Ordering::SeqCst) {
+                    set_studio_dwm_transitions_disabled(s, true);
+                    if let Ok(handle) = s.window().window_handle().window_handle() {
+                        if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                            let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                            unsafe {
+                                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                                    hwnd,
+                                    windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOP,
+                                    hx,
+                                    hy,
+                                    hw,
+                                    hh,
+                                    windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let _ = s.show();
             bring_studio_to_front(s);
             hydrate_studio_history_nonblocking(s, history_queue.db(), 500);
@@ -8364,6 +8460,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let update_handoff_version = sotto_desktop::updater::parse_update_handoff_version(&args);
     let handoff_port = sotto_desktop::updater::parse_handoff_port(&args);
+    if let Some(rect) = sotto_desktop::updater::parse_handoff_rect(&args) {
+        let _ = HANDOFF_STUDIO_RECT.set(rect);
+    }
     if handoff_port.is_none() {
         sotto_desktop::updater::wait_for_predecessor_if_updated(&args);
     }
@@ -10496,8 +10595,12 @@ fn load_or_create_ipc_token() -> String {
         let args_handoff = args.clone();
         let tr_handoff = Arc::clone(&transcriber);
         let es_handoff = Arc::clone(&engine_state);
-        slint::Timer::single_shot(Duration::from_millis(50), move || {
-            with_studio(sync_about_ui_from_ota);
+        slint::Timer::single_shot(Duration::from_millis(90), move || {
+            with_studio(|s| {
+                sync_about_ui_from_ota(s);
+                #[cfg(target_os = "windows")]
+                set_studio_dwm_transitions_disabled(s, false);
+            });
             if let Some(port) = handoff_port {
                 sotto_desktop::updater::signal_handoff_ready(port);
             }

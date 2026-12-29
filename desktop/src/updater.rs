@@ -948,6 +948,18 @@ pub fn spawn_updated_binary_with_handoff(
     silent_background: bool,
     handoff_port: Option<u16>,
 ) -> Result<(), String> {
+    spawn_updated_binary_with_handoff_rect(staged, silent_background, handoff_port, None)
+}
+
+/// Same as [`spawn_updated_binary_with_handoff`], plus an optional Win32 physical
+/// rectangle `(x, y, width, height)` so the replacement window opens pixel-identically
+/// over the parent loading screen without jumping or flashing.
+pub fn spawn_updated_binary_with_handoff_rect(
+    staged: &StagedUpdate,
+    silent_background: bool,
+    handoff_port: Option<u16>,
+    handoff_rect: Option<(i32, i32, i32, i32)>,
+) -> Result<(), String> {
     let mut cmd = Command::new(&staged.target_exe);
     cmd.arg(format!("--updated-from={}", std::process::id()));
     if silent_background {
@@ -956,6 +968,11 @@ pub fn spawn_updated_binary_with_handoff(
         cmd.arg(format!("--update-handoff={}", staged.version));
         if let Some(port) = handoff_port {
             cmd.arg(format!("--handoff-port={}", port));
+        }
+        if let Some((x, y, w, h)) = handoff_rect {
+            if w >= 200 && h >= 200 {
+                cmd.arg(format!("--handoff-rect={x},{y},{w},{h}"));
+            }
         }
     }
     cmd.spawn()
@@ -988,6 +1005,22 @@ pub fn parse_handoff_port(args: &[String]) -> Option<u16> {
                 if port > 0 {
                     return Some(port);
                 }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_handoff_rect(args: &[String]) -> Option<(i32, i32, i32, i32)> {
+    for arg in args {
+        if let Some(v) = arg.strip_prefix("--handoff-rect=") {
+            let mut parts = v.trim().split(',');
+            let x = parts.next()?.parse::<i32>().ok()?;
+            let y = parts.next()?.parse::<i32>().ok()?;
+            let w = parts.next()?.parse::<i32>().ok()?;
+            let h = parts.next()?.parse::<i32>().ok()?;
+            if parts.next().is_none() && w >= 200 && h >= 200 {
+                return Some((x, y, w, h));
             }
         }
     }
@@ -1605,6 +1638,9 @@ mod tests {
         assert_eq!(parse_handoff_port(&args), Some(54321));
         assert_eq!(parse_update_handoff_version(&["sotto.exe".to_string()]), None);
         assert_eq!(parse_handoff_port(&["--handoff-port=0".to_string()]), None);
+        let rect_args = vec!["sotto.exe".to_string(), "--handoff-rect=120,80,960,720".to_string()];
+        assert_eq!(parse_handoff_rect(&rect_args), Some((120, 80, 960, 720)));
+        assert_eq!(parse_handoff_rect(&["--handoff-rect=0,0,50,50".to_string()]), None);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
