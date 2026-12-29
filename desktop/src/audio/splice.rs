@@ -133,16 +133,34 @@ pub fn estimate_lag(
     predicted_lag: i32,
     search_radius: usize,
 ) -> Option<LagEstimate> {
+    estimate_lag_with_rate(
+        onboard,
+        bt,
+        bt_ref_start,
+        predicted_lag,
+        search_radius,
+        SPLICE_SAMPLE_RATE,
+    )
+}
+
+pub fn estimate_lag_with_rate(
+    onboard: &[f32],
+    bt: &[f32],
+    bt_ref_start: usize,
+    predicted_lag: i32,
+    search_radius: usize,
+    sample_rate: u32,
+) -> Option<LagEstimate> {
     const DECIMATE: usize = 4;
     const REF_WINDOW_MS: usize = 220;
 
-    if bt_ref_start >= bt.len() || onboard.is_empty() {
+    if bt_ref_start >= bt.len() || onboard.is_empty() || sample_rate == 0 {
         return None;
     }
 
-    let ref_len = ms_to_samples(REF_WINDOW_MS as u32, SPLICE_SAMPLE_RATE)
+    let ref_len = ms_to_samples(REF_WINDOW_MS as u32, sample_rate)
         .min(bt.len().saturating_sub(bt_ref_start));
-    if ref_len < ms_to_samples(80, SPLICE_SAMPLE_RATE) {
+    if ref_len < ms_to_samples(80, sample_rate) {
         return None;
     }
 
@@ -223,7 +241,16 @@ fn ncc_at(
 /// centre. Switching in a low-energy region hides the timbre change from both
 /// listeners and Whisper.
 pub fn choose_low_energy_index(samples: &[f32], start: usize, window: usize) -> usize {
-    let frame = ms_to_samples(10, SPLICE_SAMPLE_RATE).max(1);
+    choose_low_energy_index_with_rate(samples, start, window, SPLICE_SAMPLE_RATE)
+}
+
+pub fn choose_low_energy_index_with_rate(
+    samples: &[f32],
+    start: usize,
+    window: usize,
+    sample_rate: u32,
+) -> usize {
+    let frame = ms_to_samples(10, sample_rate).max(1);
     let start = start.min(samples.len());
     let end = (start + window).min(samples.len());
     if end <= start + frame {
@@ -288,14 +315,15 @@ pub fn splice_takes(
 
     let search = ms_to_samples(cfg.search_ms, cfg.sample_rate);
     let bt_ref = (bt_speech + guard).min(bt.len().saturating_sub(1));
-    let estimate = estimate_lag(onboard, bt, bt_ref, predicted_lag, search);
+    let estimate =
+        estimate_lag_with_rate(onboard, bt, bt_ref, predicted_lag, search, cfg.sample_rate);
 
     let (lag, confidence, fallback) = match estimate {
         Some(est) if est.confidence >= cfg.min_confidence => {
             (est.lag_samples, est.confidence, None)
         }
         Some(est) => (
-            est.lag_samples,
+            predicted_lag,
             est.confidence,
             Some(SpliceFallback::LowConfidence),
         ),
@@ -306,10 +334,11 @@ pub fn splice_takes(
         ),
     };
 
-    let bt_cut_raw = choose_low_energy_index(
+    let bt_cut_raw = choose_low_energy_index_with_rate(
         bt,
         bt_speech + guard,
         ms_to_samples(140, cfg.sample_rate),
+        cfg.sample_rate,
     );
     let has_fade_room = onboard.len() >= fade * 2 && bt.len() >= fade * 2;
     // Clamp before deriving onboard_cut: the crossfade must read the same
@@ -340,12 +369,25 @@ pub fn splice_takes(
 
     let onboard_cut = onboard_cut_i64 as usize;
 
-    // Level-match the headset tail to the onboard segment across the fade
-    // window. Clamped: never boost the headset more than +6 dB or cut it more
-    // than -6 dB, otherwise the seam becomes an audible step.
-    let out_rms = frame_rms(&onboard[onboard_cut - fade..onboard_cut]);
-    let in_rms = frame_rms(&bt[bt_cut..bt_cut + fade]);
-    let gain = if out_rms > 1e-6 && in_rms > 1e-6 {
+    // Level-match the headset tail to the onboard segment using active speech RMS
+    // (avoiding quiet cut-window noise/DTX zeros causing ±6 dB jumps in actual speech).
+    let match_win = ms_to_samples(500, cfg.sample_rate).max(fade);
+    let on_start = onboard_cut.saturating_sub(match_win);
+    let bt_end = (bt_cut + match_win).min(bt.len());
+    let active_rms_in = |slice: &[f32]| -> f32 {
+        let frame = ms_to_samples(20, cfg.sample_rate).max(1);
+        let mut vals: Vec<f32> = slice.chunks_exact(frame).map(frame_rms).collect();
+        if vals.is_empty() {
+            return frame_rms(slice);
+        }
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let start_p = vals.len() / 2;
+        let sq: f64 = vals[start_p..].iter().map(|&v| (v as f64) * (v as f64)).sum();
+        (sq / (vals.len() - start_p).max(1) as f64).sqrt() as f32
+    };
+    let out_rms = active_rms_in(&onboard[on_start..onboard_cut]);
+    let in_rms = active_rms_in(&bt[bt_cut..bt_end]);
+    let gain = if out_rms > 1e-5 && in_rms > 1e-5 {
         (out_rms / in_rms).clamp(0.5, 2.0)
     } else {
         1.0

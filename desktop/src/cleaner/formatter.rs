@@ -72,6 +72,15 @@ fn parse_spoken_int_tokens(tokens: &[&str]) -> Option<i64> {
 
     for (idx, raw) in tokens.iter().enumerate() {
         let w = raw.to_ascii_lowercase();
+        if w == "a" && stage == Stage::Start && idx + 1 < tokens.len() {
+            let next = tokens[idx + 1].to_ascii_lowercase();
+            if next == "hundred" || next == "thousand" {
+                current = 1;
+                stage = Stage::Unit;
+                continue;
+            }
+            return None;
+        }
         if w == "and" {
             if matches!(stage, Stage::Hundred | Stage::Thousand) && idx + 1 < tokens.len() {
                 continue;
@@ -203,7 +212,7 @@ fn parse_number_display(raw: &str) -> Option<String> {
     parse_spoken_int_tokens(&tokens).map(|v| v.to_string())
 }
 
-const SPOKEN_NUM_PHRASE_PAT: &str = r"(?:\d+(?:\.\d+)?|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:[\s-]+(?:and[\s-]+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)){0,5})";
+const SPOKEN_NUM_PHRASE_PAT: &str = r"(?:\d+(?:\.\d+)?|(?:a\s+(?:hundred|thousand)|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:[\s-]+(?:and[\s-]+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)){0,5})";
 
 // Precompiled regexes for spoken symbols, units, & commands
 static RE_PERCENT: LazyLock<Regex> = LazyLock::new(|| {
@@ -249,7 +258,7 @@ static RE_CAMERA_SPORTS_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RE_AT_SIGN: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"(?i)\s+at\s+sign\s+").build().unwrap()
+    RegexBuilder::new(r"(?i)\s+(?:at\s+sign|at\s+the\s+rate(?:\s+of)?)\s+").build().unwrap()
 });
 
 static RE_HASHTAG: LazyLock<Regex> = LazyLock::new(|| {
@@ -265,11 +274,11 @@ static RE_EQUALS_SIGN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RE_NEWLINE: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"(?i)\b(new\s+line|newline)\b").build().unwrap()
+    RegexBuilder::new(r"(?i)[ \t]*\b(new\s+line|newline)\b[ \t]*").build().unwrap()
 });
 
 static RE_NEW_PARAGRAPH: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"(?i)\b(new\s+paragraph)\b").build().unwrap()
+    RegexBuilder::new(r"(?i)[ \t]*\b(new\s+paragraph)\b[ \t]*").build().unwrap()
 });
 
 /// Normalizes spoken numbers, currency, and symbols.
@@ -475,7 +484,15 @@ mod tests {
     fn test_spoken_newlines() {
         let input = "First line newline second line new paragraph third line";
         let formatted = NumberAndSymbolFormatter::format(input);
-        assert_eq!(formatted, "First line \n second line \n\n third line");
+        assert_eq!(formatted, "First line\nsecond line\n\nthird line");
+    }
+
+    #[test]
+    fn test_at_the_rate_and_a_thousand() {
+        assert_eq!(
+            NumberAndSymbolFormatter::format("email support at the rate example.com for a thousand dollars"),
+            "email support @ example.com for $1000"
+        );
     }
 
     #[test]

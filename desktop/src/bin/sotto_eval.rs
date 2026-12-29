@@ -129,6 +129,7 @@ struct CliArgs {
     synthetic_smoke: bool,
     strict_api: bool,
     vocab_terms: Vec<String>,
+    config_path: Option<PathBuf>,
     use_window_context: bool,
     auto_learn_replay: bool,
     auto_learn_eval: bool,
@@ -180,6 +181,7 @@ fn parse_args() -> CliArgs {
         synthetic_smoke: false,
         strict_api: false,
         vocab_terms: Vec::new(),
+        config_path: None,
         use_window_context: true,
         auto_learn_replay: false,
         auto_learn_eval: false,
@@ -256,6 +258,8 @@ fn parse_args() -> CliArgs {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+        } else if let Some(v) = a.strip_prefix("--config=") {
+            out.config_path = Some(PathBuf::from(v));
         } else if a == "--vocab" {
             if let Some(v) = next_val(&mut i) {
                 out.vocab_terms = v
@@ -587,6 +591,13 @@ fn main() -> Result<(), String> {
     }
 
     let mut proc_opts = PostProcessOptions::default();
+    if let Some(ref cfg_path) = args.config_path {
+        let raw = fs::read_to_string(cfg_path)
+            .map_err(|e| format!("Failed reading config {:?}: {}", cfg_path, e))?;
+        let cfg: AppConfig = serde_json::from_str(&raw)
+            .map_err(|e| format!("Failed parsing config {:?}: {}", cfg_path, e))?;
+        proc_opts = cfg.to_post_process_options();
+    }
     if args.smart_llm {
         proc_opts.mode = PostProcessMode::SmartLLM;
         proc_opts.llm_enabled = true;

@@ -3,7 +3,7 @@
 
 use crate::cleaner::{
     dictionary_entry_key, locate_and_extract_post_paste_diff, merge_learned_suggestions,
-    CorrectionKind, DictionaryEntry, PostProcessOptions, PostProcessor, MAX_DISMISSED_SUGGESTIONS,
+    DictionaryEntry, PostProcessOptions, PostProcessor, MAX_DISMISSED_SUGGESTIONS,
 };
 use crate::config::{AppConfig, CaptureMode};
 use crate::hotkey::TriggerBinding;
@@ -235,11 +235,39 @@ pub fn add_dictionary_entry(
         return Err("Dictionary entries cannot contain control characters".to_string());
     }
     let from_trimmed = from.trim();
+    if from_trimmed.chars().any(|c| matches!(c, '?' | '!' | ',' | ';'))
+        || to_trimmed.chars().any(|c| matches!(c, '?' | '!' | ',' | ';'))
+    {
+        return Err("Dictionary entries cannot contain sentence punctuation (?, !, ,, ;)".to_string());
+    }
+    if !from_trimmed.is_empty()
+        && crate::cleaner::dictionary::canonical_alnum_lower(from_trimmed).len() < 2
+    {
+        return Err("Dictionary source must be at least 2 alphanumeric characters".to_string());
+    }
     let entry = if from_trimmed.is_empty() {
         DictionaryEntry::vocab(to_trimmed)
     } else {
         DictionaryEntry::new(from_trimmed, to_trimmed)
     };
+    if entry.is_vocabulary_term()
+        && crate::cleaner::dictionary::canonical_alnum_lower(&entry.to).len() < 3
+    {
+        return Err("Vocabulary terms must be at least 3 alphanumeric characters".to_string());
+    }
+    // Reject reversal cycles (A => B when B => A already exists).
+    if !entry.is_vocabulary_term()
+        && cfg.custom_dictionary.iter().any(|existing| {
+            !existing.is_vocabulary_term()
+                && existing.from.trim().eq_ignore_ascii_case(&entry.to)
+                && existing.to.trim().eq_ignore_ascii_case(&entry.from)
+        })
+    {
+        return Err(format!(
+            "Conflicts with existing reverse rule '{} => {}'",
+            entry.to, entry.from
+        ));
+    }
     let key = dictionary_entry_key(&entry);
     cfg.learned_suggestions.retain(|s| s.id != key);
     cfg.dismissed_suggestions.retain(|d| d != &key);
@@ -336,35 +364,32 @@ pub fn record_correction_diff(
     if candidates.is_empty() {
         return 0;
     }
-    if cfg.auto_learn_auto_add {
-        let mut added = 0usize;
-        for cand in &candidates {
-            if crate::cleaner::auto_learn::entry_already_covered(&cfg.custom_dictionary, cand) {
-                continue;
-            }
-            let sid = crate::cleaner::auto_learn::suggestion_id(cand.kind, &cand.from, &cand.to);
-            if cfg.dismissed_suggestions.iter().any(|d| d == &sid) {
-                continue;
-            }
-            let from = if cand.kind == CorrectionKind::Vocabulary || cand.from == cand.to {
-                ""
-            } else {
-                cand.from.as_str()
-            };
-            if matches!(add_dictionary_entry(cfg, from, &cand.to, true), Ok(true)) {
-                added += 1;
-            }
-        }
-        return added;
-    }
-    merge_learned_suggestions(
+    let merged = merge_learned_suggestions(
         &mut cfg.learned_suggestions,
         &cfg.custom_dictionary,
         &cfg.dismissed_suggestions,
         &candidates,
         source_app,
         now_ms,
-    )
+    );
+    if !cfg.auto_learn_auto_add || merged == 0 {
+        return merged;
+    }
+    // Even with auto-add enabled, require at least 2 independent observations before promoting
+    // so one-off typos or ambiguous diffs never silently poison the dictionary.
+    let promotable_ids: Vec<String> = cfg
+        .learned_suggestions
+        .iter()
+        .filter(|s| s.hits >= 2)
+        .map(|s| s.id.clone())
+        .collect();
+    let mut added = 0usize;
+    for sid in promotable_ids {
+        if accept_learned_suggestion(cfg, &sid).is_some() {
+            added += 1;
+        }
+    }
+    added
 }
 
 /// Pushes current `AppConfig.custom_dictionary` rules + vocabulary into live runtime engines.

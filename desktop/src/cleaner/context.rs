@@ -7,7 +7,7 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use super::dictionary::is_protected_common_word;
+use super::dictionary::is_protected_word_or_inflection;
 
 const MAX_SANITIZED_TITLE_CHARS: usize = 96;
 const MAX_SESSION_TERMS: usize = 8;
@@ -279,7 +279,12 @@ impl AppWindowContext {
         for raw_tok in title.split(|c: char| {
             c.is_whitespace() || matches!(c, '|' | ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')
         }) {
-            let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '-' && c != '_');
+            let mut tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '-' && c != '_');
+            // Strip trailing/leading dots on prose tokens ("India." -> "India"), preserving dotfiles/extensions.
+            if tok.ends_with('.') && tok.matches('.').count() == 1 && !tok.starts_with('.') {
+                tok = tok.trim_end_matches('.');
+            }
+            tok = tok.trim_start_matches(|c: char| c == '-' || c == '_');
             if tok.is_empty() || !tok.is_ascii() {
                 continue;
             }
@@ -305,7 +310,7 @@ impl AppWindowContext {
             let eligible = if is_acronym {
                 true
             } else if tok.len() >= 4 {
-                has_internal_structure || !is_protected_common_word(&lower)
+                has_internal_structure || !is_protected_word_or_inflection(&lower)
             } else {
                 false
             };

@@ -464,18 +464,29 @@ where
                     last_diag.or_else(|| Some("unfocused_on_supersede".to_string())),
                 );
             }
+            // When flushing on supersede (no baseline snapshot), the user may have switched tabs/fields
+            // mid-dictation; record the outcome without poisoning auto-learn with cross-field diffs.
             let fallback_no_capture = if last_diag.is_some() {
                 PostPasteWatchOutcome::UiaControlNotReadable
             } else {
                 PostPasteWatchOutcome::IdleNoEdit
             };
-            return flush_captured(
-                captured_text,
-                PostPasteWatchOutcome::FlushedOnSuperseded,
+            if let Some(edited) = captured_text {
+                let chars = edited.chars().count();
+                return (
+                    PostPasteWatchOutcome::FlushedOnSuperseded,
+                    baseline_chars,
+                    Some(chars),
+                    uia_queries,
+                    last_diag,
+                );
+            }
+            return (
                 fallback_no_capture,
+                baseline_chars,
+                None,
                 uia_queries,
                 last_diag,
-                on_edit,
             );
         }
 
@@ -489,13 +500,23 @@ where
                     None,
                 );
             }
-            return flush_captured(
-                captured_text,
-                PostPasteWatchOutcome::FlushedOnUnfocus,
+            // Window lost focus without a baseline snapshot: avoid feeding partial/unrelated text.
+            if let Some(edited) = captured_text {
+                let chars = edited.chars().count();
+                return (
+                    PostPasteWatchOutcome::FlushedOnUnfocus,
+                    baseline_chars,
+                    Some(chars),
+                    uia_queries,
+                    last_diag.or_else(|| Some("window_lost_focus_before_debounce".to_string())),
+                );
+            }
+            return (
                 PostPasteWatchOutcome::UnfocusedBeforeCapture,
+                baseline_chars,
+                None,
                 uia_queries,
                 last_diag.or_else(|| Some("window_lost_focus_before_debounce".to_string())),
-                on_edit,
             );
         }
 
@@ -616,13 +637,12 @@ where
                 LazyReadResult::Text(txt) => {
                     let txt_norm = normalize_newlines(&txt);
                     if txt_norm.trim().is_empty() {
-                        return flush_captured(
-                            captured_text,
-                            PostPasteWatchOutcome::FlushedOnSubmitEmpty,
+                        return (
                             PostPasteWatchOutcome::SubmittedClearedAfterEdit,
+                            baseline_chars,
+                            None,
                             uia_queries,
                             Some("cleared_during_debounce".to_string()),
-                            on_edit,
                         );
                     } else if txt_norm == pasted_norm {
                         captured_text = None;

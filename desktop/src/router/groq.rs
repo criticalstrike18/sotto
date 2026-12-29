@@ -409,7 +409,7 @@ impl GroqClient {
             .header("Authorization", format!("Bearer {}", key))
             .header("Content-Type", "application/json")
             .json(&payload)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_millis(1450))
             .send()
             .await
             .map_err(|e| format!("Groq Chat request failed: {}", e))?;
@@ -429,7 +429,8 @@ impl GroqClient {
             .choices
             .first()
             .map(|c| c.message.content.trim().to_string())
-            .unwrap_or_else(|| text.to_string());
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Groq Chat returned empty choices".to_string())?;
 
         super::mark_network_activity(&LAST_GROQ_NET_EPOCH_MS);
         Ok(content)

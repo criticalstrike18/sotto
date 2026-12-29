@@ -1360,9 +1360,9 @@ fn test_auto_learn_auto_add_mode_promotes_directly_and_respects_removal_and_guar
     );
     assert!(cfg.custom_dictionary.is_empty());
 
-    // Valid Vocabulary ("Sotto") and Replacement ("NT34" -> "t3 code") bypass learned_suggestions
-    // and promote straight into custom_dictionary + learned_entry_keys.
-    let added = app_logic::record_correction_diff(
+    // Valid Vocabulary ("Sotto") promotes after 2 consistent observations even when auto_add is on;
+    // unrelated unisolated fragments ("NT34" -> "t3 code") are rejected to prevent poisoning.
+    let first_seen = app_logic::record_correction_diff(
         &mut cfg,
         "Run Sato build inside NT34 workspace.",
         None,
@@ -1370,18 +1370,31 @@ fn test_auto_learn_auto_add_mode_promotes_directly_and_respects_removal_and_guar
         "chrome.exe",
         1_700_000_200_200,
     );
-    assert_eq!(added, 2);
-    assert!(cfg.learned_suggestions.is_empty(), "auto_add bypasses manual queue");
-    assert_eq!(cfg.custom_dictionary.len(), 2);
-    assert_eq!(cfg.learned_entry_keys.len(), 2);
+    assert_eq!(first_seen, 0, "auto_add must wait for hits >= 2 before promoting");
+    assert_eq!(cfg.learned_suggestions.len(), 1);
+    assert_eq!(cfg.learned_suggestions[0].to, "Sotto");
+    assert!(cfg.custom_dictionary.is_empty());
+
+    let promoted = app_logic::record_correction_diff(
+        &mut cfg,
+        "Run Sato build again.",
+        None,
+        "Run Sotto build again.",
+        "chrome.exe",
+        1_700_000_200_250,
+    );
+    assert_eq!(promoted, 1);
+    assert!(cfg.learned_suggestions.is_empty(), "promoted entry clears manual queue");
+    assert_eq!(cfg.custom_dictionary.len(), 1);
+    assert_eq!(cfg.learned_entry_keys.len(), 1);
 
     app_logic::sync_dictionary_runtime(&cfg, &processor, Some(&mut transcriber));
     let out = processor.process_local_with_duration(
-        "sato and nt34 passed.",
+        "sato passed.",
         Some("chrome.exe"),
         Some(1800),
     );
-    assert_eq!(out, "Sotto and t3 code passed.");
+    assert_eq!(out, "Sotto passed.");
 
     // Trashing an AUTO entry prevents it from immediately re-auto-adding on future identical edits,
     // while manually adding it back via add_dictionary_entry clears the suppression cleanly.
@@ -1538,13 +1551,23 @@ fn test_lazy_observer_continuous_dictation_zero_reads_and_no_baseline_edit_loop(
 
     let mut cfg = AppConfig::default();
     cfg.auto_learn_auto_add = true;
-    let added = app_logic::record_correction_diff(
+    let first_pass = app_logic::record_correction_diff(
         &mut cfg,
         "Sato runs in staging with cube control.",
         None,
         &after_text,
         "chrome.exe",
         1_700_000_300_000,
+    );
+    assert_eq!(first_pass, 0, "auto_add stages first sighting before promoting on repeat");
+    assert_eq!(cfg.learned_suggestions.len(), 2);
+    let added = app_logic::record_correction_diff(
+        &mut cfg,
+        "Sato runs in staging with cube control.",
+        None,
+        &after_text,
+        "chrome.exe",
+        1_700_000_300_100,
     );
     assert_eq!(added, 2);
     let learned_targets: Vec<&str> = cfg.custom_dictionary.iter().map(|d| d.to.as_str()).collect();

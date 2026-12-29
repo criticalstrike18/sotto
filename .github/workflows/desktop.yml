@@ -96,7 +96,7 @@ jobs:
           SOTTO_GIT_SHA: ${{ github.sha }}
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: cargo build --locked --release --features local-telemetry --bin sotto-windows
+        run: cargo build --locked --release --features local-telemetry --bin sotto-windows --bin sotto-eval
         working-directory: desktop
 
       - name: Build Staging Binaries (Linux + Eval Runner, fast CI profile)
@@ -269,6 +269,14 @@ jobs:
         with:
           name: ${{ matrix.target-name }}
           path: desktop/target/release/${{ matrix.artifact-name }}
+          if-no-files-found: error
+
+      - name: Upload Windows Eval Runner Artifact
+        if: runner.os == 'Windows' && (github.ref_name == 'staging-test' || github.base_ref == 'staging-test')
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-runner-windows
+          path: desktop/target/release/sotto-eval.exe
           if-no-files-found: error
 
       - name: Upload Eval Reports

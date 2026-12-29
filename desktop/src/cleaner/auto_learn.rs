@@ -49,14 +49,14 @@ fn default_one() -> u32 {
 /// High-frequency short English function words, pronouns, greetings, and conjunctions
 /// that should never become auto-learned replacements or vocabulary entries.
 const EXTRA_STOPWORDS: &[&str] = &[
-    "all", "also", "am", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but",
-    "by", "can", "did", "do", "for", "from", "get", "got", "had", "has", "he", "her", "hers",
-    "hey", "hello", "hi", "him", "his", "how", "i", "if", "in", "is", "it", "its", "let", "lets",
-    "me", "my", "no", "not", "now", "of", "off", "ok", "okay", "on", "one", "only", "or", "our",
-    "ours", "out", "put", "run", "said", "saw", "say", "see", "she", "so", "than", "that", "the",
-    "their", "them", "then", "there", "these", "they", "this", "to", "too", "two", "up", "us",
-    "use", "was", "we", "were", "what", "when", "who", "why", "will", "with", "yes", "yeah", "you",
-    "your", "yours",
+    "a", "add", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but",
+    "by", "can", "cant", "did", "do", "dont", "for", "from", "get", "got", "had", "has", "he",
+    "her", "hers", "hey", "hello", "hi", "him", "his", "how", "i", "id", "if", "ill", "im", "in",
+    "is", "it", "its", "ive", "let", "lets", "me", "my", "no", "not", "now", "of", "off", "ok",
+    "okay", "on", "one", "only", "or", "our", "ours", "out", "put", "run", "said", "saw", "say",
+    "see", "she", "so", "than", "that", "thats", "the", "their", "them", "then", "there", "these",
+    "they", "this", "to", "too", "two", "up", "us", "use", "was", "we", "were", "what", "when",
+    "who", "why", "will", "with", "wont", "yes", "yeah", "you", "youre", "your", "yours",
 ];
 
 fn is_trivial_english_word(lower_alnum: &str) -> bool {
@@ -78,7 +78,7 @@ fn strip_token_edges(raw: &str) -> &str {
 }
 
 fn tokenize_surface_words(text: &str) -> Vec<&str> {
-    text.split_whitespace()
+    text.split(|c: char| c.is_whitespace() || matches!(c, '?' | '!' | ',' | ';'))
         .map(strip_token_edges)
         .filter(|tok| !tok.is_empty())
         .take(MAX_LCS_TOKENS)
@@ -94,8 +94,9 @@ fn tokens_phonetically_close(a_raw: &str, b_raw: &str) -> bool {
     if a == b {
         return true;
     }
+    // Single/two-letter tokens must never fuzzily match each other (prevents "g" <=> "D").
     if a.len().min(b.len()) < 3 {
-        return levenshtein_ascii(a.as_bytes(), b.as_bytes()) <= 1;
+        return false;
     }
     let raw_dist = levenshtein_ascii(a.as_bytes(), b.as_bytes());
     let max_len = a.len().max(b.len());
@@ -152,6 +153,9 @@ fn is_tech_or_branded_form(tok: &str) -> bool {
 
 fn is_vocab_eligible(phrase: &str) -> bool {
     let trimmed = phrase.trim();
+    if trimmed.chars().any(|c| matches!(c, '?' | '!' | ',' | ';')) {
+        return false;
+    }
     let word_count = trimmed.split_whitespace().count();
     let alnum = canonical_alnum_lower(trimmed);
     if trimmed.is_empty() || word_count == 0 || word_count > 3 || alnum.len() < 4 {
@@ -179,7 +183,17 @@ fn classify_span(from_tokens: &[&str], to_tokens: &[&str]) -> Option<CorrectionC
     if from == to || to.len() > 48 || from.len() > 48 {
         return None;
     }
+    if from.chars().any(|c| matches!(c, '?' | '!' | ',' | ';'))
+        || to.chars().any(|c| matches!(c, '?' | '!' | ',' | ';'))
+    {
+        return None;
+    }
     if contains_secret_or_url(&from) || contains_secret_or_url(&to) {
+        return None;
+    }
+    // Reject single/two-character replacement sources (stops "a"=>"A", "g"<=>"D", "TL"=>"Tier", "TB"=>"DB").
+    let from_canon = canonical_alnum_lower(&from);
+    if from_tokens.len() == 1 && from_canon.len() < 3 && !from.eq_ignore_ascii_case(&to) {
         return None;
     }
 
@@ -233,9 +247,7 @@ fn classify_span(from_tokens: &[&str], to_tokens: &[&str]) -> Option<CorrectionC
         let to_distinct = !to_all_common && to_tokens.iter().any(|t| is_tech_or_branded_form(t));
         if to_distinct
             && is_vocab_eligible(&to)
-            && (tokens_phonetically_close(&from, &to)
-                || from_tokens.len() >= 2
-                || !to_all_common)
+            && (tokens_phonetically_close(&from, &to) || from_tokens.len() >= 2)
         {
             return Some(CorrectionCandidate {
                 from: to.clone(),
@@ -247,15 +259,19 @@ fn classify_span(from_tokens: &[&str], to_tokens: &[&str]) -> Option<CorrectionC
         return None;
     }
 
-    // Reject arbitrary non-common multi-word edits unless phonetically close or replacing a compound mishearing
-    // with a distinct term/branding.
+    // Require genuine phonetic closeness (or multi-word compound collapse into a distinct branded/tech term).
+    // Never accept arbitrary unrelated rewrites just because `to` is capitalized ("I'll"=>"Add them", "Troy"=>"Chrome").
     let target_has_substance = !to_all_common || to_tokens.iter().any(|t| is_tech_or_branded_form(t));
     if !target_has_substance {
         return None;
     }
-    let plausible = tokens_phonetically_close(&from, &to)
-        || (from_tokens.len() >= 2 && to_tokens.len() == 1)
-        || (!from_all_common && to_tokens.iter().any(|t| is_tech_or_branded_form(t)));
+    let compound_collapse = from_tokens.len() >= 2
+        && to_tokens.len() == 1
+        && to_tokens[0].len() >= 4
+        && (tokens_phonetically_close(&from, &to)
+            || is_tech_or_branded_form(to_tokens[0])
+                && from_tokens.iter().all(|f| !f.contains('\'')));
+    let plausible = tokens_phonetically_close(&from, &to) || compound_collapse;
     if !plausible {
         return None;
     }
@@ -763,6 +779,13 @@ pub fn builtin_auto_learn_eval_cases() -> Vec<AutoLearnEvalCase> {
             pasted: "Deploy to Sato.",
             control_before: None,
             control_after: "Earlier note here. Deploy to Sato. Edited footer only.",
+            expected: vec![],
+        },
+        AutoLearnEvalCase {
+            id: "al_rejects_poisoned_stopwords_contractions_single_letters_and_punct",
+            pasted: "It is a test where I'll check D and g and class and own because with Troy.",
+            control_before: None,
+            control_after: "It is A test where Add them check g and D and glass and on?Because with Chrome.",
             expected: vec![],
         },
     ]

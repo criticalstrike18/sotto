@@ -77,8 +77,77 @@ impl BiquadHighPass {
     }
 }
 
-/// Target active-speech RMS sweet spot for Whisper & NeMo acoustic encoders (~ -21.4 dBFS).
-pub const TARGET_VOCAL_ACTIVE_RMS: f32 = 0.085;
+/// Target active-speech RMS sweet spot for NeMo/Parakeet acoustic encoders (~ -23.7 dBFS),
+/// preserving healthy plosive headroom while avoiding soft-knee saturation and flat-top clipping.
+pub const TARGET_VOCAL_ACTIVE_RMS: f32 = 0.065;
+
+/// Strips deterministic leading exact-zero init blocks (e.g. ~350 ms WASAPI/driver resume zeros)
+/// while retaining `keep_pad_ms` of leading silence so the first consonant never starts abruptly.
+pub fn strip_leading_exact_zeros_f32(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    min_zero_ms: u32,
+    keep_pad_ms: u32,
+) -> usize {
+    if samples.is_empty() || sample_rate == 0 {
+        return 0;
+    }
+    let min_zero_samples = (sample_rate as usize * min_zero_ms as usize) / 1000;
+    let keep_pad_samples = (sample_rate as usize * keep_pad_ms as usize) / 1000;
+    let first_nonzero = samples.iter().position(|&s| s.abs() > 0.0).unwrap_or(samples.len());
+    if first_nonzero < min_zero_samples || first_nonzero <= keep_pad_samples {
+        return 0;
+    }
+    let drop_len = first_nonzero - keep_pad_samples;
+    samples.drain(0..drop_len);
+    drop_len
+}
+
+/// Noise-relative trailing silence trim for Parakeet/NeMo encoders. Computes a 15th-percentile
+/// noise floor instead of relying on a hardcoded amplitude threshold, preventing premature
+/// end-of-word cuts on quiet mics and leftover breath/hum tails on loud mics.
+pub fn trim_trailing_silence_adaptive_f32(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    pad_ms: u32,
+) -> usize {
+    let frame_len = (sample_rate as usize * 20) / 1000;
+    if frame_len == 0 || samples.len() < frame_len * 4 {
+        return 0;
+    }
+    let mut rms_frames: Vec<f32> = samples
+        .chunks_exact(frame_len)
+        .map(compute_rms_f32)
+        .collect();
+    let nf = percentile_f32(&mut rms_frames, 15);
+    let threshold = (nf * 2.5).clamp(0.0015, 0.020);
+    trim_trailing_silence_f32(samples, sample_rate, threshold, pad_ms)
+}
+
+/// Ensures at least `pad_ms` of quiet edge margin at both start and end when audio begins/ends
+/// abruptly, avoiding consonant truncation on 80 ms Conformer encoder frames.
+pub fn ensure_edge_silence_pad_f32(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    pad_ms: u32,
+) {
+    let edge_samples = (sample_rate as usize * 20) / 1000;
+    let pad_samples = (sample_rate as usize * pad_ms as usize) / 1000;
+    if edge_samples == 0 || pad_samples == 0 || samples.len() < edge_samples * 2 {
+        return;
+    }
+    let active_est = compute_rms_f32(samples);
+    let abrupt_gate = (active_est * 0.4).max(0.006);
+    if compute_rms_f32(&samples[..edge_samples]) >= abrupt_gate {
+        let mut padded = Vec::with_capacity(pad_samples + samples.len());
+        padded.resize(pad_samples, 0.0);
+        padded.extend_from_slice(samples);
+        *samples = padded;
+    }
+    if compute_rms_f32(&samples[samples.len() - edge_samples..]) >= abrupt_gate {
+        samples.resize(samples.len() + pad_samples, 0.0);
+    }
+}
 
 /// Computes the normalized Root Mean Square (RMS) energy in `[0.0, 1.0]` for `f32` samples.
 pub fn compute_rms_f32(samples: &[f32]) -> f32 {
@@ -355,16 +424,18 @@ pub fn apply_digital_gain_f32(samples: &mut [f32], target_peak: f32, max_gain: f
         peak_gain
     };
 
-    // Allow vocal-body boosting up to 1.6x of sustained peak headroom so the tanh
-    // soft-knee limiter absorbs occasional spikes without starving quiet speech.
-    let mut desired_gain = if target_peak > 0.80 || active_rms < 0.04 {
-        rms_gain.min(peak_gain * 1.6).max(peak_gain)
+    // Cap live speech (`target_peak <= 0.80`) strictly at `peak_gain` (never `* 1.6` overdrive
+    // into soft-knee flat-top clipping) while keeping quiet speech well-normalized for NeMo's
+    // per-feature mel normalization. Callers requesting explicit high-peak limiting (> 0.80)
+    // still engage the soft-knee limiter above 0.85.
+    let mut desired_gain = if target_peak > 0.80 {
+        rms_gain.max(peak_gain)
     } else {
-        rms_gain.min(peak_gain * 1.6)
+        rms_gain.min(peak_gain)
     };
-    // Avoid over-amplifying room hiss / breath noise into phantom words.
+    // Avoid over-amplifying room hiss / breath noise into phantom words ("Mm.", "Uh.").
     if noise_floor > 0.0005 && active_rms > noise_floor * 1.5 {
-        let noise_cap = (0.032 / noise_floor).max(1.0);
+        let noise_cap = (0.012 / noise_floor).max(1.0);
         desired_gain = desired_gain.min(noise_cap);
     }
     let applied_gain = desired_gain.min(max_gain).max(1.0);
@@ -386,7 +457,7 @@ pub fn apply_digital_gain_f32(samples: &mut [f32], target_peak: f32, max_gain: f
             let compressed = knee_threshold + (1.0 - knee_threshold) * (over * inv_knee).tanh();
             if x >= 0.0 { compressed } else { -compressed }
         };
-        *s = y.clamp(-1.0, 1.0);
+        *s = y.clamp(-0.98, 0.98);
     }
 
     applied_gain

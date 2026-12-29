@@ -26,7 +26,7 @@ use cpal::{Sample, SampleFormat, Stream, SupportedStreamConfig};
 
 use crate::audio::chunker::{self, SplitReason};
 use crate::audio::filter::{
-    apply_digital_gain_f32, compute_peak_f32, compute_rms_f32, trim_trailing_silence_f32,
+    apply_digital_gain_f32, compute_peak_f32, compute_rms_f32,
     validate_audio_f32, AudioValidation, BiquadHighPass, MIN_RECORDING_MS, SILENCE_RMS_THRESHOLD,
 };
 use crate::audio::resample::{
@@ -1721,6 +1721,21 @@ impl AudioRecorder {
             return Ok(None);
         }
 
+        // Strip deterministic leading exact-zero init blocks (e.g. ~350 ms driver resume zeros)
+        // before measuring noise floor so `noise_floor` reflects actual room tone.
+        let stripped_lead = crate::audio::filter::strip_leading_exact_zeros_f32(
+            &mut mono16,
+            TARGET_SAMPLE_RATE,
+            50,
+            20,
+        );
+        if stripped_lead > 0 {
+            println!(
+                "[Audio Filter] Stripped {}ms leading exact-zero block",
+                stripped_lead * 1000 / TARGET_SAMPLE_RATE as usize
+            );
+        }
+
         // Use the pre-trigger part of the take as the noise floor when we have
         // one, so steady room noise is not reported as "speech at 0 ms". This
         // keeps the first-syllable metric honest in a non-silent room.
@@ -1740,12 +1755,16 @@ impl AudioRecorder {
         )
         .map(|idx| idx as u64 * 1000 / TARGET_SAMPLE_RATE as u64);
 
-        // 80 Hz Butterworth high-pass + trailing silence trim + AGC all in full f32 precision
-        // before quantizing once to 16-bit PCM WAV.
+        // 80 Hz Butterworth high-pass + noise-relative trailing silence trim + edge pad + AGC
+        // all in full f32 precision before quantizing once to 16-bit PCM WAV.
         let mut hp = BiquadHighPass::new(80.0, TARGET_SAMPLE_RATE as f32);
         hp.process_slice(&mut mono16);
 
-        let trimmed_samples = trim_trailing_silence_f32(&mut mono16, TARGET_SAMPLE_RATE, 0.003, 100);
+        let trimmed_samples = crate::audio::filter::trim_trailing_silence_adaptive_f32(
+            &mut mono16,
+            TARGET_SAMPLE_RATE,
+            150,
+        );
         if trimmed_samples > 0 {
             let ms = trimmed_samples * 1000 / TARGET_SAMPLE_RATE as usize;
             println!("[Audio Filter] Trimmed {}ms trailing silence to prevent hallucination", ms);
@@ -1797,6 +1816,9 @@ impl AudioRecorder {
                 peak,
             } => {
                 let digital_gain = apply_digital_gain_f32(&mut mono16, 0.72, 24.0);
+                // Pad abrupt edges after validation & AGC so zero-padding never defeats
+                // ghost-tap rejection or pulls the 15th-percentile noise floor down to 0.
+                crate::audio::filter::ensure_edge_silence_pad_f32(&mut mono16, TARGET_SAMPLE_RATE, 120);
                 let pcm16 = float_to_pcm16(&mono16);
                 let wav_bytes = encode_pcm16_to_wav(&pcm16, TARGET_SAMPLE_RATE);
 

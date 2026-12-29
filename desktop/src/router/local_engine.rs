@@ -815,7 +815,9 @@ impl LocalSttEngine {
         }
 
         Ok(LocalTranscriptionOutput {
-            text: combined_parts.join(" "),
+            text: crate::audio::chunker::stitch_transcripts(
+                combined_parts.iter().map(String::as_str),
+            ),
             latency_ms: start.elapsed().as_millis() as u64,
             backend: active_backend,
         })
@@ -843,15 +845,22 @@ impl LocalSttEngine {
             trace.mark("local_cpu_resumed", None);
         }
 
-        // Keep inference chunks <= 26s so TensorRT-RTX max_shapes (2800 frames = 28s) stays tight.
-        // Split at natural speech pauses between 20s and 26s (matching LongFormSession) instead of
-        // cutting mid-word at fixed 26.00s offsets.
+        // Keep inference chunks <= 26s (or 27.5s when absorbing a tiny <1.5s tail) so
+        // TensorRT-RTX max_shapes (2800 frames = 28s) stays tight while eliminating standalone
+        // sub-second tail chunks that hallucinate "Mm-hmm." / "Mm." / "Uh.".
         const MAX_CHUNK_SAMPLES: usize = 16_000 * 26;
         let chunks = split_samples_pause_aware(samples, MAX_CHUNK_SAMPLES);
         let total_chunks = chunks.len();
         let mut combined_parts = Vec::new();
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            if chunk.len() < 400 {
+            // Skip tiny isolated noise/breath trailing chunks (< 500 ms) on multi-chunk runs,
+            // while still allowing short single-chunk commands down to 25 ms (400 samples).
+            let min_samples = if total_chunks > 1 && idx + 1 == total_chunks {
+                8_000
+            } else {
+                400
+            };
+            if chunk.len() < min_samples {
                 continue;
             }
             let prefix = if total_chunks <= 1 {
@@ -878,6 +887,8 @@ fn split_samples_pause_aware(samples: &[f32], max_chunk_samples: usize) -> Vec<&
     if samples.len() <= max_chunk_samples {
         return vec![samples];
     }
+    const MIN_TAIL_SAMPLES: usize = 16_000 * 3 / 2; // 1.5s
+    const MAX_ABSORB_SAMPLES: usize = 16_000 * 27 + 8_000; // 27.5s (< 2800 TRT max frames)
     let soft_bytes = crate::audio::chunker::wav_bytes_for_samples(16_000 * 20);
     let hard_bytes = crate::audio::chunker::wav_bytes_for_samples(max_chunk_samples);
     let mut chunks = Vec::new();
@@ -898,6 +909,13 @@ fn split_samples_pause_aware(samples: &[f32], max_chunk_samples: usize) -> Vec<&
         )
         .map(|p| p.sample_index.min(remaining.len()).max(1))
         .unwrap_or_else(|| max_chunk_samples.min(remaining.len()));
+        // If cutting here would leave a tiny trailing breath chunk (< 1.5s), absorb it
+        // into this chunk whenever the merged length fits inside the TRT 2800-frame bound.
+        let tail_len = remaining.len().saturating_sub(split_len);
+        if tail_len > 0 && tail_len < MIN_TAIL_SAMPLES && remaining.len() <= MAX_ABSORB_SAMPLES {
+            chunks.push(remaining);
+            break;
+        }
         chunks.push(&remaining[..split_len]);
         offset += split_len;
     }

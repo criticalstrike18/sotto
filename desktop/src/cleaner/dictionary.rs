@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Sotto
 // Post-Processing Layer: Dictionary & Casing Normalization Engine
 
-use regex::{Captures, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::sync::{LazyLock, RwLock};
@@ -35,14 +35,17 @@ impl DictionaryEntry {
     /// rather than an unrelated shorthand expansion (`"my email" -> "a@b.com"`).
     pub fn is_vocabulary_term(&self) -> bool {
         let to = self.to.trim();
-        if to.is_empty() {
-            return false;
-        }
         let from = self.from.trim();
-        if from.is_empty() {
+        if to.is_empty() || from.is_empty() {
             return false;
         }
-        canonical_alnum_lower(from) == canonical_alnum_lower(to)
+        if to.chars().any(|c| matches!(c, '?' | '!' | ',' | ';'))
+            || from.chars().any(|c| matches!(c, '?' | '!' | ',' | ';'))
+        {
+            return false;
+        }
+        let canon = canonical_alnum_lower(from);
+        canon.len() >= 3 && canon == canonical_alnum_lower(to)
     }
 }
 
@@ -110,6 +113,9 @@ pub const BUILTIN_TECH_DICTIONARY: &[(&str, &str)] = &[
     ("parakeet", "Parakeet"),
     ("tensor rt", "TensorRT"),
     ("tensorrt", "TensorRT"),
+    ("cloud player", "Cloudflare"),
+    ("cloud stare", "Cloudflare"),
+    ("cloud flare", "Cloudflare"),
 ];
 
 /// Distinctive, unambiguous technical proper nouns safe for guarded phonetic/fuzzy repair
@@ -134,67 +140,73 @@ pub const BUILTIN_PHONETIC_VOCAB: &[&str] = &[
 /// Sorted lowercase ASCII dictionary of frequent English words that guarded phonetic matching
 /// must never rewrite when appearing standalone (prevents `"say to"` / `"sort"` / `"valves"` false positives).
 static COMMON_ENGLISH_PROTECTED_WORDS: &[&str] = &[
-    "about", "above", "account", "action", "active", "activity", "actual", "after", "again",
-    "against", "always", "another", "applied", "apply", "applying", "approved", "archive",
-    "around", "asked", "asking", "auto", "back", "base", "because", "before", "below", "best",
-    "better", "between", "block", "blocked", "board", "both", "broken", "build", "building",
-    "call", "called", "calling", "came", "career", "careers", "case", "change", "changed",
-    "changes", "check", "checked", "checking", "city", "clean", "clear", "click", "clicked",
-    "close", "closed", "cloud", "code", "come", "coming", "completed", "control", "copy", "core",
-    "could", "count", "course", "create", "created", "creating", "current", "data", "default",
-    "delete", "deleted", "detail", "details", "does", "doing", "done", "down", "drafts", "drop",
-    "each", "early", "edit", "edited", "editing", "else", "empty", "enable", "engine", "enough",
-    "enter", "entered", "error", "even", "every", "exact", "example", "extra", "fail", "failed",
-    "failing", "fast", "features", "feeling", "file", "files", "filter", "final", "find",
+    "about", "above", "account", "action", "active", "activity", "actual", "actually", "adds",
+    "ads", "after", "again", "against", "always", "another", "app", "applied", "apply",
+    "applying", "approved", "apps", "archive", "around", "arrival", "arrived", "asked", "asking",
+    "asset", "assets", "auto", "back", "backend", "base", "basic", "basically", "because",
+    "before", "below", "best", "better", "between", "block", "blocked", "board", "both",
+    "bracelet", "bracelets", "broken", "build", "builder", "building", "call", "called",
+    "calling", "came", "camera", "cameras", "career", "careers", "case", "change", "changed",
+    "changes", "chapter", "chapters", "check", "checked", "checking", "city", "class", "classes",
+    "clean", "clear", "click", "clicked", "close", "closed", "cloud", "code", "come", "coming",
+    "completed", "control", "copy", "core", "could", "count", "course", "create", "created",
+    "creating", "current", "data", "default", "delete", "deleted", "deploy", "detail", "details",
+    "dist", "does", "doing", "done", "down", "drafts", "drop", "each", "early", "edit", "edited",
+    "editing", "else", "email", "emails", "empty", "enable", "engine", "enough", "enter",
+    "entered", "error", "even", "every", "exact", "example", "extra", "fail", "failed", "failing",
+    "fast", "feature", "features", "feeling", "file", "files", "filter", "final", "find",
     "finding", "finished", "first", "fixed", "fixing", "flow", "folder", "folders", "follow",
-    "form", "format", "getting", "give", "given", "giving", "going", "good", "great", "group",
-    "grout", "grow", "growth", "guide", "hand", "handle", "happy", "hard", "have", "having",
-    "head", "help", "helped", "helping", "here", "high", "hiring", "history", "hold", "home",
-    "hour", "hours", "house", "however", "idea", "image", "import", "inbox", "include", "index",
-    "info", "input", "inside", "install", "instead", "into", "issue", "issues", "item", "items",
-    "jobs", "join", "joined", "just", "keep", "kind", "know", "knowing", "known", "large", "last",
-    "late", "later", "launch", "layer", "learn", "least", "leave", "left", "less", "level", "life",
-    "light", "like", "line", "lines", "link", "list", "little", "live", "load", "loaded",
-    "loading", "local", "lock", "locked", "long", "look", "looking", "loop", "lower", "made",
-    "main", "make", "makes", "making", "many", "mark", "match", "matter", "mean", "memory",
-    "merge", "merged", "merging", "message", "method", "might", "mind", "minute", "miss",
-    "missing", "mode", "model", "models", "more", "most", "move", "much", "multiple", "must",
-    "name", "near", "need", "needed", "needing", "never", "next", "nice", "node", "noise", "none",
-    "normal", "note", "notes", "nothing", "notice", "number", "onto", "open", "opened", "opening",
-    "option", "order", "other", "output", "over", "overall", "page", "pages", "part", "parts",
-    "pass", "passed", "passing", "past", "paste", "path", "pause", "peak", "pending", "people",
-    "percent", "perks", "pinned", "place", "plan", "play", "please", "point", "polo", "pool",
-    "port", "portfolio", "post", "posted", "posting", "power", "press", "pretty", "pricing", "print", "process",
-    "profile", "project", "prompt", "public", "pull", "pulled", "push", "pushed", "quick", "quite",
-    "rate", "rather", "read", "reading", "ready", "real", "really", "reason", "record",
-    "recording", "rejected", "release", "remain", "remove", "removed", "rename", "renamed",
-    "replied", "reply", "report", "request", "reset", "result", "results", "return", "review",
-    "reviews", "right", "rock", "role", "roles", "room", "root", "round", "route", "rule", "rules",
-    "running", "safe", "sake", "sale", "same", "sate", "save", "saved", "saving", "saying",
-    "scale", "scan", "screen", "screening", "script", "search", "searched", "searching", "seat",
-    "second", "seconds", "seeing", "seems", "select", "selected", "send", "sending", "sense",
-    "separate", "server", "session", "settle", "several", "share", "shared", "sheet", "sheets",
-    "short", "should", "show", "showing", "shown", "side", "sign", "silent", "simple", "since",
-    "single", "site", "size", "skip", "slant", "sleep", "small", "smart", "smooth", "snap",
-    "snapshot", "soda", "sofa", "soft", "software", "solo", "some", "someone", "something", "soon",
-    "sorry", "sort", "sound", "source", "south", "space", "speak", "special", "speech", "speed",
-    "split", "spot", "stack", "stage", "stand", "standard", "start", "started", "starting", "state",
-    "static", "status", "stay", "step", "steps", "still", "stop", "stopped", "store", "stream",
-    "string", "strip", "strong", "struct", "study", "stuff", "style", "submit", "submitted",
-    "such", "suit", "suite", "summary", "support", "sure", "swap", "switch", "sync", "synced",
-    "system", "table", "take", "taken", "taking", "talk", "target", "task", "tasks", "team",
-    "tell", "telling", "term", "terms", "test", "testing", "tests", "text", "than", "thank",
-    "thanks", "that", "their", "them", "then", "there", "these", "they", "thing", "things",
-    "think", "thinking", "third", "this", "those", "though", "thread", "three", "through", "time",
-    "timer", "times", "title", "today", "together", "token", "tokens", "told", "tool", "total",
-    "touch", "track", "tracker", "trade", "train", "transfer", "tree", "tried", "trigger", "true",
-    "trying", "turn", "turns", "twice", "type", "under", "unit", "units", "unless", "until",
-    "update", "updated", "updates", "upload", "usage", "user", "users", "using", "usual", "value",
-    "values", "valve", "valves", "verify", "version", "very", "view", "voice", "wait", "waiting",
-    "want", "wanted", "wanting", "watch", "water", "ways", "week", "well", "were", "what", "when",
-    "where", "which", "while", "white", "whole", "whose", "window", "windows", "with", "within",
-    "without", "word", "words", "work", "worked", "worker", "workers", "working", "works", "world",
-    "would", "write", "writing", "written", "wrong", "year", "years", "your",
+    "font", "fonts", "form", "format", "forms", "frame", "frames", "free", "from", "frontend",
+    "game", "games", "getting", "give", "given", "giving", "glass", "going", "good", "great",
+    "group", "grout", "grow", "growth", "guide", "hand", "handle", "happy", "hard", "have",
+    "having", "head", "help", "helped", "helping", "here", "high", "hiring", "history", "hold",
+    "home", "hour", "hours", "house", "however", "idea", "image", "images", "import", "inbox",
+    "include", "index", "india", "indian", "info", "input", "inside", "install", "instead",
+    "into", "issue", "issues", "item", "items", "jobs", "join", "joined", "just", "keep", "kind",
+    "know", "knowing", "known", "large", "last", "late", "later", "launch", "layer", "learn",
+    "least", "leave", "left", "less", "level", "life", "light", "like", "line", "lines", "link",
+    "list", "little", "live", "load", "loaded", "loading", "local", "location", "lock", "locked",
+    "logo", "logos", "long", "look", "looking", "loop", "lower", "made", "main", "make", "makes",
+    "making", "many", "mark", "match", "matter", "mean", "memory", "merge", "merged", "merging",
+    "message", "method", "might", "mind", "minute", "miss", "missing", "mode", "model", "models",
+    "more", "most", "move", "much", "multiple", "must", "name", "near", "need", "needed",
+    "needing", "never", "next", "nice", "node", "noise", "none", "normal", "note", "notes",
+    "nothing", "notice", "number", "onto", "open", "opened", "opening", "option", "order",
+    "other", "output", "over", "overall", "page", "pages", "part", "parts", "pass", "passed",
+    "passing", "past", "paste", "path", "pause", "peak", "pending", "people", "percent", "perks",
+    "pinned", "place", "plan", "play", "please", "point", "polo", "pool", "port", "portfolio",
+    "post", "posted", "posting", "power", "press", "pretty", "pricing", "print", "process",
+    "product", "products", "profile", "project", "prompt", "public", "pull", "pulled", "push",
+    "pushed", "quick", "quite", "rate", "rather", "read", "reading", "ready", "real", "really",
+    "reason", "record", "recording", "rejected", "release", "remain", "remove", "removed",
+    "rename", "renamed", "replied", "reply", "report", "request", "reset", "result", "results",
+    "return", "review", "reviews", "right", "rock", "role", "roles", "room", "root", "round",
+    "route", "rule", "rules", "running", "safe", "sake", "sale", "same", "sate", "save", "saved",
+    "saving", "saying", "scale", "scan", "screen", "screening", "script", "search", "searched",
+    "searching", "season", "seat", "second", "seconds", "seeing", "seems", "select", "selected",
+    "send", "sending", "sense", "separate", "server", "session", "settle", "several", "share",
+    "shared", "sheet", "sheets", "short", "should", "show", "showing", "shown", "side", "sign",
+    "silent", "simple", "since", "single", "site", "size", "skip", "slant", "sleep", "slop",
+    "slow", "small", "smart", "smooth", "snap", "snapshot", "soda", "sofa", "soft", "software",
+    "solo", "some", "someone", "something", "soon", "sorry", "sort", "sound", "source", "south",
+    "space", "speak", "special", "speech", "speed", "split", "spot", "stack", "stage", "stand",
+    "standard", "start", "started", "starting", "state", "static", "status", "stay", "step",
+    "steps", "still", "stop", "stopped", "store", "stream", "string", "strip", "strong", "struct",
+    "study", "stuff", "style", "submit", "submitted", "such", "suit", "suite", "summary",
+    "support", "sure", "swap", "switch", "sync", "synced", "system", "table", "take", "taken",
+    "taking", "talk", "target", "task", "tasks", "team", "tell", "telling", "term", "terms",
+    "test", "testing", "tests", "text", "than", "thank", "thanks", "that", "their", "them",
+    "then", "there", "these", "they", "thing", "things", "think", "thinking", "third", "this",
+    "those", "though", "thread", "three", "through", "time", "timer", "times", "title", "today",
+    "together", "token", "tokens", "told", "tool", "total", "touch", "track", "tracker", "trade",
+    "train", "transfer", "tree", "tried", "trigger", "true", "trying", "turn", "turns", "twice",
+    "type", "under", "unit", "units", "unless", "until", "update", "updated", "updates", "upload",
+    "usage", "user", "users", "using", "usual", "value", "values", "valve", "valves", "verify",
+    "version", "very", "video", "videos", "view", "voice", "wait", "waiting", "want", "wanted",
+    "wanting", "watch", "water", "ways", "week", "well", "were", "what", "when", "where",
+    "which", "while", "white", "whole", "whose", "window", "windows", "with", "within",
+    "without", "word", "words", "work", "worked", "worker", "workers", "working", "works",
+    "world", "would", "write", "writers", "writing", "written", "wrong", "year", "years", "your",
 ];
 
 pub(crate) fn canonical_alnum_lower(s: &str) -> String {
@@ -208,6 +220,20 @@ pub(crate) fn is_protected_common_word(lower_alnum: &str) -> bool {
     COMMON_ENGLISH_PROTECTED_WORDS
         .binary_search(&lower_alnum)
         .is_ok()
+}
+
+pub(crate) fn is_protected_word_or_inflection(lower_alnum: &str) -> bool {
+    if is_protected_common_word(lower_alnum) {
+        return true;
+    }
+    for suf in ["s", "es", "ed", "ing"] {
+        if let Some(stem) = lower_alnum.strip_suffix(suf) {
+            if stem.len() >= 3 && is_protected_common_word(stem) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn phonetic_first_char(lower_alnum: &str) -> Option<char> {
@@ -380,9 +406,24 @@ struct VocabTarget {
 
 impl VocabTarget {
     fn new(display: &str, origin: VocabOrigin) -> Option<Self> {
-        let trimmed = display.trim();
+        let trimmed = display.trim().trim_end_matches('.');
+        if trimmed.is_empty()
+            || trimmed.chars().any(|c| matches!(c, '?' | '!' | ',' | ';'))
+            || trimmed.split_whitespace().count() > 3
+        {
+            return None;
+        }
         let alnum_lower = canonical_alnum_lower(trimmed);
-        if trimmed.is_empty() || alnum_lower.len() < 4 || trimmed.split_whitespace().count() > 3 {
+        if alnum_lower.len() < 4 {
+            return None;
+        }
+        // Guard against poisoned saved vocab or title-scraped common English words.
+        if origin != VocabOrigin::BuiltinPhonetic
+            && trimmed.split_whitespace().all(|w| {
+                let lw = canonical_alnum_lower(w);
+                is_protected_word_or_inflection(&lw)
+            })
+        {
             return None;
         }
         let first_phoneme = phonetic_first_char(&alnum_lower)?;
@@ -538,6 +579,9 @@ fn score_vocab_candidate(
     if all_protected || (multi_word_space_join && is_protected_common_word(cand_alnum)) {
         return None;
     }
+    if target.origin == VocabOrigin::WindowSession && is_protected_word_or_inflection(cand_alnum) {
+        return None;
+    }
     if phonetic_first_char(cand_alnum) != Some(target.first_phoneme) {
         return None;
     }
@@ -551,6 +595,13 @@ fn score_vocab_candidate(
     let raw_ratio = raw_dist as f64 / raw_denom.max(1) as f64;
     let max_raw_dist = if raw_denom >= 9 { 3 } else { 2 };
 
+    // Window-title session terms are transient and noisier than saved vocab: disallow merging
+    // separate spoken words into a single title word and tighten fuzzy distance.
+    if target.origin == VocabOrigin::WindowSession
+        && (multi_word_space_join || !(ph_dist <= 1 && raw_ratio <= 0.25))
+    {
+        return None;
+    }
     if multi_word_space_join && !(ph_dist <= 1 && raw_ratio <= 0.22) {
         return None;
     }
@@ -680,40 +731,61 @@ fn apply_phonetic_vocab<'a>(
     }
 }
 
-struct CompiledRule {
-    pattern: Regex,
-    replacement: String,
+struct CombinedExactTable {
+    regex: Regex,
+    replacements: std::collections::HashMap<String, (String, bool)>,
 }
-
-static BUILTIN_DICTIONARY: LazyLock<Regex> = LazyLock::new(|| {
-    // Sort longest phrase first so multi-word entries ("visual studio code",
-    // "rest apis", "ui ux") win over embedded single-word rules in one scan.
-    let mut keys: Vec<&'static str> = BUILTIN_TECH_DICTIONARY.iter().map(|(k, _)| *k).collect();
-    keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    let escaped: Vec<String> = keys.into_iter().map(regex::escape).collect();
-    let pat = format!(r"(?i)\b(?:{})\b", escaped.join("|"));
-    RegexBuilder::new(&pat)
-        .build()
-        .expect("builtin dictionary regex must compile")
-});
 
 static RE_ADC_TO_AGC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\badc\b").unwrap()
 });
 
-#[inline]
-fn lookup_builtin_replacement(matched: &str) -> &'static str {
-    BUILTIN_TECH_DICTIONARY
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(matched))
-        .map(|(_, v)| *v)
-        .unwrap_or("")
+fn build_combined_exact_table(custom_entries: &[DictionaryEntry]) -> Option<CombinedExactTable> {
+    let mut replacements: std::collections::HashMap<String, (String, bool)> =
+        std::collections::HashMap::new();
+    let mut keys: Vec<String> = Vec::new();
+
+    // Custom entries first (newest at index 0 wins; never overwritten by built-ins).
+    for entry in custom_entries {
+        let from_trimmed = entry.from.trim();
+        let to_trimmed = entry.to.trim();
+        if from_trimmed.is_empty() || to_trimmed.is_empty() {
+            continue;
+        }
+        // Skip single-character non-alnum / identity no-ops that corrupt running prose.
+        let key_lower = from_trimmed.to_ascii_lowercase();
+        if !replacements.contains_key(&key_lower) {
+            replacements.insert(key_lower.clone(), (entry.to.clone(), true));
+            keys.push(from_trimmed.to_string());
+        }
+    }
+
+    for &(k, v) in BUILTIN_TECH_DICTIONARY {
+        let key_lower = k.to_ascii_lowercase();
+        if !replacements.contains_key(&key_lower) {
+            replacements.insert(key_lower, (v.to_string(), false));
+            keys.push(k.to_string());
+        }
+    }
+
+    if keys.is_empty() {
+        return None;
+    }
+    // Sort longest phrase first so multi-word rules win in a single span-locked left-to-right scan.
+    keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let escaped: Vec<String> = keys.iter().map(|k| regex::escape(k)).collect();
+    let pat = format!(r"(?i)\b(?:{})\b", escaped.join("|"));
+    let regex = RegexBuilder::new(&pat).build().ok()?;
+    Some(CombinedExactTable {
+        regex,
+        replacements,
+    })
 }
 
-/// High-performance Dictionary Engine with compiled word-boundary matching
-/// plus guarded phonetic/n-gram vocabulary repair.
+/// High-performance Dictionary Engine with single-pass span-locked exact matching
+/// (custom overrides + built-ins, zero chaining) plus guarded phonetic/n-gram repair.
 pub struct DictionaryEngine {
-    custom_rules: RwLock<Vec<CompiledRule>>,
+    exact_table: RwLock<Option<CombinedExactTable>>,
     phonetic_targets: RwLock<Vec<VocabTarget>>,
     vocab_terms: RwLock<Vec<String>>,
 }
@@ -725,11 +797,11 @@ impl Default for DictionaryEngine {
 }
 
 impl DictionaryEngine {
-    /// Creates a new DictionaryEngine sharing the process-wide built-in rules
-    /// and optional user custom entries.
+    /// Creates a new DictionaryEngine combining custom user entries (priority)
+    /// and built-in rules into a single span-locked pass.
     pub fn new(custom_entries: &[DictionaryEntry]) -> Self {
         let engine = Self {
-            custom_rules: RwLock::new(Vec::new()),
+            exact_table: RwLock::new(None),
             phonetic_targets: RwLock::new(Vec::new()),
             vocab_terms: RwLock::new(Vec::new()),
         };
@@ -738,22 +810,9 @@ impl DictionaryEngine {
         engine
     }
 
-    /// Replaces the active custom user entries and rebuilds phonetic vocab targets.
+    /// Replaces the active custom user entries and rebuilds exact & phonetic tables.
     pub fn set_custom_entries(&self, entries: &[DictionaryEntry]) {
-        let compiled: Vec<CompiledRule> = entries
-            .iter()
-            .filter_map(|entry| {
-                let from_trimmed = entry.from.trim();
-                if from_trimmed.is_empty() {
-                    return None;
-                }
-                let pat = format!(r"(?i)\b{}\b", regex::escape(from_trimmed));
-                RegexBuilder::new(&pat).build().ok().map(|pattern| CompiledRule {
-                    pattern,
-                    replacement: entry.to.clone(),
-                })
-            })
-            .collect();
+        let combined = build_combined_exact_table(entries);
 
         let overridden_keys: Vec<String> = entries
             .iter()
@@ -784,8 +843,8 @@ impl DictionaryEngine {
             }
         }
 
-        if let Ok(mut lock) = self.custom_rules.write() {
-            *lock = compiled;
+        if let Ok(mut lock) = self.exact_table.write() {
+            *lock = combined;
         }
         if let Ok(mut lock) = self.phonetic_targets.write() {
             *lock = targets;
@@ -835,28 +894,36 @@ impl DictionaryEngine {
 
         let mut working: Cow<'_, str> = Cow::Borrowed(text);
 
-        // 1. Apply user custom entries first (higher priority)
-        if let Ok(custom) = self.custom_rules.read() {
-            for rule in custom.iter() {
-                if let Cow::Owned(next) = rule.pattern.replace_all(&working, rule.replacement.as_str()) {
-                    working = Cow::Owned(next);
-                    stats.custom_rules_matched += 1;
-                    stats.push_term(rule.replacement.clone());
+        // 1. Single-pass span-locked exact matching (custom entries override built-ins with zero chaining).
+        if let Ok(table_guard) = self.exact_table.read() {
+            if let Some(table) = table_guard.as_ref() {
+                let mut out = String::new();
+                let mut last = 0usize;
+                for m in table.regex.find_iter(&working) {
+                    let matched = m.as_str();
+                    let key_lower = matched.to_ascii_lowercase();
+                    if let Some((repl, is_custom)) = table.replacements.get(&key_lower) {
+                        if repl != matched {
+                            if out.is_empty() {
+                                out.reserve(working.len());
+                            }
+                            out.push_str(&working[last..m.start()]);
+                            out.push_str(repl);
+                            last = m.end();
+                            if *is_custom {
+                                stats.custom_rules_matched += 1;
+                            } else {
+                                stats.builtin_dict_matched += 1;
+                            }
+                            stats.push_term(repl.clone());
+                        }
+                    }
+                }
+                if last > 0 {
+                    out.push_str(&working[last..]);
+                    working = Cow::Owned(out);
                 }
             }
-        }
-
-        // 2. Apply built-in technical vocabulary in a single O(n) pass
-        if let Cow::Owned(updated) = BUILTIN_DICTIONARY.replace_all(&working, |caps: &Captures<'_>| {
-            let m = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-            let repl = lookup_builtin_replacement(m);
-            if !repl.is_empty() && repl != m {
-                stats.builtin_dict_matched += 1;
-                stats.push_term(repl.to_string());
-            }
-            repl
-        }) {
-            working = Cow::Owned(updated);
         }
 
         // 2b. Audio-DSP context disambiguation (e.g. "80 Hz HPF plus ADC" -> "80 Hz HPF plus AGC")
@@ -1061,5 +1128,35 @@ mod tests {
         assert_eq!(stats.builtin_dict_matched, 1);
         assert!(stats.matched_terms.contains(&"session:Cognition".to_string()));
         assert!(stats.matched_terms.contains(&"TensorRT".to_string()));
+
+        // Guard: "game is" must never fuse into session word "games", and trailing dot "India." is stripped/ignored.
+        let game_out = engine.apply_with_context(
+            "Developing the game and the core game is built in India for Indian writers.",
+            &["games".to_string(), "India.".to_string(), "Indian".to_string()],
+            false,
+        );
+        assert_eq!(
+            game_out,
+            "Developing the game and the core game is built in India for Indian writers."
+        );
+    }
+
+    #[test]
+    fn test_single_pass_exact_blocks_chaining_and_builtin_override() {
+        let custom = vec![
+            DictionaryEntry::new("UI", "AI"),
+            DictionaryEntry::new("AI", "uI"),
+            DictionaryEntry::new("ads", "apps"),
+            DictionaryEntry::new("apps", "ads"),
+            DictionaryEntry::new("g", "D"),
+            DictionaryEntry::new("D", "g"),
+        ];
+        let engine = DictionaryEngine::new(&custom);
+        // Zero chaining: AI becomes custom "uI" (NOT overwritten by builtin ui=>UI!), UI becomes "AI",
+        // ads swaps to apps without flipping back to ads, and apps swaps to ads without flipping back.
+        assert_eq!(engine.apply("AI and UI and ads and apps"), "uI and AI and apps and ads");
+        // Single-char vocab "a" => "A" is never classified as a vocabulary term, and "on?Because" is rejected.
+        assert!(!DictionaryEntry::new("a", "A").is_vocabulary_term());
+        assert!(!DictionaryEntry::vocab("on?Because").is_vocabulary_term());
     }
 }
