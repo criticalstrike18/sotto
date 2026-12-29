@@ -196,9 +196,9 @@ pub fn apply_post_process_provider(cfg: &mut AppConfig, processor: &PostProcesso
         && !cfg.post_process_llm_model.starts_with("qwen")
         && !cfg.post_process_llm_model.starts_with("openai")
     {
-        cfg.post_process_llm_model = "qwen/qwen3.8-27b".to_string();
+        cfg.post_process_llm_model = "openai/gpt-oss-120b".to_string();
     } else if provider == "gemini" && !cfg.post_process_llm_model.starts_with("gemini") {
-        cfg.post_process_llm_model = "gemini-3.5-flash-lite".to_string();
+        cfg.post_process_llm_model = "gemini-helium".to_string();
     }
     processor.update_options(cfg.to_post_process_options());
     cfg.post_process_llm_model.clone()

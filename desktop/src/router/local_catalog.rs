@@ -1417,19 +1417,22 @@ pub fn resolve_precision_for_hardware(
     None
 }
 
-/// Returns models for `company` that:
+/// Returns models for `company` (or all companies when `company` is `None`) that:
 /// 1) support `lang_code`, and
 /// 2) have at least one precision tier runnable on `hw`,
 /// ranked best-first (lowest WER / highest accuracy for `lang_code`).
-pub fn ranked_models_for_language_and_hardware(
-    company: LocalCompany,
+fn ranked_models_filtered(
+    company: Option<LocalCompany>,
     lang_code: &str,
     hw: &HardwareProfile,
 ) -> Vec<RankedLocalModel> {
     let mut matching: Vec<(f32, &'static LocalModelSpec, Vec<ResolvedPrecisionOption>)> =
         LOCAL_MODEL_CATALOG
             .iter()
-            .filter(|m| m.company == company && supports_language(m, lang_code))
+            .filter(|m| {
+                company.map(|c| m.company == c).unwrap_or(true)
+                    && supports_language(m, lang_code)
+            })
             .filter_map(|m| {
                 let options: Vec<ResolvedPrecisionOption> = m
                     .precisions
@@ -1473,13 +1476,36 @@ pub fn ranked_models_for_language_and_hardware(
         .collect()
 }
 
+pub fn ranked_models_for_language_and_hardware(
+    company: LocalCompany,
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Vec<RankedLocalModel> {
+    ranked_models_filtered(Some(company), lang_code, hw)
+}
+
+pub fn ranked_all_models_for_language_and_hardware(
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Vec<RankedLocalModel> {
+    ranked_models_filtered(None, lang_code, hw)
+}
+
 /// Picks the best default `(model_id, precision)` for the current language and hardware.
 pub fn recommended_default_selection(
     company: LocalCompany,
     lang_code: &str,
     hw: &HardwareProfile,
 ) -> Option<(&'static str, PrecisionTier)> {
-    let ranked = ranked_models_for_language_and_hardware(company, lang_code, hw);
+    recommended_default_for_filter(Some(company), lang_code, hw)
+}
+
+fn recommended_default_for_filter(
+    company: Option<LocalCompany>,
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Option<(&'static str, PrecisionTier)> {
+    let ranked = ranked_models_filtered(company, lang_code, hw);
     let best = ranked.first()?;
     let model_spec = find_model(&best.id)?;
 
@@ -1513,6 +1539,49 @@ pub fn recommended_default_selection(
     };
 
     Some((model_spec.id, preferred_precision))
+}
+
+/// Ensures `(model_id, precision)` matches `filter` (`"all"`, `"nvidia"`, or `"cohere"`)
+/// and is compatible with `lang_code` and `hw`, falling back to the highest-accuracy match.
+pub fn coerce_model_and_precision_with_filter(
+    filter: &str,
+    model_id: &str,
+    precision_id: &str,
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Option<(&'static str, PrecisionTier)> {
+    let company = match filter.trim().to_ascii_lowercase().as_str() {
+        "all" => None,
+        "cohere" => Some(LocalCompany::Cohere),
+        _ => Some(LocalCompany::Nvidia),
+    };
+    if let Some(m) = find_model(model_id) {
+        if company.map(|c| m.company == c).unwrap_or(true) && supports_language(m, lang_code) {
+            if let Some(req_p) = PrecisionTier::from_id(precision_id) {
+                if let Some(spec) = find_precision(m, req_p) {
+                    if resolve_precision_for_hardware(spec, hw).is_some() {
+                        return Some((m.id, req_p));
+                    }
+                }
+            }
+            let options: Vec<ResolvedPrecisionOption> = m
+                .precisions
+                .iter()
+                .filter_map(|p| resolve_precision_for_hardware(p, hw))
+                .collect();
+            if let Some(best_opt) = options
+                .iter()
+                .find(|p| p.precision == PrecisionTier::Q4f16 && p.backend != ExecutionBackend::Cpu)
+                .or_else(|| options.iter().find(|p| p.precision == PrecisionTier::Int8))
+                .or_else(|| options.iter().find(|p| p.precision == PrecisionTier::Q4))
+                .or_else(|| options.first())
+            {
+                return Some((m.id, best_opt.precision));
+            }
+        }
+    }
+
+    recommended_default_for_filter(company, lang_code, hw)
 }
 
 /// Ensures `(model_id, precision)` belongs to `company` and is compatible with `lang_code`
@@ -1790,5 +1859,23 @@ mod tests {
             &rtx_4gb,
         );
         assert_eq!(coerced, Some(("cohere-transcribe-2.0", PrecisionTier::Q4f16)));
+
+        let all_en = ranked_all_models_for_language_and_hardware("en", &rtx_4gb);
+        let all_ids: Vec<&str> = all_en.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                "cohere-transcribe-2.0",
+                "cohere-transcribe-2.0-nano",
+                "parakeet-tdt-0.6b-v2",
+                "canary-1b-v2",
+                "parakeet-tdt-0.6b-v3",
+                "parakeet-tdt_ctc-110m",
+            ]
+        );
+        assert_eq!(
+            coerce_model_and_precision_with_filter("all", "unknown", "fp16", "en", &rtx_4gb),
+            Some(("cohere-transcribe-2.0", PrecisionTier::Q4f16))
+        );
     }
 }

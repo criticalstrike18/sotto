@@ -4,14 +4,16 @@
 
 use sotto_desktop::{
     app_icon, app_logic, audio, config, db, hotkey, inject, media, router, startup, telemetry,
-    tray, ApiKeyItem, DictionaryEntryItem, FloatingPillWindow, HistoryItem, LanguageItem,
-    LearnedSuggestionItem, LocalModelItem, StudioWindow,
+    tray, ApiKeyItem, DictionaryEntryItem, FloatingPillWindow, HistoryItem,
+    InstalledLocalModelItem, LanguageItem, LearnedSuggestionItem, LocalDownloadQueueItem,
+    LocalModelItem, StudioWindow,
 };
 use sotto_desktop::db::{
     get_process_info_for_hwnd, get_window_context_for_hwnd, AsyncHistoryQueue, WindowContext,
 };
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -48,6 +50,73 @@ static LOCAL_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_PREWARM_RUNNING: AtomicBool = AtomicBool::new(false);
 static STUDIO_TOPMOST_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOCAL_SETUP_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct QueuedDownloadJob {
+    job_id: u64,
+    model_id: String,
+    model_name: String,
+    precision: router::local_catalog::PrecisionTier,
+    backend: router::local_catalog::ExecutionBackend,
+    download_bytes: u64,
+    activate_when_done: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct ActiveDownloadState {
+    job: QueuedDownloadJob,
+    progress_pct: f32,
+    progress_label: String,
+    detail: String,
+}
+
+#[derive(Clone)]
+struct FinishedDownloadEntry {
+    job_id: u64,
+    model_id: String,
+    model_name: String,
+    precision_label: String,
+    backend_label: String,
+    ok: bool,
+    status_label: String,
+    detail: String,
+}
+
+#[derive(Default)]
+struct LocalDownloadQueueState {
+    next_id: u64,
+    worker_running: bool,
+    active: Option<ActiveDownloadState>,
+    pending: VecDeque<QueuedDownloadJob>,
+    finished: Vec<FinishedDownloadEntry>,
+}
+
+static LOCAL_DOWNLOAD_QUEUE: std::sync::OnceLock<Mutex<LocalDownloadQueueState>> =
+    std::sync::OnceLock::new();
+
+fn download_queue() -> &'static Mutex<LocalDownloadQueueState> {
+    LOCAL_DOWNLOAD_QUEUE.get_or_init(|| Mutex::new(LocalDownloadQueueState::default()))
+}
+
+fn is_variant_in_queue(model_id: &str, prec: router::local_catalog::PrecisionTier) -> Option<bool> {
+    let guard = download_queue().lock().ok()?;
+    if guard
+        .active
+        .as_ref()
+        .is_some_and(|a| a.job.model_id == model_id && a.job.precision == prec)
+    {
+        return Some(true); // active
+    }
+    if guard
+        .pending
+        .iter()
+        .any(|p| p.model_id == model_id && p.precision == prec)
+    {
+        return Some(false); // queued
+    }
+    None
+}
 static AUTO_LEARN_ENABLED: AtomicBool = AtomicBool::new(true);
 static LEARNED_SUGGESTIONS_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -1714,6 +1783,633 @@ fn local_models_equal(model: &ModelRc<LocalModelItem>, next: &[LocalModelItem]) 
     })
 }
 
+fn installed_models_equal(
+    model: &ModelRc<InstalledLocalModelItem>,
+    next: &[InstalledLocalModelItem],
+) -> bool {
+    if model.row_count() != next.len() {
+        return false;
+    }
+    next.iter().enumerate().all(|(idx, n)| {
+        model.row_data(idx).is_some_and(|e| {
+            e.model_id == n.model_id
+                && e.display_name == n.display_name
+                && e.precision_id == n.precision_id
+                && e.precision_label == n.precision_label
+                && e.backend_label == n.backend_label
+                && e.size_label == n.size_label
+                && e.is_active == n.is_active
+                && e.has_trt_cache == n.has_trt_cache
+        })
+    })
+}
+
+fn queue_items_equal(
+    model: &ModelRc<LocalDownloadQueueItem>,
+    next: &[LocalDownloadQueueItem],
+) -> bool {
+    if model.row_count() != next.len() {
+        return false;
+    }
+    next.iter().enumerate().all(|(idx, n)| {
+        model.row_data(idx).is_some_and(|e| {
+            e.job_id == n.job_id
+                && e.model_id == n.model_id
+                && e.display_name == n.display_name
+                && e.precision_label == n.precision_label
+                && e.backend_label == n.backend_label
+                && e.status_label == n.status_label
+                && e.detail == n.detail
+                && (e.progress_pct - n.progress_pct).abs() < 0.001
+                && e.progress_label == n.progress_label
+                && e.is_active == n.is_active
+                && e.is_queued == n.is_queued
+                && e.is_error == n.is_error
+                && e.is_done == n.is_done
+        })
+    })
+}
+
+fn sync_local_download_queue_ui(s: &StudioWindow) {
+    let (items, active_count, queued_count, has_finished, is_running, active_prog) = {
+        let Ok(q) = download_queue().lock() else {
+            return;
+        };
+        let mut out: Vec<LocalDownloadQueueItem> = Vec::new();
+        let mut active_prog = None;
+        if let Some(ref a) = q.active {
+            active_prog = Some((a.progress_pct, a.progress_label.clone(), a.detail.clone()));
+            out.push(LocalDownloadQueueItem {
+                job_id: a.job.job_id as i32,
+                model_id: a.job.model_id.clone().into(),
+                display_name: a.job.model_name.clone().into(),
+                precision_label: a.job.precision.label().into(),
+                backend_label: a.job.backend.short_label().into(),
+                status_label: if a.progress_pct >= 0.9 {
+                    "Warming up".into()
+                } else {
+                    "Downloading".into()
+                },
+                detail: a.detail.clone().into(),
+                progress_pct: a.progress_pct,
+                progress_label: a.progress_label.clone().into(),
+                is_active: true,
+                is_queued: false,
+                is_error: false,
+                is_done: false,
+            });
+        }
+        for (pos, p) in q.pending.iter().enumerate() {
+            out.push(LocalDownloadQueueItem {
+                job_id: p.job_id as i32,
+                model_id: p.model_id.clone().into(),
+                display_name: p.model_name.clone().into(),
+                precision_label: p.precision.label().into(),
+                backend_label: p.backend.short_label().into(),
+                status_label: format!("#{} Queued", pos + 2).into(),
+                detail: format!(
+                    "{} to download{}",
+                    router::local_downloader::format_bytes_human(p.download_bytes),
+                    if p.activate_when_done { " · then activate" } else { "" }
+                )
+                .into(),
+                progress_pct: 0.0,
+                progress_label: "0%".into(),
+                is_active: false,
+                is_queued: true,
+                is_error: false,
+                is_done: false,
+            });
+        }
+        for f in q.finished.iter().rev() {
+            out.push(LocalDownloadQueueItem {
+                job_id: f.job_id as i32,
+                model_id: f.model_id.clone().into(),
+                display_name: f.model_name.clone().into(),
+                precision_label: f.precision_label.clone().into(),
+                backend_label: f.backend_label.clone().into(),
+                status_label: f.status_label.clone().into(),
+                detail: f.detail.clone().into(),
+                progress_pct: if f.ok { 1.0 } else { 0.0 },
+                progress_label: if f.ok { "100%".into() } else { "".into() },
+                is_active: false,
+                is_queued: false,
+                is_error: !f.ok,
+                is_done: f.ok,
+            });
+        }
+        let ac = usize::from(q.active.is_some());
+        let qc = q.pending.len();
+        let hf = !q.finished.is_empty();
+        (out, ac, qc, hf, q.worker_running, active_prog)
+    };
+
+    if !queue_items_equal(&s.get_local_queue_items(), &items) {
+        s.set_local_queue_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    }
+    let summary = match (active_count > 0, queued_count > 0) {
+        (true, true) => format!("{} active · {} queued", active_count, queued_count),
+        (true, false) => "1 active".to_string(),
+        (false, true) => format!("{} queued", queued_count),
+        (false, false) => String::new(),
+    };
+    s.set_local_queue_summary(summary.into());
+    s.set_local_queue_has_finished(has_finished);
+    s.set_local_downloading(is_running);
+    if let Some((pct, lbl, det)) = active_prog {
+        s.set_local_progress_pct(pct);
+        s.set_local_progress_pct_label(lbl.into());
+        s.set_local_progress_text(det.into());
+    }
+}
+
+fn sync_local_installed_ui(
+    s: &StudioWindow,
+    active_provider: &str,
+    active_model_id: &str,
+    active_prec_id: &str,
+    hw: &router::local_catalog::HardwareProfile,
+) {
+    use router::local_catalog::ExecutionBackend;
+    use router::local_downloader::{
+        format_bytes_human, installed_runtime_bytes, list_installed_models,
+    };
+
+    let installed = list_installed_models(hw);
+    let mut model_bytes = 0u64;
+    let items: Vec<InstalledLocalModelItem> = installed
+        .into_iter()
+        .map(|v| {
+            model_bytes = model_bytes.saturating_add(v.size_bytes);
+            let is_active = active_provider == router::PROVIDER_LOCAL
+                && v.model_id == active_model_id
+                && v.precision.id() == active_prec_id;
+            let size_label = if v.has_trt_cache {
+                format!("{} (incl. TRT cache)", format_bytes_human(v.size_bytes))
+            } else {
+                format_bytes_human(v.size_bytes)
+            };
+            InstalledLocalModelItem {
+                model_id: v.model_id.into(),
+                display_name: v.display_name.into(),
+                precision_id: v.precision.id().into(),
+                precision_label: v.precision.label().into(),
+                backend_label: v.backend.short_label().into(),
+                size_label: size_label.into(),
+                is_active,
+                has_trt_cache: v.has_trt_cache,
+            }
+        })
+        .collect();
+
+    let mut rt_labels: Vec<&str> = Vec::new();
+    let mut rt_bytes = 0u64;
+    for (backend, label) in [
+        (ExecutionBackend::TensorRtRtx, "TRT-RTX"),
+        (ExecutionBackend::Cuda, "CUDA"),
+        (ExecutionBackend::Cpu, "CPU"),
+    ] {
+        let b = installed_runtime_bytes(backend);
+        if b > 0 {
+            rt_bytes = rt_bytes.saturating_add(b);
+            rt_labels.push(label);
+        }
+    }
+    let total_bytes = model_bytes.saturating_add(rt_bytes);
+    let summary = if rt_labels.is_empty() {
+        format!("{} models", format_bytes_human(total_bytes))
+    } else {
+        format!(
+            "{} total · {} + {}",
+            format_bytes_human(total_bytes),
+            format_bytes_human(model_bytes),
+            rt_labels.join(" & ")
+        )
+    };
+    s.set_local_storage_summary(summary.into());
+    if !installed_models_equal(&s.get_local_installed_models(), &items) {
+        s.set_local_installed_models(ModelRc::from(Rc::new(VecModel::from(items))));
+    }
+}
+
+fn delete_local_variant_impl(s: &StudioWindow, model_id: &str, prec_id: &str) {
+    let Some(prec) = router::local_catalog::PrecisionTier::from_id(prec_id) else {
+        return;
+    };
+    if is_variant_in_queue(model_id, prec).is_some() {
+        s.set_provider_status("Cancel the active/queued download for this model first.".into());
+        s.set_provider_status_ok(false);
+        return;
+    }
+    if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+        if let Some(ref tr) = *shared {
+            if let Ok(t) = tr.lock() {
+                if t.local_engine()
+                    .loaded_summary()
+                    .map(|(m, p, _)| m == model_id && p == prec)
+                    .unwrap_or(false)
+                {
+                    t.local_engine().unload_now();
+                }
+            }
+        }
+    }
+    match router::local_downloader::delete_model_weights(model_id, prec) {
+        Ok(()) => {
+            telemetry::record_event(
+                "local_model_deleted",
+                serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": true }),
+            );
+            let mut cfg = config::AppConfig::load();
+            sync_local_ui_state(s, &mut cfg, None, false);
+            s.set_provider_status(
+                format!("Deleted {} ({}) weights from disk.", model_id, prec.label()).into(),
+            );
+            s.set_provider_status_ok(true);
+        }
+        Err(e) => {
+            telemetry::record_event(
+                "local_model_deleted",
+                serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": false, "error": e }),
+            );
+            s.set_provider_status(format!("Failed deleting weights: {}", e).into());
+            s.set_provider_status_ok(false);
+        }
+    }
+}
+
+fn format_download_detail(prog: &router::local_downloader::LocalSetupProgress) -> String {
+    if prog.bytes_total == 0 {
+        return prog.stage.clone();
+    }
+    let mut parts = vec![format!(
+        "{} / {}",
+        router::local_downloader::format_bytes_human(prog.bytes_downloaded),
+        router::local_downloader::format_bytes_human(prog.bytes_total),
+    )];
+    let spd = router::local_downloader::format_speed_bps(prog.bytes_per_sec);
+    if !spd.is_empty() {
+        parts.push(spd);
+    }
+    if let Some(eta) = prog.eta_seconds {
+        parts.push(format!(
+            "~{} left",
+            router::local_downloader::format_eta_compact(eta)
+        ));
+    }
+    format!("{} · {}", parts.join(" · "), prog.stage)
+}
+
+fn enqueue_local_download_job(
+    s_weak: slint::Weak<StudioWindow>,
+    model_id: &str,
+    prec_id: &str,
+    activate_when_done: bool,
+) {
+    let Some(model_spec) = router::local_catalog::find_model(model_id) else {
+        return;
+    };
+    let Some(prec) = router::local_catalog::PrecisionTier::from_id(prec_id) else {
+        return;
+    };
+    let Some(prec_spec) = router::local_catalog::find_precision(model_spec, prec) else {
+        return;
+    };
+    let hw = router::hardware::detect_hardware_profile();
+    let Some(resolved) = router::local_catalog::resolve_precision_for_hardware(prec_spec, hw)
+    else {
+        return;
+    };
+
+    if is_variant_in_queue(model_spec.id, prec).is_some() {
+        if let Some(s) = s_weak.upgrade() {
+            s.set_provider_status(
+                format!("{} ({}) is already in the download queue.", model_spec.display_name, prec.label()).into(),
+            );
+            s.set_provider_status_ok(true);
+            sync_local_download_queue_ui(&s);
+        }
+        return;
+    }
+
+    let est = router::local_downloader::estimate_local_storage(
+        model_spec,
+        prec_spec,
+        resolved.backend,
+    );
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let should_spawn = {
+        let Ok(mut q) = download_queue().lock() else {
+            return;
+        };
+        q.next_id = q.next_id.saturating_add(1);
+        let job = QueuedDownloadJob {
+            job_id: q.next_id,
+            model_id: model_spec.id.to_string(),
+            model_name: model_spec.display_name.to_string(),
+            precision: prec,
+            backend: resolved.backend,
+            download_bytes: if est.remaining_download_bytes > 0 {
+                est.remaining_download_bytes
+            } else {
+                resolved.download_mb.saturating_mul(1_048_576)
+            },
+            activate_when_done,
+            cancel: Arc::clone(&cancel_flag),
+        };
+        q.pending.push_back(job);
+        if q.worker_running {
+            false
+        } else {
+            q.worker_running = true;
+            true
+        }
+    };
+
+    if let Some(s) = s_weak.upgrade() {
+        let mut cfg = config::AppConfig::load();
+        sync_local_ui_state(&s, &mut cfg, None, false);
+        s.set_provider_status("".into());
+        wake_scroll_driver();
+    }
+
+    if !should_spawn {
+        return;
+    }
+
+    LOCAL_SETUP_RUNNING.store(true, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        loop {
+            let (job, has_later_activate) = {
+                let Ok(mut q) = download_queue().lock() else {
+                    break;
+                };
+                let Some(next) = q.pending.pop_front() else {
+                    q.worker_running = false;
+                    q.active = None;
+                    break;
+                };
+                let later_act = q.pending.iter().any(|p| p.activate_when_done);
+                q.active = Some(ActiveDownloadState {
+                    job: next.clone(),
+                    progress_pct: 0.0,
+                    progress_label: "0%".to_string(),
+                    detail: "Preparing download...".to_string(),
+                });
+                (next, later_act)
+            };
+
+            if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
+                *guard = Some(Arc::clone(&job.cancel));
+            }
+            let s_start = s_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(s2) = s_start.upgrade() {
+                    let mut cfg = config::AppConfig::load();
+                    sync_local_ui_state(&s2, &mut cfg, None, false);
+                }
+            });
+
+            let Some(m_spec) = router::local_catalog::find_model(&job.model_id) else {
+                continue;
+            };
+            let Some(p_spec) = router::local_catalog::find_precision(m_spec, job.precision) else {
+                continue;
+            };
+
+            let setup_started = Instant::now();
+            telemetry::record_event(
+                "local_setup_started",
+                serde_json::json!({
+                    "model": m_spec.id,
+                    "precision": job.precision.id(),
+                    "backend": job.backend.short_label(),
+                    "download_bytes": job.download_bytes,
+                    "activate": job.activate_when_done,
+                }),
+            );
+
+            let local_engine = SHARED_TRANSCRIBER
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .and_then(|tr| tr.lock().ok().map(|t| t.local_engine().clone()))
+                .unwrap_or_else(router::local_engine::LocalSttEngine::new);
+
+            let s_prog = s_weak.clone();
+            let job_id_prog = job.job_id;
+            let cb: router::local_downloader::SetupProgressCallback = Arc::new(move |prog| {
+                let pct_f = (prog.percent.min(100) as f32) / 100.0;
+                let pct_lbl = format!("{}%", prog.percent.min(100));
+                let detail = format_download_detail(&prog);
+                if let Ok(mut q) = download_queue().lock() {
+                    if let Some(ref mut a) = q.active {
+                        if a.job.job_id == job_id_prog {
+                            a.progress_pct = pct_f;
+                            a.progress_label = pct_lbl.clone();
+                            a.detail = detail.clone();
+                        }
+                    }
+                }
+                let s_ui = s_prog.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(s2) = s_ui.upgrade() {
+                        sync_local_download_queue_ui(&s2);
+                    }
+                });
+            });
+
+            let do_warmup = job.activate_when_done && !has_later_activate;
+            let result: Result<(router::local_catalog::ExecutionBackend, bool), String> = (|| {
+                let rt = router::shared_runtime()?;
+                let installed_backend = rt.block_on(
+                    router::local_downloader::download_runtime_and_model(
+                        m_spec,
+                        p_spec,
+                        job.backend,
+                        Arc::clone(&job.cancel),
+                        Arc::clone(&cb),
+                    ),
+                )?;
+                if do_warmup {
+                    let active_backend = local_engine.warmup_and_load(
+                        m_spec.id,
+                        job.precision,
+                        installed_backend,
+                        Some(cb),
+                    )?;
+                    Ok((active_backend, true))
+                } else {
+                    Ok((installed_backend, false))
+                }
+            })();
+
+            let elapsed_ms = setup_started.elapsed().as_millis() as u64;
+            let warmup_steps = if do_warmup {
+                local_engine.take_last_warmup_steps()
+            } else {
+                Vec::new()
+            };
+
+            let (ok, status_label, detail, activate_backend, needs_restart) = match &result {
+                Ok((active_backend, warmed)) => {
+                    telemetry::record_event(
+                        "local_setup_finished",
+                        serde_json::json!({
+                            "model": m_spec.id,
+                            "precision": job.precision.id(),
+                            "backend": active_backend.short_label(),
+                            "duration_ms": elapsed_ms,
+                            "warmed": warmed,
+                            "ok": true,
+                            "warmup_steps": warmup_steps,
+                        }),
+                    );
+                    if *warmed {
+                        (
+                            true,
+                            "Active".to_string(),
+                            format!("Downloaded, warmed up & active on {}.", active_backend.short_label()),
+                            Some(*active_backend),
+                            false,
+                        )
+                    } else {
+                        (
+                            true,
+                            "Downloaded".to_string(),
+                            format!("Ready on disk ({}).", active_backend.short_label()),
+                            None,
+                            false,
+                        )
+                    }
+                }
+                Err(e) => {
+                    let restart = e.contains("Restart Sotto once");
+                    telemetry::record_event(
+                        "local_setup_finished",
+                        serde_json::json!({
+                            "model": m_spec.id,
+                            "precision": job.precision.id(),
+                            "backend": job.backend.short_label(),
+                            "duration_ms": elapsed_ms,
+                            "ok": false,
+                            "error": e,
+                            "warmup_steps": warmup_steps,
+                        }),
+                    );
+                    if restart {
+                        (
+                            true,
+                            "Restart to use".to_string(),
+                            e.clone(),
+                            None,
+                            true,
+                        )
+                    } else if e.to_ascii_lowercase().contains("cancel") {
+                        (
+                            false,
+                            "Cancelled".to_string(),
+                            "Partial file kept for resume.".to_string(),
+                            None,
+                            false,
+                        )
+                    } else {
+                        (false, "Failed".to_string(), e.clone(), None, false)
+                    }
+                }
+            };
+
+            if activate_backend.is_some() || needs_restart {
+                let mid = m_spec.id.to_string();
+                let cid = m_spec.company.id().to_string();
+                let pid = job.precision.id().to_string();
+                let _ = config::AppConfig::update_locked(|cfg| {
+                    cfg.active_provider = router::PROVIDER_LOCAL.to_string();
+                    cfg.local_company = cid;
+                    cfg.local_model_id = mid;
+                    cfg.local_precision = pid;
+                });
+                if let Some(ab) = activate_backend {
+                    if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+                        if let Some(ref tr) = *shared {
+                            if let Ok(mut t) = tr.lock() {
+                                t.set_active_provider(router::PROVIDER_LOCAL);
+                                t.set_local_selection(m_spec.id.to_string(), job.precision, ab);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(mut q) = download_queue().lock() {
+                q.active = None;
+                q.finished.push(FinishedDownloadEntry {
+                    job_id: job.job_id,
+                    model_id: job.model_id.clone(),
+                    model_name: job.model_name.clone(),
+                    precision_label: job.precision.label().to_string(),
+                    backend_label: job.backend.short_label().to_string(),
+                    ok,
+                    status_label: status_label.clone(),
+                    detail: detail.clone(),
+                });
+                if q.finished.len() > 4 {
+                    let drop_n = q.finished.len() - 4;
+                    q.finished.drain(0..drop_n);
+                }
+            }
+
+            let s_done = s_weak.clone();
+            let msg_ok = ok;
+            let status_msg = if ok && activate_backend.is_some() {
+                format!(
+                    "✓ {} ({}) downloaded, warmed up & active!",
+                    job.model_name,
+                    job.precision.label()
+                )
+            } else if needs_restart {
+                format!("✓ Downloaded! {}", detail)
+            } else if ok {
+                format!("✓ {} ({}) downloaded & ready.", job.model_name, job.precision.label())
+            } else {
+                format!("✗ {}: {}", job.model_name, detail)
+            };
+            let switched_local = activate_backend.is_some();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(s2) = s_done.upgrade() {
+                    if switched_local {
+                        s2.set_provider_id(router::PROVIDER_LOCAL.into());
+                        s2.set_model_supports_multilingual(true);
+                        if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+                            if let Some(ref tr) = *shared {
+                                if let Ok(t) = tr.lock() {
+                                    s2.set_provider_chip_text(t.chip_text().into());
+                                }
+                            }
+                        }
+                    }
+                    let mut cfg = config::AppConfig::load();
+                    sync_local_ui_state(&s2, &mut cfg, None, false);
+                    s2.set_provider_status(status_msg.into());
+                    s2.set_provider_status_ok(msg_ok);
+                    wake_scroll_driver();
+                }
+            });
+        }
+
+        if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
+            *guard = None;
+        }
+        LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
+        let s_end = s_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(s2) = s_end.upgrade() {
+                sync_local_download_queue_ui(&s2);
+            }
+        });
+    });
+}
+
 /// Pushes provider selection, keys, cached model lists and chip text into Studio.
 /// No-op when Studio is closed; called on Studio open, tab switch and after saves.
 fn sync_provider_ui(
@@ -1722,8 +2418,21 @@ fn sync_provider_ui(
 ) {
     let (groq_key, _) = provider_credentials(db, router::PROVIDER_GROQ);
     let (gemini_key, _) = provider_credentials(db, router::PROVIDER_GEMINI);
-    let groq_models = db.cached_model_list(router::PROVIDER_GROQ, router::FALLBACK_GROQ_MODELS);
-    let gemini_models = db.cached_model_list(router::PROVIDER_GEMINI, router::FALLBACK_GEMINI_MODELS);
+    let mut groq_models = db.cached_model_list(router::PROVIDER_GROQ, router::FALLBACK_GROQ_MODELS);
+    router::groq::sort_groq_models_by_accuracy(&mut groq_models);
+    let mut gemini_models =
+        db.cached_model_list(router::PROVIDER_GEMINI, router::FALLBACK_GEMINI_MODELS);
+    gemini_models.retain(|id| {
+        let lower = id.to_ascii_lowercase();
+        !lower.contains("gemini-2.0") && !lower.contains("gemini-4-argon")
+    });
+    if gemini_models.is_empty() {
+        gemini_models = router::FALLBACK_GEMINI_MODELS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    }
+    router::gemini::sort_gemini_models_by_accuracy(&mut gemini_models);
     let snapshot = transcriber.lock().map(|t| {
         let active = t.active_provider().to_string();
         let gm = t.provider_model(router::PROVIDER_GROQ).to_string();
@@ -2178,25 +2887,32 @@ fn sync_local_ui_state(
     use router::hardware::detect_hardware_profile;
     use router::language::language_display_name;
     use router::local_catalog::{
-        coerce_model_and_precision_for_company, find_model, find_precision,
-        ranked_models_for_language_and_hardware, resolve_precision_for_hardware, LocalCompany,
-        PrecisionTier,
+        coerce_model_and_precision_with_filter, find_model, find_precision,
+        ranked_all_models_for_language_and_hardware, ranked_models_for_language_and_hardware,
+        resolve_precision_for_hardware, LocalCompany, PrecisionTier,
     };
     use router::local_downloader::is_model_and_runtime_ready;
 
     let hw = detect_hardware_profile();
-    let company = LocalCompany::from_id(&cfg.local_company);
+    let company_filter = match cfg.local_company.trim().to_ascii_lowercase().as_str() {
+        "all" => "all",
+        "cohere" => "cohere",
+        _ => "nvidia",
+    };
     let lang = cfg.transcription_language.clone();
     let lang_label = language_display_name(&lang).to_ascii_uppercase();
 
-    s.set_local_company(company.id().into());
+    s.set_local_company(company_filter.into());
     s.set_local_hardware_summary(hw.capability_summary.clone().into());
-    s.set_local_section_title(
-        format!("{} MODELS · {}", company.display_name().to_ascii_uppercase(), lang_label).into(),
-    );
+    let section_prefix = match company_filter {
+        "all" => "ALL LOCAL MODELS",
+        "cohere" => "COHERE MODELS",
+        _ => "NVIDIA MODELS",
+    };
+    s.set_local_section_title(format!("{} · {}", section_prefix, lang_label).into());
 
-    let coerced = coerce_model_and_precision_for_company(
-        company,
+    let coerced = coerce_model_and_precision_with_filter(
+        company_filter,
         &cfg.local_model_id,
         &cfg.local_precision,
         &lang,
@@ -2225,7 +2941,11 @@ fn sync_local_ui_state(
     s.set_local_selected_model_id(sel_model_id.clone().into());
     s.set_local_selected_precision(sel_prec.id().into());
 
-    let ranked = ranked_models_for_language_and_hardware(company, &lang, hw);
+    let ranked = match company_filter {
+        "all" => ranked_all_models_for_language_and_hardware(&lang, hw),
+        "cohere" => ranked_models_for_language_and_hardware(LocalCompany::Cohere, &lang, hw),
+        _ => ranked_models_for_language_and_hardware(LocalCompany::Nvidia, &lang, hw),
+    };
     let mut items: Vec<LocalModelItem> = Vec::with_capacity(ranked.len());
     let mut sel_backend = hw.preferred_backend;
     let mut sel_download_mb = 0u64;
@@ -2316,9 +3036,11 @@ fn sync_local_ui_state(
         s.set_local_models(ModelRc::from(Rc::new(VecModel::from(items))));
     }
 
-    if !LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
-        s.set_local_downloading(false);
-    }
+    sync_local_installed_ui(s, &cfg.active_provider, &sel_model_id, sel_prec.id(), hw);
+    sync_local_download_queue_ui(s);
+
+    let sel_queue_state = is_variant_in_queue(&sel_model_id, sel_prec);
+    s.set_local_selected_queued(sel_queue_state.is_some());
 
     let tr_handle = transcriber.cloned().or_else(|| {
         SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone())
@@ -2342,28 +3064,45 @@ fn sync_local_ui_state(
             }
         }
 
-        if sel_ready {
+        if let Some(is_active) = sel_queue_state {
+            s.set_local_selected_ready(false);
+            s.set_local_action_label(if is_active { "Downloading..." } else { "Queued" }.into());
+            s.set_local_engine_badge("".into());
+        } else if sel_ready {
             s.set_local_selected_ready(true);
-            s.set_local_action_label("Warm Up".into());
+            s.set_local_action_label("Use & Warm Up".into());
             s.set_local_engine_badge(
                 format!("✓ Ready · {}", sel_backend.short_label()).into(),
             );
         } else {
             s.set_local_selected_ready(false);
+            let dl_bytes = storage_est
+                .map(|e| {
+                    if e.remaining_download_bytes > 0 {
+                        e.remaining_download_bytes
+                    } else {
+                        sel_download_mb.saturating_mul(1_048_576)
+                    }
+                })
+                .unwrap_or_else(|| sel_download_mb.saturating_mul(1_048_576));
+            let verb = if LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+                "Queue & Use"
+            } else {
+                "Download & Use"
+            };
             let action_label = if let Some(est) = storage_est {
-                let dl_bytes = if est.remaining_download_bytes > 0 {
-                    est.remaining_download_bytes
-                } else {
-                    sel_download_mb.saturating_mul(1_048_576)
-                };
                 format!(
-                    "Download & Warm Up · {} ({} disk)",
+                    "{} · {} ({} disk)",
+                    verb,
                     router::local_downloader::format_bytes_human(dl_bytes),
                     router::local_downloader::format_bytes_human(est.total_disk_footprint_bytes)
                 )
             } else {
-                let total_label = router::local_catalog::format_compact_mb(sel_download_mb);
-                format!("Download & Warm Up · {}", total_label)
+                format!(
+                    "{} · {}",
+                    verb,
+                    router::local_catalog::format_compact_mb(sel_download_mb)
+                )
             };
             s.set_local_action_label(action_label.into());
             s.set_local_engine_badge("".into());
@@ -5082,9 +5821,6 @@ fn wire_studio_window(
     let s_weak_lv = s_weak.clone();
     let engine_state_lv = Arc::clone(engine_state);
     studio.on_select_local_variant(move |model_id, precision_id| {
-        if LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
-            return;
-        }
         if let Some(s) = s_weak_lv.upgrade() {
             let mut cfg = match config::AppConfig::update_locked(|cfg| {
                 cfg.local_model_id = model_id.as_str().to_string();
@@ -5095,8 +5831,10 @@ fn wire_studio_window(
                 Err(_) => config::AppConfig::load(),
             };
             sync_local_ui_state(&s, &mut cfg, None, true);
-            if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
-                spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lv), "variant_selected");
+            if !LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+                if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
+                    spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lv), "variant_selected");
+                }
             }
             telemetry::record_event(
                 "local_variant_selected",
@@ -5112,10 +5850,45 @@ fn wire_studio_window(
 
     studio.on_cancel_local_setup(move || {
         telemetry::record_event("local_setup_cancelled", serde_json::json!({}));
+        if let Ok(q) = download_queue().lock() {
+            if let Some(ref a) = q.active {
+                a.job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
         if let Ok(guard) = LOCAL_SETUP_CANCEL.lock() {
             if let Some(ref flag) = *guard {
                 flag.store(true, Ordering::Relaxed);
             }
+        }
+    });
+
+    let s_weak_qrm = s_weak.clone();
+    studio.on_cancel_local_queue_item(move |job_id| {
+        let target_id = job_id as u64;
+        if let Ok(mut q) = download_queue().lock() {
+            if q.active.as_ref().is_some_and(|a| a.job.job_id == target_id) {
+                if let Some(ref a) = q.active {
+                    a.job.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                q.pending.retain(|p| p.job_id != target_id);
+            }
+        }
+        if let Some(s) = s_weak_qrm.upgrade() {
+            let mut cfg = config::AppConfig::load();
+            sync_local_ui_state(&s, &mut cfg, None, false);
+            wake_scroll_driver();
+        }
+    });
+
+    let s_weak_qclr = s_weak.clone();
+    studio.on_clear_local_finished(move || {
+        if let Ok(mut q) = download_queue().lock() {
+            q.finished.clear();
+        }
+        if let Some(s) = s_weak_qclr.upgrade() {
+            sync_local_download_queue_ui(&s);
+            wake_scroll_driver();
         }
     });
 
@@ -5124,246 +5897,59 @@ fn wire_studio_window(
         if let Some(s) = s_weak_ldel.upgrade() {
             let model_id = s.get_local_selected_model_id().as_str().to_string();
             let prec_id = s.get_local_selected_precision().as_str().to_string();
-            if let Some(prec) = router::local_catalog::PrecisionTier::from_id(&prec_id) {
-                if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
-                    if let Some(ref tr) = *shared {
-                        if let Ok(t) = tr.lock() {
-                            if t.local_engine().loaded_summary().map(|(m, p, _)| m == model_id && p == prec).unwrap_or(false) {
-                                t.local_engine().unload_now();
-                            }
-                        }
-                    }
-                }
-                match router::local_downloader::delete_model_weights(&model_id, prec) {
-                    Ok(()) => {
-                        telemetry::record_event(
-                            "local_model_deleted",
-                            serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": true }),
-                        );
-                        let mut cfg = config::AppConfig::load();
-                        sync_local_ui_state(&s, &mut cfg, None, false);
-                        s.set_provider_status(
-                            format!("Deleted {} ({}) weights from disk.", model_id, prec.label()).into(),
-                        );
-                        s.set_provider_status_ok(true);
-                    }
-                    Err(e) => {
-                        telemetry::record_event(
-                            "local_model_deleted",
-                            serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": false, "error": e }),
-                        );
-                        s.set_provider_status(format!("Failed deleting weights: {}", e).into());
-                        s.set_provider_status_ok(false);
-                    }
-                }
-            }
+            delete_local_variant_impl(&s, &model_id, &prec_id);
             wake_scroll_driver();
         }
     });
 
+    let s_weak_ldelv = s_weak.clone();
+    studio.on_delete_local_variant(move |model_id, prec_id| {
+        if let Some(s) = s_weak_ldelv.upgrade() {
+            delete_local_variant_impl(&s, model_id.as_str(), prec_id.as_str());
+            wake_scroll_driver();
+        }
+    });
+
+    let s_weak_use = s_weak.clone();
+    studio.on_use_local_installed(move |model_id, prec_id| {
+        if let Some(s) = s_weak_use.upgrade() {
+            let Some(m_spec) = router::local_catalog::find_model(model_id.as_str()) else {
+                return;
+            };
+            let Some(prec) = router::local_catalog::PrecisionTier::from_id(prec_id.as_str()) else {
+                return;
+            };
+            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                cfg.active_provider = router::PROVIDER_LOCAL.to_string();
+                cfg.local_company = m_spec.company.id().to_string();
+                cfg.local_model_id = m_spec.id.to_string();
+                cfg.local_precision = prec.id().to_string();
+                cfg.clone()
+            }) {
+                Ok(c) => c,
+                Err(_) => config::AppConfig::load(),
+            };
+            s.set_provider_id(router::PROVIDER_LOCAL.into());
+            s.set_model_supports_multilingual(true);
+            sync_local_ui_state(&s, &mut cfg, None, false);
+            enqueue_local_download_job(s_weak_use.clone(), m_spec.id, prec.id(), true);
+            wake_scroll_driver();
+        }
+    });
+
+    let s_weak_enq = s_weak.clone();
+    studio.on_enqueue_local_download(move |model_id, prec_id, activate| {
+        enqueue_local_download_job(s_weak_enq.clone(), model_id.as_str(), prec_id.as_str(), activate);
+    });
+
     let s_weak_ls = s_weak.clone();
     studio.on_start_local_setup(move || {
-        if LOCAL_SETUP_RUNNING
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
         let Some(s) = s_weak_ls.upgrade() else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
             return;
         };
         let model_id = s.get_local_selected_model_id().as_str().to_string();
         let prec_id = s.get_local_selected_precision().as_str().to_string();
-        let Some(model_spec) = router::local_catalog::find_model(&model_id) else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        };
-        let Some(prec) = router::local_catalog::PrecisionTier::from_id(&prec_id) else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        };
-        let Some(prec_spec) = router::local_catalog::find_precision(model_spec, prec) else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        };
-        let hw = router::hardware::detect_hardware_profile();
-        let Some(resolved) = router::local_catalog::resolve_precision_for_hardware(prec_spec, hw) else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        };
-
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
-            *guard = Some(Arc::clone(&cancel_flag));
-        }
-
-        s.set_local_downloading(true);
-        s.set_local_progress_pct(0.0);
-        s.set_local_progress_pct_label("0%".into());
-        s.set_local_progress_text("Preparing runtime & model download...".into());
-        s.set_provider_status("".into());
-        wake_scroll_driver();
-
-        let local_engine = SHARED_TRANSCRIBER
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .and_then(|tr| tr.lock().ok().map(|t| t.local_engine().clone()))
-            .unwrap_or_else(router::local_engine::LocalSttEngine::new);
-
-        let s_bg = s_weak_ls.clone();
-        let target_backend = resolved.backend;
-        let setup_started = Instant::now();
-        telemetry::record_event(
-            "local_setup_started",
-            serde_json::json!({
-                "model": model_spec.id,
-                "precision": prec.id(),
-                "backend": target_backend.short_label(),
-                "download_mb": resolved.download_mb,
-            }),
-        );
-
-        std::thread::spawn(move || {
-            let s_prog = s_bg.clone();
-            let cb: router::local_downloader::SetupProgressCallback = Arc::new(move |prog| {
-                let s_ui = s_prog.clone();
-                let pct_f = (prog.percent.min(100) as f32) / 100.0;
-                let pct_lbl = format!("{}%", prog.percent.min(100));
-                let stage = prog.stage;
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(s2) = s_ui.upgrade() {
-                        s2.set_local_progress_pct(pct_f);
-                        s2.set_local_progress_pct_label(pct_lbl.into());
-                        s2.set_local_progress_text(stage.into());
-                    }
-                });
-            });
-
-            let result: Result<router::local_catalog::ExecutionBackend, String> = (|| {
-                let rt = router::shared_runtime()?;
-                let installed_backend = rt.block_on(router::local_downloader::download_runtime_and_model(
-                    model_spec,
-                    prec_spec,
-                    target_backend,
-                    Arc::clone(&cancel_flag),
-                    Arc::clone(&cb),
-                ))?;
-                local_engine.warmup_and_load(
-                    model_spec.id,
-                    prec,
-                    installed_backend,
-                    Some(cb),
-                )
-            })();
-
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
-                *guard = None;
-            }
-
-            let elapsed_ms = setup_started.elapsed().as_millis() as u64;
-            let warmup_steps = local_engine.take_last_warmup_steps();
-            match &result {
-                Ok(active_backend) => {
-                    telemetry::record_event(
-                        "local_setup_finished",
-                        serde_json::json!({
-                            "model": model_spec.id,
-                            "precision": prec.id(),
-                            "backend": active_backend.short_label(),
-                            "duration_ms": elapsed_ms,
-                            "ok": true,
-                            "warmup_steps": warmup_steps,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    telemetry::record_event(
-                        "local_setup_finished",
-                        serde_json::json!({
-                            "model": model_spec.id,
-                            "precision": prec.id(),
-                            "backend": target_backend.short_label(),
-                            "duration_ms": elapsed_ms,
-                            "ok": false,
-                            "error": e,
-                            "warmup_steps": warmup_steps,
-                        }),
-                    );
-                }
-            }
-
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(s2) = s_bg.upgrade() {
-                    s2.set_local_downloading(false);
-                    match result {
-                        Ok(active_backend) => {
-                            let mut cfg = match config::AppConfig::update_locked(|cfg| {
-                                cfg.active_provider = router::PROVIDER_LOCAL.to_string();
-                                cfg.local_company = model_spec.company.id().to_string();
-                                cfg.local_model_id = model_spec.id.to_string();
-                                cfg.local_precision = prec.id().to_string();
-                                cfg.clone()
-                            }) {
-                                Ok(c) => c,
-                                Err(_) => config::AppConfig::load(),
-                            };
-
-                            if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
-                                if let Some(ref tr) = *shared {
-                                    if let Ok(mut t) = tr.lock() {
-                                        t.set_active_provider(router::PROVIDER_LOCAL);
-                                        t.set_local_selection(model_spec.id.to_string(), prec, active_backend);
-                                        s2.set_provider_chip_text(t.chip_text().into());
-                                    }
-                                }
-                            }
-                            s2.set_provider_id(router::PROVIDER_LOCAL.into());
-                            s2.set_model_supports_multilingual(true);
-                            sync_local_ui_state(&s2, &mut cfg, None, false);
-                            s2.set_provider_status(
-                                format!(
-                                    "✓ {} ({} · {}) downloaded, warmed up & active!",
-                                    model_spec.display_name,
-                                    prec.label(),
-                                    active_backend.short_label()
-                                )
-                                .into(),
-                            );
-                            s2.set_provider_status_ok(true);
-                        }
-                        Err(e) => {
-                            let needs_restart = e.contains("Restart Sotto once");
-                            let mut cfg = if needs_restart {
-                                match config::AppConfig::update_locked(|cfg| {
-                                    cfg.active_provider = router::PROVIDER_LOCAL.to_string();
-                                    cfg.local_company = model_spec.company.id().to_string();
-                                    cfg.local_model_id = model_spec.id.to_string();
-                                    cfg.local_precision = prec.id().to_string();
-                                    cfg.clone()
-                                }) {
-                                    Ok(c) => c,
-                                    Err(_) => config::AppConfig::load(),
-                                }
-                            } else {
-                                config::AppConfig::load()
-                            };
-                            sync_local_ui_state(&s2, &mut cfg, None, false);
-                            if needs_restart {
-                                s2.set_provider_status(format!("✓ Downloaded! {}", e).into());
-                                s2.set_provider_status_ok(true);
-                            } else {
-                                s2.set_provider_status(format!("✗ Local setup error: {}", e).into());
-                                s2.set_provider_status_ok(false);
-                            }
-                        }
-                    }
-                    wake_scroll_driver();
-                }
-            });
-        });
+        enqueue_local_download_job(s_weak_ls.clone(), &model_id, &prec_id, true);
     });
 
     let s_weak_pp_toggle = s_weak.clone();
@@ -8926,8 +9512,8 @@ fn load_or_create_ipc_token() -> String {
     )));
     if let Ok(mut t) = transcriber.lock() {
         let hw = router::hardware::detect_hardware_profile();
-        if let Some((lmodel, lprec)) = router::local_catalog::coerce_model_and_precision_for_company(
-            router::local_catalog::LocalCompany::from_id(&app_cfg.local_company),
+        if let Some((lmodel, lprec)) = router::local_catalog::coerce_model_and_precision_with_filter(
+            &app_cfg.local_company,
             &app_cfg.local_model_id,
             &app_cfg.local_precision,
             &app_cfg.transcription_language,

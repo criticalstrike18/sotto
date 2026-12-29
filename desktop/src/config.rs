@@ -49,7 +49,7 @@ fn default_llm_provider() -> String {
 }
 
 fn default_llm_model() -> String {
-    "qwen/qwen3.8-27b".to_string()
+    "openai/gpt-oss-120b".to_string()
 }
 
 /// How the recorder obtains microphone audio.

@@ -56,6 +56,33 @@ export struct LocalModelItem {
     q4-selected: bool,
 }
 
+export struct LocalDownloadQueueItem {
+    job-id: int,
+    model-id: string,
+    display-name: string,
+    precision-label: string,
+    backend-label: string,
+    status-label: string,
+    detail: string,
+    progress-pct: float,
+    progress-label: string,
+    is-active: bool,
+    is-queued: bool,
+    is-error: bool,
+    is-done: bool,
+}
+
+export struct InstalledLocalModelItem {
+    model-id: string,
+    display-name: string,
+    precision-id: string,
+    precision-label: string,
+    backend-label: string,
+    size-label: string,
+    is-active: bool,
+    has-trt-cache: bool,
+}
+
 export struct DictionaryEntryItem {
     from: string,
     to: string,

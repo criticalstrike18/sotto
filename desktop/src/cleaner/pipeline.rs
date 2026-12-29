@@ -27,7 +27,7 @@ fn default_llm_provider() -> String {
 }
 
 fn default_llm_model() -> String {
-    "qwen/qwen3.8-27b".to_string()
+    "openai/gpt-oss-120b".to_string()
 }
 
 /// Options configuring the Post-Processing Pipeline
@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(opts.mode, PostProcessMode::LocalFast);
         assert!(!opts.llm_enabled);
         assert_eq!(opts.llm_provider, "groq");
-        assert_eq!(opts.llm_model, "qwen/qwen3.8-27b");
+        assert_eq!(opts.llm_model, "openai/gpt-oss-120b");
     }
 
     #[test]

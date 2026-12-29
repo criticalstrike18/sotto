@@ -25,6 +25,96 @@ pub struct LocalSetupProgress {
     pub stage: String,
     pub bytes_downloaded: u64,
     pub bytes_total: u64,
+    pub bytes_per_sec: f64,
+    pub eta_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledLocalVariant {
+    pub model_id: String,
+    pub display_name: String,
+    pub precision: PrecisionTier,
+    pub backend: ExecutionBackend,
+    pub size_bytes: u64,
+    pub has_trt_cache: bool,
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+pub fn installed_runtime_bytes(backend: ExecutionBackend) -> u64 {
+    if !is_runtime_ready(backend) {
+        return 0;
+    }
+    dir_size_bytes(&runtime_dir(backend))
+}
+
+pub fn list_installed_models(hw: &crate::router::local_catalog::HardwareProfile) -> Vec<InstalledLocalVariant> {
+    let mut out = Vec::new();
+    for model in crate::router::local_catalog::LOCAL_MODEL_CATALOG {
+        for prec_spec in model.precisions {
+            if !is_model_downloaded(model, prec_spec.precision) {
+                continue;
+            }
+            let backend = crate::router::local_catalog::resolve_precision_for_hardware(prec_spec, hw)
+                .map(|r| r.backend)
+                .unwrap_or(ExecutionBackend::Cpu);
+            let mdir = model_dir(model.id, prec_spec.precision);
+            let cache_dir = tensorrt_cache_dir(model.id, prec_spec.precision);
+            let cache_bytes = if cache_dir.exists() {
+                dir_size_bytes(&cache_dir)
+            } else {
+                0
+            };
+            out.push(InstalledLocalVariant {
+                model_id: model.id.to_string(),
+                display_name: model.display_name.to_string(),
+                precision: prec_spec.precision,
+                backend,
+                size_bytes: dir_size_bytes(&mdir).saturating_add(cache_bytes),
+                has_trt_cache: cache_bytes > 0,
+            });
+        }
+    }
+    out
+}
+
+pub fn format_speed_bps(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        return String::new();
+    }
+    if bps >= 1_048_576.0 {
+        format!("{:.1} MB/s", bps / 1_048_576.0)
+    } else if bps >= 1024.0 {
+        format!("{:.0} KB/s", bps / 1024.0)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
+pub fn format_eta_compact(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}s", secs)
+    }
 }
 
 pub type SetupProgressCallback = Arc<dyn Fn(LocalSetupProgress) + Send + Sync>;
@@ -371,6 +461,16 @@ pub fn delete_model_weights(model_id: &str, precision: PrecisionTier) -> Result<
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("Failed to remove {:?}: {}", dir, e))?;
     }
+    // Remove empty parent `models/<model_id>` directory when last precision is deleted.
+    if let Some(parent) = dir.parent() {
+        if parent.exists()
+            && fs::read_dir(parent)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(parent);
+        }
+    }
     let cache = tensorrt_cache_dir(model_id, precision);
     if cache.exists() {
         let _ = fs::remove_dir_all(&cache);
@@ -692,6 +792,8 @@ pub async fn download_runtime_and_model(
             stage: "Weights verified. Initializing inference engine...".to_string(),
             bytes_downloaded: 0,
             bytes_total: 0,
+            bytes_per_sec: 0.0,
+            eta_seconds: None,
         });
         return Ok(target_backend);
     }
@@ -771,6 +873,8 @@ pub async fn download_runtime_and_model(
                 stage: format!("Extracting {} libraries...", target_backend.short_label()),
                 bytes_downloaded: downloaded_so_far,
                 bytes_total: total_bytes,
+                bytes_per_sec: 0.0,
+                eta_seconds: None,
             });
 
             extract_wheel_libraries(&whl_path, &rt_dir)?;
@@ -866,6 +970,8 @@ pub async fn download_runtime_and_model(
         stage: "Download verified. Configuring engine & running warmup...".to_string(),
         bytes_downloaded: total_bytes,
         bytes_total: total_bytes,
+        bytes_per_sec: 0.0,
+        eta_seconds: None,
     });
 
     Ok(target_backend)
@@ -983,6 +1089,8 @@ async fn download_file_verified(
                             stage: stage.to_string(),
                             bytes_downloaded: done,
                             bytes_total: total_bytes,
+                            bytes_per_sec: 0.0,
+                            eta_seconds: None,
                         });
                         return Ok(());
                     }
@@ -1087,6 +1195,8 @@ async fn download_file_verified(
                 stage: format!("{} (Resuming)", stage),
                 bytes_downloaded: current_done,
                 bytes_total: total_bytes,
+                bytes_per_sec: 0.0,
+                eta_seconds: None,
             });
             (f, h, resume_from)
         } else {
@@ -1096,6 +1206,9 @@ async fn download_file_verified(
         };
 
         let mut last_report = Instant::now();
+        let mut speed_window_start = Instant::now();
+        let mut speed_window_bytes: u64 = 0;
+        let mut smoothed_bps: f64 = 0.0;
         let mut resp = resp;
         let mut stream_err: Option<String> = None;
 
@@ -1111,15 +1224,35 @@ async fn download_file_verified(
                     if expected_sha256.is_some() {
                         hasher.update(&chunk);
                     }
-                    written = written.saturating_add(chunk.len() as u64);
+                    let chunk_len = chunk.len() as u64;
+                    written = written.saturating_add(chunk_len);
+                    speed_window_bytes = speed_window_bytes.saturating_add(chunk_len);
 
-                    if last_report.elapsed() >= Duration::from_millis(90) {
+                    if last_report.elapsed() >= Duration::from_millis(120) {
+                        let dt = speed_window_start.elapsed().as_secs_f64();
+                        if dt >= 0.25 {
+                            let inst_bps = (speed_window_bytes as f64) / dt;
+                            smoothed_bps = if smoothed_bps <= 0.0 {
+                                inst_bps
+                            } else {
+                                smoothed_bps * 0.65 + inst_bps * 0.35
+                            };
+                            speed_window_start = Instant::now();
+                            speed_window_bytes = 0;
+                        }
                         let current_done = base_done.saturating_add(written).min(total_bytes);
+                        let eta_seconds = if smoothed_bps > 1024.0 && total_bytes > current_done {
+                            Some(((total_bytes - current_done) as f64 / smoothed_bps).ceil() as u64)
+                        } else {
+                            None
+                        };
                         progress(LocalSetupProgress {
                             percent: scale_download_pct(current_done, total_bytes),
                             stage: stage.to_string(),
                             bytes_downloaded: current_done,
                             bytes_total: total_bytes,
+                            bytes_per_sec: smoothed_bps,
+                            eta_seconds,
                         });
                         last_report = Instant::now();
                     }
@@ -1168,6 +1301,8 @@ async fn download_file_verified(
             stage: stage.to_string(),
             bytes_downloaded: final_done,
             bytes_total: total_bytes,
+            bytes_per_sec: smoothed_bps,
+            eta_seconds: None,
         });
         return Ok(());
     }
@@ -1436,5 +1571,24 @@ mod tests {
         assert!(err.contains("cancelled"));
         assert!(part.is_file(), "cancel must preserve .part for HTTP Range resume");
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_speed_eta_and_dir_size_helpers() {
+        assert_eq!(format_speed_bps(0.0), "");
+        assert_eq!(format_speed_bps(512_000.0), "500 KB/s");
+        assert_eq!(format_speed_bps(18.4 * 1_048_576.0), "18.4 MB/s");
+        assert_eq!(format_eta_compact(45), "45s");
+        assert_eq!(format_eta_compact(72), "1m 12s");
+        assert_eq!(format_eta_compact(3720), "1h 2m");
+
+        let dir = std::env::temp_dir().join(format!("sotto_dirsz_{}", std::process::id()));
+        let sub = dir.join("onnx");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(dir.join("a.bin"), vec![0u8; 100]).unwrap();
+        fs::write(sub.join("b.bin"), vec![0u8; 250]).unwrap();
+        assert_eq!(dir_size_bytes(&dir), 350);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

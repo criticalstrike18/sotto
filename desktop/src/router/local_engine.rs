@@ -362,6 +362,8 @@ impl LocalSttEngine {
                     stage: msg.to_string(),
                     bytes_downloaded: 0,
                     bytes_total: 0,
+                    bytes_per_sec: 0.0,
+                    eta_seconds: None,
                 });
             }
         };

@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 static LAST_GROQ_NET_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 
-pub const DEFAULT_GROQ_MODEL: &str = "whisper-large-v3-turbo";
-pub const DEFAULT_GROQ_LLM_MODEL: &str = "qwen/qwen3.8-27b";
+pub const DEFAULT_GROQ_MODEL: &str = "whisper-large-v3";
+pub const DEFAULT_GROQ_LLM_MODEL: &str = "openai/gpt-oss-120b";
 pub const DEFAULT_PROMPT: &str = "Hello, this is clean speech dictation with proper capitalization, punctuation, and technical terms (e.g., API, HTTP, JSON, GitHub).";
 pub const GROQ_ENDPOINT: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 pub const GROQ_CHAT_ENDPOINT: &str = "https://api.groq.com/openai/v1/chat/completions";
@@ -637,7 +637,27 @@ pub(crate) fn build_whisper_prompt_with_context(
     }
 }
 
-/// Filters raw Groq models list down to Whisper speech transcription models.
+/// Accuracy-first rank (lower = higher accuracy) for Groq Whisper models.
+pub fn groq_model_accuracy_rank(id: &str) -> u32 {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower == "whisper-large-v3" {
+        0
+    } else if lower == "whisper-large-v3-turbo" {
+        1
+    } else {
+        5
+    }
+}
+
+pub fn sort_groq_models_by_accuracy(ids: &mut [String]) {
+    ids.sort_by(|a, b| {
+        groq_model_accuracy_rank(a)
+            .cmp(&groq_model_accuracy_rank(b))
+            .then_with(|| a.cmp(b))
+    });
+}
+
+/// Filters raw Groq models list down to Whisper speech transcription models, ranked by accuracy.
 pub fn filter_whisper_models(models: Vec<ModelItem>) -> Vec<String> {
     let mut whisper_models: Vec<String> = models
         .into_iter()
@@ -646,16 +666,13 @@ pub fn filter_whisper_models(models: Vec<ModelItem>) -> Vec<String> {
         .filter(|id| id.to_lowercase().contains("whisper"))
         .collect();
 
-    whisper_models.sort();
-
-    // Ensure preferred model is first if present
-    if let Some(pos) = whisper_models.iter().position(|m| m == DEFAULT_GROQ_MODEL) {
-        let preferred = whisper_models.remove(pos);
-        whisper_models.insert(0, preferred);
-    }
+    sort_groq_models_by_accuracy(&mut whisper_models);
 
     if whisper_models.is_empty() {
-        vec![DEFAULT_GROQ_MODEL.to_string(), "whisper-large-v3".to_string()]
+        vec![
+            "whisper-large-v3".to_string(),
+            "whisper-large-v3-turbo".to_string(),
+        ]
     } else {
         whisper_models
     }
@@ -702,5 +719,24 @@ mod tests {
 
         let other = build_rewrite_payload("llama-custom", "sys", "usr", 128);
         assert!(other.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn filter_whisper_models_ranks_highest_accuracy_first() {
+        let ranked = filter_whisper_models(vec![
+            ModelItem {
+                id: "whisper-large-v3-turbo".to_string(),
+                active: Some(true),
+            },
+            ModelItem {
+                id: "whisper-large-v3".to_string(),
+                active: Some(true),
+            },
+            ModelItem {
+                id: "openai/gpt-oss-120b".to_string(),
+                active: Some(true),
+            },
+        ]);
+        assert_eq!(ranked, vec!["whisper-large-v3", "whisper-large-v3-turbo"]);
     }
 }

@@ -112,7 +112,7 @@ fn test_router_single_key_groq_dispatch() {
         None,
     );
     assert_eq!(router.active_provider(), "groq");
-    assert_eq!(router.chip_text(), "Groq whisper-large-v3-turbo");
+    assert_eq!(router.chip_text(), "Groq whisper-large-v3");
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn test_router_single_key_gemini_dispatch() {
         None,
     );
     assert_eq!(router.active_provider(), "gemini");
-    assert_eq!(router.chip_text(), "Gemini gemini-3.5-transcribe");
+    assert_eq!(router.chip_text(), "Gemini gemini-transcribe-1");
 }
 
 #[test]
@@ -316,14 +316,14 @@ fn test_app_logic_controller_flows_end_to_end() {
     assert_eq!(opts.mode, PostProcessMode::SmartLLM);
 
     let switched = apply_post_process_provider(&mut cfg, &processor, "gemini");
-    assert_eq!(switched, "gemini-3.5-flash-lite");
-    apply_post_process_model(&mut cfg, &processor, "gemini-2.5-pro");
+    assert_eq!(switched, "gemini-helium");
+    apply_post_process_model(&mut cfg, &processor, "gemini-3.8-flash");
     apply_post_process_style(&mut cfg, &processor, 1);
-    assert_eq!(processor.get_options().llm_model, "gemini-2.5-pro");
+    assert_eq!(processor.get_options().llm_model, "gemini-3.8-flash");
     assert_eq!(processor.get_options().llm_style, 1);
 
     let back_to_groq = apply_post_process_provider(&mut cfg, &processor, "groq");
-    assert_eq!(back_to_groq, "qwen/qwen3.8-27b");
+    assert_eq!(back_to_groq, "openai/gpt-oss-120b");
 
     // 4. Trigger slot resets & formatted displays across all 4 slots.
     cfg.primary_trigger = TriggerBinding::ctrl_space();

@@ -21,7 +21,10 @@
 //
 // Backend: winit-software (offscreen pixels, CI-safe).
 
-use sotto_desktop::{app_icon, HistoryItem, LocalModelItem, StudioWindow};
+use sotto_desktop::{
+    app_icon, HistoryItem, InstalledLocalModelItem, LocalDownloadQueueItem, LocalModelItem,
+    StudioWindow,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 
@@ -342,6 +345,68 @@ fn test_golden_masters() {
             let (dw, dh, drgba) = snapshot_pixels(&studio);
             write_bmp(&preview_root.join("providers_local_progress.bmp"), dw, dh, &drgba);
 
+            studio.set_local_queue_items(ModelRc::from(Rc::new(VecModel::from(vec![
+                LocalDownloadQueueItem {
+                    job_id: 1,
+                    model_id: "cohere-transcribe-2.0-nano".into(),
+                    display_name: "Cohere Transcribe 2.0 Nano".into(),
+                    precision_label: "Q4F16".into(),
+                    backend_label: "CUDA GPU".into(),
+                    status_label: "Downloading".into(),
+                    detail: "184 MB / 357 MB · 16.2 MB/s · ~11s left".into(),
+                    progress_pct: 0.46,
+                    progress_label: "46%".into(),
+                    is_active: true,
+                    is_queued: false,
+                    is_error: false,
+                    is_done: false,
+                },
+                LocalDownloadQueueItem {
+                    job_id: 2,
+                    model_id: "canary-1b-v2".into(),
+                    display_name: "Canary 1B v2".into(),
+                    precision_label: "INT8".into(),
+                    backend_label: "TensorRT-RTX".into(),
+                    status_label: "#2 Queued".into(),
+                    detail: "981 MB to download".into(),
+                    progress_pct: 0.0,
+                    progress_label: "0%".into(),
+                    is_active: false,
+                    is_queued: true,
+                    is_error: false,
+                    is_done: false,
+                },
+            ]))));
+            studio.set_local_queue_summary("1 active · 1 queued".into());
+            studio.set_local_installed_models(ModelRc::from(Rc::new(VecModel::from(vec![
+                InstalledLocalModelItem {
+                    model_id: "cohere-transcribe-2.0".into(),
+                    display_name: "Cohere Transcribe 2.0".into(),
+                    precision_id: "q4f16".into(),
+                    precision_label: "Q4F16".into(),
+                    backend_label: "CUDA GPU".into(),
+                    size_label: "1.51 GB".into(),
+                    is_active: true,
+                    has_trt_cache: false,
+                },
+                InstalledLocalModelItem {
+                    model_id: "parakeet-tdt-0.6b-v2".into(),
+                    display_name: "Parakeet TDT 0.6B v2".into(),
+                    precision_id: "fp16".into(),
+                    precision_label: "FP16".into(),
+                    backend_label: "TensorRT-RTX".into(),
+                    size_label: "2.48 GB (incl. TRT cache)".into(),
+                    is_active: false,
+                    has_trt_cache: true,
+                },
+            ]))));
+            studio.set_local_storage_summary("5.83 GB total · 3.99 GB + TRT-RTX & CUDA".into());
+            studio.set_providers_viewport_y(-430.0);
+            let (mw, mh, mrgba) = snapshot_pixels(&studio);
+            write_bmp(&preview_root.join("providers_local_manager.bmp"), mw, mh, &mrgba);
+
+            studio.set_local_queue_items(ModelRc::default());
+            studio.set_local_installed_models(ModelRc::default());
             studio.set_local_downloading(false);
             studio.set_providers_viewport_y(0.0);
         }

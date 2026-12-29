@@ -11,8 +11,8 @@ use super::groq::TranscriptionResult;
 
 static LAST_GEMINI_NET_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-transcribe";
-pub const DEFAULT_GEMINI_LLM_MODEL: &str = "gemini-3.5-flash-lite";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-transcribe-1";
+pub const DEFAULT_GEMINI_LLM_MODEL: &str = "gemini-helium";
 pub const GEMINI_LIST_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
 fn generate_endpoint(model: &str) -> String {
@@ -619,9 +619,15 @@ fn thinking_config_for_model(model: &str) -> Option<ThinkingConfigReq> {
     if lower.contains("transcribe") || lower.contains("2.0") {
         return None;
     }
-    if lower.contains("gemini-3") {
+    if lower.contains("gemini-helium") || lower.contains("gemini-3") {
         return Some(ThinkingConfigReq {
             thinking_level: Some("MINIMAL"),
+            thinking_budget: None,
+        });
+    }
+    if lower.contains("gemini-4") {
+        return Some(ThinkingConfigReq {
+            thinking_level: Some("LOW"),
             thinking_budget: None,
         });
     }
@@ -632,6 +638,51 @@ fn thinking_config_for_model(model: &str) -> Option<ThinkingConfigReq> {
         });
     }
     None
+}
+
+/// Accuracy-first rank (lower = higher accuracy) for Gemini transcription & polish models.
+pub fn gemini_model_accuracy_rank(id: &str) -> u32 {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower == "gemini-transcribe-1" {
+        0
+    } else if lower == "gemini-3.5-transcribe" {
+        1
+    } else if lower.contains("transcribe") {
+        2
+    } else if lower.contains("gemini-4-carbon") {
+        10
+    } else if lower.contains("gemini-4-neon") {
+        11
+    } else if lower.contains("gemini-helium") {
+        12
+    } else if lower.contains("gemini-4-hydrogen") || lower.contains("gemini-4") {
+        13
+    } else if lower.contains("gemini-3.8-flash") {
+        20
+    } else if lower.contains("gemini-3.7-flash")
+        || lower.contains("gemini-3.6-flash")
+        || lower.contains("gemini-3.5-flash") && !lower.contains("lite")
+    {
+        21
+    } else if lower.contains("flash-lite") {
+        25
+    } else if lower.contains("gemini-3") {
+        30
+    } else if lower.contains("gemini-2.5-pro") {
+        40
+    } else if lower.contains("gemini-2.5") {
+        41
+    } else {
+        50
+    }
+}
+
+pub fn sort_gemini_models_by_accuracy(ids: &mut [String]) {
+    ids.sort_by(|a, b| {
+        gemini_model_accuracy_rank(a)
+            .cmp(&gemini_model_accuracy_rank(b))
+            .then_with(|| a.cmp(b))
+    });
 }
 
 fn build_gemini_transcribe_model_hint(
@@ -784,6 +835,8 @@ pub fn filter_transcription_models(models: Vec<GeminiModelInfo>) -> Vec<String> 
                 || lower.contains("tts")
                 || lower.contains("-live")
                 || lower.contains("realtime")
+                || lower.contains("gemini-2.0")
+                || lower.contains("gemini-4-argon")
             {
                 return None;
             }
@@ -791,20 +844,7 @@ pub fn filter_transcription_models(models: Vec<GeminiModelInfo>) -> Vec<String> 
         })
         .collect();
 
-    ids.sort_by(|a, b| {
-        let a_trans = a.to_lowercase().contains("transcribe");
-        let b_trans = b.to_lowercase().contains("transcribe");
-        match (a_trans, b_trans) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.cmp(b),
-        }
-    });
-
-    if let Some(pos) = ids.iter().position(|m| m == DEFAULT_GEMINI_MODEL) {
-        let preferred = ids.remove(pos);
-        ids.insert(0, preferred);
-    }
+    sort_gemini_models_by_accuracy(&mut ids);
 
     if ids.is_empty() {
         vec![DEFAULT_GEMINI_MODEL.to_string()]
@@ -926,6 +966,20 @@ mod tests {
             })
         );
         assert_eq!(
+            thinking_config_for_model("gemini-helium"),
+            Some(ThinkingConfigReq {
+                thinking_level: Some("MINIMAL"),
+                thinking_budget: None,
+            })
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-4-neon"),
+            Some(ThinkingConfigReq {
+                thinking_level: Some("LOW"),
+                thinking_budget: None,
+            })
+        );
+        assert_eq!(
             thinking_config_for_model("gemini-2.5-flash"),
             Some(ThinkingConfigReq {
                 thinking_level: None,
@@ -934,6 +988,35 @@ mod tests {
         );
         assert_eq!(thinking_config_for_model("gemini-2.0-flash"), None);
         assert_eq!(thinking_config_for_model("gemini-3.5-transcribe"), None);
+        assert_eq!(thinking_config_for_model("gemini-transcribe-1"), None);
+    }
+
+    #[test]
+    fn filter_gemini_models_ranks_by_accuracy_and_drops_deprecated() {
+        let mk = |name: &str| GeminiModelInfo {
+            name: Some(format!("models/{name}")),
+            supported_methods: Some(vec!["generateContent".to_string()]),
+        };
+        let ranked = filter_transcription_models(vec![
+            mk("gemini-2.0-flash"),
+            mk("gemini-4-argon"),
+            mk("gemini-3.5-flash-lite"),
+            mk("gemini-3.5-transcribe"),
+            mk("gemini-3.8-flash"),
+            mk("gemini-helium"),
+            mk("gemini-transcribe-1"),
+            mk("gemini-transcribe-live-1"),
+        ]);
+        assert_eq!(
+            ranked,
+            vec![
+                "gemini-transcribe-1",
+                "gemini-3.5-transcribe",
+                "gemini-helium",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+            ]
+        );
     }
 
     #[test]

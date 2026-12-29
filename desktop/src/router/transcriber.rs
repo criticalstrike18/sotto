@@ -20,8 +20,14 @@ pub const PROVIDER_GROQ: &str = "groq";
 pub const PROVIDER_GEMINI: &str = "gemini";
 pub const PROVIDER_LOCAL: &str = "local";
 
-pub const FALLBACK_GROQ_MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
-pub const FALLBACK_GEMINI_MODELS: &[&str] = &[DEFAULT_GEMINI_MODEL];
+pub const FALLBACK_GROQ_MODELS: &[&str] = &["whisper-large-v3", "whisper-large-v3-turbo"];
+pub const FALLBACK_GEMINI_MODELS: &[&str] = &[
+    DEFAULT_GEMINI_MODEL,
+    "gemini-3.5-transcribe",
+    "gemini-helium",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+];
 
 /// Local inference runs cleanly on <= 20s-26s pause-split WAV segments (~640-832 KB PCM16).
 /// Tighter chunks cap Conformer attention tensors (`O(T^2)`) & audio RAM far lower without hurting quality.
