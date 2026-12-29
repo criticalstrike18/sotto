@@ -1759,6 +1759,9 @@ fn local_models_equal(model: &ModelRc<LocalModelItem>, next: &[LocalModelItem]) 
                 && e.language_scope == n.language_scope
                 && e.param_summary == n.param_summary
                 && e.selected == n.selected
+                && e.is_active == n.is_active
+                && e.has_deletable_variant == n.has_deletable_variant
+                && e.delete_prec_id == n.delete_prec_id
                 && e.has_int8 == n.has_int8
                 && e.int8_badge == n.int8_badge
                 && e.int8_downloaded == n.int8_downloaded
@@ -2998,6 +3001,32 @@ fn sync_local_ui_state(
             }
         }
 
+        let selected_dl_prec = if is_model_selected {
+            match sel_prec {
+                PrecisionTier::Int8 => int8_dl.then_some(PrecisionTier::Int8.id()),
+                PrecisionTier::Fp16 => fp16_dl.then_some(PrecisionTier::Fp16.id()),
+                PrecisionTier::Fp32 => fp32_dl.then_some(PrecisionTier::Fp32.id()),
+                PrecisionTier::Q4f16 => q4f16_dl.then_some(PrecisionTier::Q4f16.id()),
+                PrecisionTier::Q4 => q4_dl.then_some(PrecisionTier::Q4.id()),
+            }
+        } else {
+            None
+        };
+        let first_dl_prec = [
+            (PrecisionTier::Q4f16, q4f16_dl),
+            (PrecisionTier::Fp16, fp16_dl),
+            (PrecisionTier::Int8, int8_dl),
+            (PrecisionTier::Q4, q4_dl),
+            (PrecisionTier::Fp32, fp32_dl),
+        ]
+        .into_iter()
+        .find_map(|(t, dl)| dl.then_some(t.id()));
+        let delete_prec_id = selected_dl_prec.or(first_dl_prec).unwrap_or("");
+        let has_deletable_variant = !delete_prec_id.is_empty();
+        let is_active = cfg.active_provider == "local"
+            && m.id == cfg.local_model_id
+            && selected_dl_prec.is_some();
+
         items.push(LocalModelItem {
             id: m.id.into(),
             display_name: m.display_name.into(),
@@ -3006,6 +3035,9 @@ fn sync_local_ui_state(
             language_scope: m.language_scope_badge.into(),
             param_summary: m.param_summary.into(),
             selected: is_model_selected,
+            is_active,
+            has_deletable_variant,
+            delete_prec_id: delete_prec_id.into(),
             has_int8,
             int8_badge: int8_badge.into(),
             int8_downloaded: int8_dl,

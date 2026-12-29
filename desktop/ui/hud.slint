@@ -1943,12 +1943,56 @@ export component StudioWindow inherits Window {
                                             }
                                         }
 
-                                        Text {
-                                            text: lm.wer-label;
-                                            font-size: Theme.type-caption.size;
-                                            font-family: Theme.font-mono;
-                                            color: Theme.success;
-                                            vertical-alignment: center;
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+                                            alignment: end;
+
+                                            if lm.is-active : VerticalLayout {
+                                                alignment: center;
+                                                Text {
+                                                    text: "Active";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 600;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Text {
+                                                text: lm.wer-label;
+                                                font-size: Theme.type-caption.size;
+                                                font-family: Theme.font-mono;
+                                                color: Theme.success;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if lm.has-deletable-variant : VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 22px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: lm-del-touch.pressed ? Theme.danger-pressed : (lm-del-touch.has-hover ? Theme.danger-hover : transparent);
+
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-8;
+                                                        padding-right: Theme.space-8;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: "Delete";
+                                                            font-size: Theme.type-caption.size;
+                                                            color: Theme.error-soft;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+
+                                                    lm-del-touch := TouchArea {
+                                                        clicked => {
+                                                            root.delete-local-variant(lm.id, lm.delete-prec-id);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
@@ -2223,37 +2267,43 @@ export component StudioWindow inherits Window {
                                     spacing: Theme.space-8;
                                     alignment: end;
 
-                                    Text {
-                                        text: root.local-engine-badge;
-                                        font-size: Theme.type-caption.size;
-                                        font-family: Theme.font-mono;
-                                        color: Theme.success;
-                                        vertical-alignment: center;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Text {
+                                            text: root.local-engine-badge;
+                                            font-size: Theme.type-caption.size;
+                                            font-family: Theme.font-mono;
+                                            color: Theme.success;
+                                            vertical-alignment: center;
+                                        }
                                     }
 
-                                    Rectangle {
-                                        height: 32px;
-                                        border-radius: Theme.radius-sm;
-                                        background: del-touch.pressed ? Theme.danger-pressed : (del-touch.has-hover ? Theme.danger-hover : Theme.sunken-bg);
-                                        border-width: 1px;
-                                        border-color: Theme.line;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 32px;
+                                            border-radius: Theme.radius-sm;
+                                            background: del-touch.pressed ? Theme.danger-pressed : (del-touch.has-hover ? Theme.danger-hover : Theme.sunken-bg);
+                                            border-width: 1px;
+                                            border-color: Theme.line;
 
-                                        HorizontalLayout {
-                                            padding-left: Theme.space-12;
-                                            padding-right: Theme.space-12;
-                                            alignment: center;
-                                            Text {
-                                                text: "Delete";
-                                                font-size: Theme.type-caption.size;
-                                                color: Theme.error-soft;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                alignment: center;
+                                                Text {
+                                                    text: "Delete";
+                                                    font-size: Theme.type-caption.size;
+                                                    color: Theme.error-soft;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
                                             }
-                                        }
 
-                                        del-touch := TouchArea {
-                                            clicked => {
-                                                root.delete-local-model();
+                                            del-touch := TouchArea {
+                                                clicked => {
+                                                    root.delete-local-model();
+                                                }
                                             }
                                         }
                                     }
@@ -2485,130 +2535,6 @@ export component StudioWindow inherits Window {
                                         font-family: qi.is-active ? Theme.font-mono : Theme.font-sans;
                                         color: qi.is-error ? Theme.error-soft : Theme.ink-muted;
                                         wrap: word-wrap;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Compact Installed Models List (flat hairline rows for quick switch/delete across all engines)
-                        if root.local-installed-models.length > 0 : Rectangle {
-                            border-radius: Theme.radius-lg;
-                            background: Theme.card-bg;
-                            border-width: 1px;
-                            border-color: Theme.line;
-
-                            VerticalLayout {
-                                padding-left: Theme.space-12;
-                                padding-right: Theme.space-12;
-                                padding-top: Theme.space-8;
-                                padding-bottom: Theme.space-8;
-                                spacing: Theme.space-4;
-
-                                Text {
-                                    text: "INSTALLED";
-                                    font-size: Theme.type-eyebrow.size;
-                                    font-weight: 700;
-                                    font-family: Theme.font-mono;
-                                    color: Theme.ink-secondary;
-                                    letter-spacing: 0.5px;
-                                }
-
-                                for inst[i-idx] in root.local-installed-models : VerticalLayout {
-                                    if i-idx > 0 : Rectangle {
-                                        height: 1px;
-                                        background: Theme.line;
-                                    }
-
-                                    HorizontalLayout {
-                                        padding-top: Theme.space-6;
-                                        padding-bottom: Theme.space-6;
-                                        alignment: space-between;
-                                        spacing: Theme.space-8;
-
-                                        HorizontalLayout {
-                                            spacing: Theme.space-8;
-                                            alignment: start;
-
-                                            Text {
-                                                text: inst.display-name;
-                                                font-size: Theme.type-label.size;
-                                                font-weight: 600;
-                                                color: Theme.ink-primary;
-                                                vertical-alignment: center;
-                                            }
-
-                                            Text {
-                                                text: inst.precision-label + " · " + inst.size-label;
-                                                font-size: Theme.type-caption.size;
-                                                font-family: Theme.font-mono;
-                                                color: Theme.ink-muted;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-
-                                        HorizontalLayout {
-                                            spacing: Theme.space-8;
-                                            alignment: end;
-
-                                            if inst.is-active : Text {
-                                                text: "Active";
-                                                font-size: Theme.type-caption.size;
-                                                font-weight: 600;
-                                                color: Theme.success;
-                                                vertical-alignment: center;
-                                            }
-
-                                            if !inst.is-active : Rectangle {
-                                                height: 24px;
-                                                border-radius: Theme.radius-sm;
-                                                background: use-inst-touch.has-hover ? Theme.chrome-bg : transparent;
-                                                border-width: 1px;
-                                                border-color: Theme.line-strong;
-
-                                                HorizontalLayout {
-                                                    padding-left: Theme.space-8;
-                                                    padding-right: Theme.space-8;
-                                                    alignment: center;
-                                                    Text {
-                                                        text: "Use";
-                                                        font-size: Theme.type-caption.size;
-                                                        font-weight: 600;
-                                                        color: Theme.ink-primary;
-                                                        vertical-alignment: center;
-                                                    }
-                                                }
-
-                                                use-inst-touch := TouchArea {
-                                                    clicked => {
-                                                        root.use-local-installed(inst.model-id, inst.precision-id);
-                                                    }
-                                                }
-                                            }
-
-                                            Rectangle {
-                                                height: 24px;
-                                                border-radius: Theme.radius-sm;
-                                                background: del-inst-touch.pressed ? Theme.danger-pressed : (del-inst-touch.has-hover ? Theme.danger-hover : transparent);
-
-                                                HorizontalLayout {
-                                                    padding-left: Theme.space-8;
-                                                    padding-right: Theme.space-8;
-                                                    alignment: center;
-                                                    Text {
-                                                        text: "Delete";
-                                                        font-size: Theme.type-caption.size;
-                                                        color: Theme.error-soft;
-                                                        vertical-alignment: center;
-                                                    }
-                                                }
-
-                                                del-inst-touch := TouchArea {
-                                                    clicked => {
-                                                        root.delete-local-variant(inst.model-id, inst.precision-id);
-                                                    }
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                             }
