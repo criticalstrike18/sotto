@@ -232,8 +232,8 @@ const NEMO80_SHARED: ModelArtifact = ModelArtifact {
 const NEMO128_SHARED: ModelArtifact = ModelArtifact {
     filename: "nemo128.onnx",
     url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx",
-    expected_bytes: 139_764,
-    sha256: Some("a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
+    expected_bytes: 138_778,
+    sha256: Some("52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07"),
     shared_slot: true,
 };
 
