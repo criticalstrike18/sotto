@@ -596,10 +596,9 @@ fn score_vocab_candidate(
     let max_raw_dist = if raw_denom >= 9 { 3 } else { 2 };
 
     // Window-title session terms are transient and noisier than saved vocab: disallow merging
-    // separate spoken words into a single title word and tighten fuzzy distance.
-    if target.origin == VocabOrigin::WindowSession
-        && (multi_word_space_join || !(ph_dist <= 1 && raw_ratio <= 0.25))
-    {
+    // separate spoken words into a single title word (protected words/inflections already blocked above),
+    // while keeping normal ASR phonetic tolerance for proper nouns ("Sato" -> "Sotto", "e-valves" -> "evals").
+    if target.origin == VocabOrigin::WindowSession && multi_word_space_join {
         return None;
     }
     if multi_word_space_join && !(ph_dist <= 1 && raw_ratio <= 0.22) {

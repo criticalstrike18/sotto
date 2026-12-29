@@ -899,13 +899,15 @@ mod tests {
             "Deploy the updated Sotto evals worker build to Cloudflare tonight.",
         );
         let added = merge_learned_suggestions(&mut queue, &dict, &dismissed, &cands, "chrome.exe", 100);
-        assert_eq!(added, 3);
-        assert_eq!(queue.len(), 3);
+        // "cloud flare" -> "Cloudflare" is already covered by BUILTIN_TECH_DICTIONARY,
+        // so only "Sotto" and "evals" are queued.
+        assert_eq!(added, 2);
+        assert_eq!(queue.len(), 2);
 
         // Second fix bumps hit count instead of duplicating
         let added_again = merge_learned_suggestions(&mut queue, &dict, &dismissed, &cands, "Code.exe", 200);
-        assert_eq!(added_again, 3);
-        assert_eq!(queue.len(), 3);
+        assert_eq!(added_again, 2);
+        assert_eq!(queue.len(), 2);
         assert!(queue.iter().all(|s| s.hits == 2));
 
         for item in &queue {

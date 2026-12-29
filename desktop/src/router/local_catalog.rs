@@ -387,15 +387,15 @@ const PARAKEET_V2_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.int8.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.int8.onnx",
-        expected_bytes: 652_184_014,
-        sha256: Some("3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155"),
+        expected_bytes: 636_386_400,
+        sha256: Some("4aa078000b297e76b2620d1d07becfb1fd612971845fd3e27fcca35e9114d89d"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder_joint-model.int8.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/decoder_joint-model.int8.onnx",
-        expected_bytes: 8_998_286,
-        sha256: Some("a449f49acd68979d418651dd2dcb737cc0f1bf0225e009e29ee326354edbf7d3"),
+        expected_bytes: 9_716_793,
+        sha256: Some("097d6c656ab40d266b8030c369a4d836934cb7f3aaea7b8827a37784a1b6ee19"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -408,7 +408,7 @@ const PARAKEET_V2_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },

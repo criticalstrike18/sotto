@@ -660,7 +660,7 @@ fn test_dictionary_phonetic_units_and_vocab_corpus_pipeline() {
             Some("T3 Code (Alpha)"),
             Some(7040),
         ),
-        "and for some reason while recording it is using 650 MB of memory"
+        "And for some reason while recording it is using 650 MB of memory"
     );
 
     // Negative guards: never rewrite everyday prose or camera/racing MP/GP values.

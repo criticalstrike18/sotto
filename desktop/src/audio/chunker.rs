@@ -148,10 +148,9 @@ fn plan_chunk_split_impl<T>(
 
     let min_chunk_samples =
         ((min_chunk_ms as u64 * TARGET_SAMPLE_RATE as u64) / 1000) as usize;
-    let early_soft_floor = soft_samples.saturating_sub(TARGET_SAMPLE_RATE as usize * 2);
 
-    // First choice: the latest deliberate pause between slightly before the soft threshold
-    // and the hard ceiling, preferring natural sentence breaks over later hard cuts.
+    // First choice: the latest deliberate pause between the soft threshold and
+    // the hard ceiling (cutting at midpoint for >=150ms lead-in on chunk k+1).
     if let Some(pause) = find_last_pause(
         samples,
         hard_samples.min(samples.len()),
@@ -159,7 +158,7 @@ fn plan_chunk_split_impl<T>(
         min_pause_ms,
         frame_rms_fn,
     ) {
-        if pause.sample_index >= early_soft_floor {
+        if pause.sample_index >= soft_samples {
             return Some(pause);
         }
     }
@@ -177,7 +176,7 @@ fn plan_chunk_split_impl<T>(
         relaxed_pause_ms,
         frame_rms_fn,
     ) {
-        if pause.sample_index >= early_soft_floor {
+        if pause.sample_index >= soft_samples {
             return Some(pause);
         }
     }
