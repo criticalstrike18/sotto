@@ -1755,10 +1755,26 @@ impl AudioRecorder {
         )
         .map(|idx| idx as u64 * 1000 / TARGET_SAMPLE_RATE as u64);
 
-        // 80 Hz Butterworth high-pass + noise-relative trailing silence trim + edge pad + AGC
-        // all in full f32 precision before quantizing once to 16-bit PCM WAV.
+        // 80 Hz Butterworth high-pass -> chime bleed removal -> noise-relative trailing
+        // silence/burst trim -> validation/speech gate -> AGC -> edge pad, all in f32.
         let mut hp = BiquadHighPass::new(80.0, TARGET_SAMPLE_RATE as f32);
         hp.process_slice(&mut mono16);
+
+        let sealed_ms = self.long.sealed_ms;
+        if crate::audio::chime::recent_chime_window(10_000) {
+            let res = crate::audio::chime::suppress_chime_bleed_f32(
+                &mut mono16,
+                TARGET_SAMPLE_RATE,
+                sealed_ms == 0,
+                true,
+            );
+            if res.notched_spans > 0 {
+                println!(
+                    "[Audio Filter] Suppressed chime bleed (head={}, tail={}, spans={}, muted_frames={})",
+                    res.head_suppressed, res.tail_suppressed, res.notched_spans, res.muted_frames
+                );
+            }
+        }
 
         let trimmed_samples = crate::audio::filter::trim_trailing_silence_adaptive_f32(
             &mut mono16,
@@ -1769,7 +1785,6 @@ impl AudioRecorder {
             let ms = trimmed_samples * 1000 / TARGET_SAMPLE_RATE as usize;
             println!("[Audio Filter] Trimmed {}ms trailing silence to prevent hallucination", ms);
         }
-        let sealed_ms = self.long.sealed_ms;
         let tail_ms = mono16.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64;
         timing.output_duration_ms = sealed_ms + tail_ms;
 
@@ -1785,12 +1800,23 @@ impl AudioRecorder {
                 }
             }
         } else {
-            validate_audio_f32(
+            let v = validate_audio_f32(
                 &mono16,
                 TARGET_SAMPLE_RATE,
                 MIN_RECORDING_MS,
                 SILENCE_RMS_THRESHOLD,
-            )
+            );
+            match v {
+                AudioValidation::Valid { rms, .. }
+                    if !crate::audio::filter::has_speech_above_noise_f32(
+                        &mono16,
+                        TARGET_SAMPLE_RATE,
+                    ) =>
+                {
+                    AudioValidation::DiscardSilence { rms }
+                }
+                other => other,
+            }
         };
 
         match validation {
@@ -2017,7 +2043,7 @@ fn seal_long_chunk(
         (onboard, headset, plan, split, source.len() - split)
     };
 
-    let chunk_samples = if source_is_onboard {
+    let mut chunk_samples = if source_is_onboard {
         // No usable headset splice before the budget. Commit this take to
         // the onboard mic so later chunks keep appending to `samples16k`.
         let chunk: Vec<f32> = long.onboard16k.drain(..split).collect();
@@ -2049,8 +2075,23 @@ fn seal_long_chunk(
         long.samples16k.drain(..split).collect()
     };
 
+    let is_first_chunk = long.sealed_ms == 0;
     let duration_ms = (chunk_samples.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64) as u32;
     long.sealed_ms += duration_ms as u64;
+    if is_first_chunk && crate::audio::chime::recent_chime_window(10_000) {
+        let res = crate::audio::chime::suppress_chime_bleed_f32(
+            &mut chunk_samples,
+            TARGET_SAMPLE_RATE,
+            true,
+            false,
+        );
+        if res.notched_spans > 0 {
+            println!(
+                "[Audio Filter] Suppressed start chime on chunk 1 (spans={}, muted_frames={})",
+                res.notched_spans, res.muted_frames
+            );
+        }
+    }
     match plan.reason {
         SplitReason::Pause => println!(
             "[Chunker] Sealed {} ms chunk at a {} ms pause ({} ms still buffered)",

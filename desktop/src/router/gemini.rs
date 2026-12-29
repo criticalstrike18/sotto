@@ -686,26 +686,17 @@ pub fn sort_gemini_models_by_accuracy(ids: &mut [String]) {
 }
 
 fn build_gemini_transcribe_model_hint(
-    context_label: Option<&str>,
+    _context_label: Option<&str>,
     continuation: Option<&str>,
 ) -> Option<String> {
-    let ctx = context_label.map(str::trim).filter(|s| !s.is_empty());
-    let tail = continuation.map(str::trim).filter(|s| !s.is_empty());
-    match (ctx, tail) {
-        (None, None) => None,
-        (Some(c), None) => Some(format!(
-            "Active window context (use ONLY to disambiguate homophones or acronyms; never invent words from it): {}.",
-            c
-        )),
-        (None, Some(t)) => Some(format!(
-            "This audio continues a longer recording. The previous segment ended with: \"{}\". Continue naturally without repeating it.",
-            t
-        )),
-        (Some(c), Some(t)) => Some(format!(
-            "Active window context (disambiguate only): {}.\nThis audio continues a longer recording. The previous segment ended with: \"{}\". Continue naturally without repeating it.",
-            c, t
-        )),
-    }
+    // Do NOT pass active window context prose to dedicated `gemini-transcribe-*` models:
+    // structured biasing already travels via `audioTranscriptionConfig.customVocabulary`,
+    // whereas free-form context text leaks tokens like `"App:"` / `"App"` into transcripts.
+    let tail = continuation.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!(
+        "This audio continues a longer recording. The previous segment ended with: \"{}\". Continue naturally without repeating it.",
+        tail
+    ))
 }
 
 fn build_transcribe_request<'a>(
@@ -1033,6 +1024,15 @@ mod tests {
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["contents"][0]["parts"].as_array().unwrap().len(), 1);
         assert_eq!(json["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/wav");
+        assert_eq!(
+            build_gemini_transcribe_model_hint(Some("T3 Code (Alpha)"), None),
+            None
+        );
+        assert!(
+            build_gemini_transcribe_model_hint(Some("T3 Code (Alpha)"), Some("previous words"))
+                .unwrap()
+                .contains("previous words")
+        );
         assert_eq!(json["generationConfig"]["audioTranscriptionConfig"]["mode"], "SMART");
         assert_eq!(
             json["generationConfig"]["audioTranscriptionConfig"]["languageCodes"],

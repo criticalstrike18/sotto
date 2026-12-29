@@ -591,30 +591,17 @@ pub(crate) fn build_whisper_prompt(
 pub(crate) fn build_whisper_prompt_with_context(
     base_prompt: &str,
     vocab_terms: &[String],
-    context_label: Option<&str>,
+    _context_label: Option<&str>,
     continuation: Option<&str>,
 ) -> String {
+    // Do NOT inject `"App: <window>."` prose into Whisper prompts — models echo `"App:"`
+    // or `"App"` into the transcript on noise/pauses. Session terms already flow via `vocab_terms`.
     let vocab_hint = format_vocab_hint(vocab_terms, 140);
-    let ctx_clean = context_label
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.chars().count() <= 64 {
-                s.to_string()
-            } else {
-                s.chars().take(64).collect()
-            }
-        });
     if let Some(tail) = continuation.map(str::trim).filter(|p| !p.is_empty()) {
-        if vocab_hint.is_empty() && ctx_clean.is_none() {
+        if vocab_hint.is_empty() {
             return tail.to_string();
         }
-        let prefix = match (!vocab_hint.is_empty(), ctx_clean.as_deref()) {
-            (true, Some(c)) => format!("App: {}. Vocabulary: {}. ", c, vocab_hint),
-            (true, None) => format!("Vocabulary: {}. ", vocab_hint),
-            (false, Some(c)) => format!("App: {}. ", c),
-            (false, None) => String::new(),
-        };
+        let prefix = format!("Vocabulary: {}. ", vocab_hint);
         let max_tail_chars = 320usize.saturating_sub(prefix.chars().count());
         let tail_slice: String = if tail.chars().count() <= max_tail_chars {
             tail.to_string()
@@ -629,11 +616,10 @@ pub(crate) fn build_whisper_prompt_with_context(
         };
         return format!("{}{}", prefix, tail_slice);
     }
-    match (!vocab_hint.is_empty(), ctx_clean.as_deref()) {
-        (true, Some(c)) => format!("App: {}. Vocabulary: {}. {}", c, vocab_hint, base_prompt),
-        (true, None) => format!("Vocabulary: {}. {}", vocab_hint, base_prompt),
-        (false, Some(c)) => format!("App: {}. {}", c, base_prompt),
-        (false, None) => base_prompt.to_string(),
+    if vocab_hint.is_empty() {
+        base_prompt.to_string()
+    } else {
+        format!("Vocabulary: {}. {}", vocab_hint, base_prompt)
     }
 }
 
@@ -703,7 +689,8 @@ mod tests {
             Some("Code - filter.rs - whiper-mobile"),
             None,
         );
-        assert!(ctx_prompt.starts_with("App: Code - filter.rs - whiper-mobile. Vocabulary: Sotto, TensorRT, evals."));
+        assert!(!ctx_prompt.contains("App:"));
+        assert!(ctx_prompt.starts_with("Vocabulary: Sotto, TensorRT, evals."));
     }
 
     #[test]
