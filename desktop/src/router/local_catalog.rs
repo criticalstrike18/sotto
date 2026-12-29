@@ -482,22 +482,22 @@ const PARAKEET_V2_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.onnx",
-        expected_bytes: 41_770_866,
-        sha256: Some("3987bcd28175d829d12888a996a84e8f62a0e374d9ffd640662c1515adc679d3"),
+        expected_bytes: 3_410_015,
+        sha256: Some("81107a685fe531b58219307cc59d10028d9253c65eade7aafac4f5c1827c86e9"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "encoder-model.onnx.data",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.onnx.data",
-        expected_bytes: 2_435_420_160,
-        sha256: Some("4dab7362d4874d85965045b1e41b2d61dd2cc0fb25671a7f6b3dc47bf120cc41"),
+        expected_bytes: 2_476_376_064,
+        sha256: Some("82da3f8696afb2aabf0502061d585caedb1ed66219d9d5953d5b24fa1ffeafe0"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder_joint-model.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/decoder_joint-model.onnx",
-        expected_bytes: 35_792_059,
-        sha256: Some("cbb52a07bd70ab5b67f8439d4b3cd8704b18467b4430bcacb5adabe154b8d191"),
+        expected_bytes: 35_792_060,
+        sha256: Some("4ded50ac400a360b8a31eee9ea1598799a42ca94475aa997fb58ae41cc502276"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -510,7 +510,7 @@ const PARAKEET_V2_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -557,15 +557,15 @@ const PARAKEET_V3_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.int8.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx",
-        expected_bytes: 652_183_999,
-        sha256: Some("6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09"),
+        expected_bytes: 636_386_400,
+        sha256: Some("9aae7296cc0207f48dab8f983a8a359ec21cf7bdc224d0e70af1a817681cc441"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder_joint-model.int8.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.int8.onnx",
-        expected_bytes: 18_202_004,
-        sha256: Some("eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70"),
+        expected_bytes: 23_543_873,
+        sha256: Some("4a4a463225c6fb65618ce2d26b4a38e825a372a170b7dcbc1cd23a3e6d6dc5b0"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -578,7 +578,7 @@ const PARAKEET_V3_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -610,7 +610,7 @@ const PARAKEET_V3_FP16_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -621,22 +621,22 @@ const PARAKEET_V3_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.onnx",
-        expected_bytes: 41_770_866,
-        sha256: Some("98a74b21b4cc0017c1e7030319a4a96f4a9506e50f0708f3a516d02a77c96bb1"),
+        expected_bytes: 3_410_015,
+        sha256: Some("81107a685fe531b58219307cc59d10028d9253c65eade7aafac4f5c1827c86e9"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "encoder-model.onnx.data",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.onnx.data",
-        expected_bytes: 2_435_420_160,
-        sha256: Some("9a22d372c51455c34f13405da2520baefb7125bd16981397561423ed32d24f36"),
+        expected_bytes: 2_476_376_064,
+        sha256: Some("81b62fa5b3f59c1efa380f7f8cf7ad58b524b77b1a7a4885b0f215212d0fc949"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder_joint-model.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.onnx",
-        expected_bytes: 72_520_893,
-        sha256: Some("e978ddf6688527182c10fde2eb4b83068421648985ef23f7a86be732be8706c1"),
+        expected_bytes: 72_520_894,
+        sha256: Some("71908bef686a06e9be1c75479cc9137bd577709ad1384bd197e432c1dc1da583"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -649,7 +649,7 @@ const PARAKEET_V3_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -696,15 +696,15 @@ const CANARY_1B_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.int8.onnx",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/encoder-model.int8.onnx",
-        expected_bytes: 859_078_138,
-        sha256: Some("6d96e9945898e5ace48f4efecd459ca1df81859730be27b8af6b197639403ee1"),
+        expected_bytes: 859_612_949,
+        sha256: Some("8817ff81aaeda5d1062c20b04a269a0beae25f9ee28c205a9369d5ff732621b2"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder-model.int8.onnx",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/decoder-model.int8.onnx",
-        expected_bytes: 170_040_374,
-        sha256: Some("52d83aa7aad41fbbe4f9dfcd341d784735a6eb4c6eb0d3290fc27a0d8ac39abf"),
+        expected_bytes: 190_306_760,
+        sha256: Some("f4cec97997d86581d3756986538864ee49b27bb3f03bea25569d5eb836bb955c"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -717,7 +717,7 @@ const CANARY_1B_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/config.json",
-        expected_bytes: 68,
+        expected_bytes: 193,
         sha256: None,
         shared_slot: false,
     },
@@ -774,22 +774,22 @@ const CANARY_1B_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.onnx",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/encoder-model.onnx",
-        expected_bytes: 4_762_393,
-        sha256: Some("c8352f7adf033ad4dfcdc42e665eaacb1ee93e1acf6b168e4f1dfc57c26b0195"),
+        expected_bytes: 5_071_240,
+        sha256: Some("528fb739525f1d408690e8711f793f83b518a32b277a8e7e700b4a98c7e3ade0"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "encoder-model.onnx.data",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/encoder-model.onnx.data",
-        expected_bytes: 3_284_660_224,
-        sha256: Some("a1711a0b88dc1bda0ff94178f2f8c66b1450990599856982ddc8cc6e155384ec"),
+        expected_bytes: 3_351_805_952,
+        sha256: Some("dec9341db5de0a5eb106fe9b2bd6e8d396bdeb30c60a0acb76a0109af1e94100"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder-model.onnx",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/decoder-model.onnx",
-        expected_bytes: 676_284_211,
-        sha256: Some("962dc77709f31c1ed8a55a7518ff4bed7316a87c442e7c79aa3573c4bbc39a72"),
+        expected_bytes: 542_204_179,
+        sha256: Some("4194d9ed38cdd4a4d67639711fd9058cf9eeaeece65390c5fe7bbf3c7ec26d83"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -802,7 +802,7 @@ const CANARY_1B_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/config.json",
-        expected_bytes: 68,
+        expected_bytes: 193,
         sha256: None,
         shared_slot: false,
     },
@@ -1877,5 +1877,46 @@ mod tests {
             coerce_model_and_precision_with_filter("all", "unknown", "fp16", "en", &rtx_4gb),
             Some(("cohere-transcribe-2.0", PrecisionTier::Q4f16))
         );
+    }
+
+    #[test]
+    fn test_all_catalog_artifacts_have_valid_sha256_and_sizes() {
+        for model in LOCAL_MODEL_CATALOG {
+            for prec in model.precisions {
+                assert!(!prec.artifacts.is_empty(), "{} has empty artifacts", model.id);
+                for art in prec.artifacts {
+                    assert!(
+                        art.expected_bytes > 0,
+                        "{} / {} has zero expected_bytes",
+                        model.id,
+                        art.filename
+                    );
+                    assert!(
+                        art.url.starts_with("https://huggingface.co/"),
+                        "{} / {} unexpected URL {}",
+                        model.id,
+                        art.filename,
+                        art.url
+                    );
+                    if let Some(sha) = art.sha256 {
+                        assert_eq!(
+                            sha.len(),
+                            64,
+                            "{} / {} sha256 length must be 64, got {}",
+                            model.id,
+                            art.filename,
+                            sha.len()
+                        );
+                        assert!(
+                            sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                            "{} / {} sha256 must be lowercase hex: {}",
+                            model.id,
+                            art.filename,
+                            sha
+                        );
+                    }
+                }
+            }
+        }
     }
 }
