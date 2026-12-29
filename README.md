@@ -6,7 +6,7 @@
   <img alt="Sotto" src="desktop/assets/icons/sotto-dark.svg" width="400" />
 </picture>
 
-Native Rust + Slint voice dictation for Windows and Linux — local NVIDIA Parakeet & Canary inference (TensorRT-RTX, CUDA, CPU) plus optional BYOK Groq & Gemini, engineered for low idle RAM and fast capture-to-paste overhead.
+Native Rust + Slint voice dictation for Windows and Linux — local NVIDIA Parakeet/Canary & Cohere Transcribe 2.0 inference (TensorRT-RTX, CUDA, CPU) plus optional BYOK Groq & Gemini, engineered for low idle RAM and fast capture-to-paste overhead.
 
 [![Release](https://img.shields.io/github/v/release/criticalstrike18/sotto?display_name=tag)](https://github.com/criticalstrike18/sotto/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
@@ -48,12 +48,14 @@ Most desktop voice apps keep a Chromium, WebView2, or Python runtime resident in
 | `parakeet-tdt-0.6b-v3` | 25 European languages + auto-detect | `INT8` / `FP16` / `FP32` | TensorRT-RTX, CUDA, CPU |
 | `canary-1b-v2` | 25 European languages | `INT8` / `FP16` / `FP32` | TensorRT-RTX, CUDA, CPU |
 | `parakeet-tdt_ctc-110m` | English (lightweight) | `INT8` / `FP16` / `FP32` | TensorRT-RTX, CUDA, CPU |
+| `cohere-transcribe-2.0` | 14 languages (2B) | `Q4F16` / `Q4` | CUDA GPU, CPU (`Q4`) |
+| `cohere-transcribe-2.0-nano` | 14 languages (450M, fast) | `Q4F16` | CUDA GPU |
 
 ### Cloud BYOK & Post-Processing
 
-- **Groq**: Default STT `whisper-large-v3-turbo` with multi-key rotation and optional LLM cleanup (`qwen/qwen3.8-27b`).
-- **Google Gemini**: Default STT `gemini-3.5-transcribe` with optional LLM formatting (`gemini-2.5-flash`).
-- **Built-in Cleanup (`LocalFast`)**: Zero-network sanitizer, casing/punctuation normalization, and custom dictionary replacements.
+- **Groq**: Default STT `whisper-large-v3` with multi-key rotation and optional Smart Polish LLM (`openai/gpt-oss-120b` default).
+- **Google Gemini**: Dedicated transcription models (`gemini-transcribe-1` default, `gemini-3.5-transcribe`) with optional Smart Polish LLM (`gemini-3.5-flash-lite` default).
+- **Built-in Cleanup (`LocalFast`)**: Zero-network sanitizer, chime suppression, casing/punctuation normalization, window-title context, custom dictionary, and opt-in auto-learn.
 
 ---
 
@@ -110,7 +112,7 @@ This table highlights features shipped by competitors today so our roadmap is tr
 
 | App | Auto Media Pause / Duck | App / Screen Context | Auto-Learn Dict | Selected-Text Ask | Meeting / Diarize | CLI & File Transcribe | Native Wayland |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Sotto** | `✓` *(Win)* | `✗` | `✗` | `✗` | `✗` | `✗` | `✗` |
+| **Sotto** | `✓` *(Win)* | `✓` *(Win title)* | `✓` *(Win)* | `✗` | `✗` | `✗` | `✗` |
 | **Handy** | `✓` | `✗` | `✗` | `✗` | `✗` | `✓` | `✓` |
 | **Buzz** | `✗` | `✗` | `✗` | `✗` | `✓` | `✓` | `✗` |
 | **OpenWhispr** | `✓` | `✓` | `✓` | `✓` | `✓` | `✓` | `✓` |
@@ -132,7 +134,7 @@ This table highlights features shipped by competitors today so our roadmap is tr
 
 1. Download the release from [GitHub Releases](https://github.com/criticalstrike18/sotto/releases) and launch it directly (runs in the system tray).
 2. Open **Studio -> Providers** and pick either:
-   - **Local** (`parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v3`, `canary-1b-v2`, or `parakeet-tdt_ctc-110m`) — Sotto downloads verified ONNX Runtime and model files automatically.
+   - **Local** (`parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v3`, `canary-1b-v2`, `parakeet-tdt_ctc-110m`, `cohere-transcribe-2.0`, or `cohere-transcribe-2.0-nano`) — Sotto downloads verified ONNX Runtime and model files automatically.
    - **Groq** or **Gemini** — add your own API key(s).
 3. Configure your preferred hands-free toggle / push-to-talk shortcut in **Studio -> Customization**, focus any text field, and dictate.
 
@@ -151,6 +153,11 @@ cargo test --manifest-path desktop/Cargo.toml --no-fail-fast
 
 # Release CPU/RAM pipeline microbenchmarks
 cargo test --manifest-path desktop/Cargo.toml --release --test pipeline_perf -- --nocapture
+
+# Local 30-clip accuracy & speed evaluation (requires local model artifacts)
+git clone https://github.com/criticalstrike18/sotto-evals.git desktop/evals
+cargo run --manifest-path desktop/Cargo.toml --release --bin sotto-eval -- \
+  --dataset=desktop/evals/golden_clips.jsonl --trim-between
 ```
 
 ## License
