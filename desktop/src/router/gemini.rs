@@ -12,7 +12,7 @@ use super::groq::TranscriptionResult;
 static LAST_GEMINI_NET_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-transcribe-1";
-pub const DEFAULT_GEMINI_LLM_MODEL: &str = "gemini-helium";
+pub const DEFAULT_GEMINI_LLM_MODEL: &str = "gemini-3.5-flash-lite";
 pub const GEMINI_LIST_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
 fn generate_endpoint(model: &str) -> String {
