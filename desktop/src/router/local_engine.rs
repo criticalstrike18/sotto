@@ -255,6 +255,104 @@ impl LocalSttEngine {
         self.gpu_resident.load(Ordering::Relaxed)
     }
 
+    /// Fires a tiny non-blocking GPU inference pulse so laptop GPUs wake from
+    /// idle `P8` clocks into boost `P0` while the user is still speaking.
+    /// Does not touch `last_used`, never blocks if another inference holds the
+    /// engine lock, and skips silently on CPU-only or non-Cohere sessions.
+    pub fn pulse_gpu_clock_if_resident(&self) -> bool {
+        if !self.has_gpu_resident_model() {
+            return false;
+        }
+        let Ok(mut guard) = self.inner.try_lock() else {
+            return false;
+        };
+        let Some(loaded) = guard.loaded.as_mut() else {
+            return false;
+        };
+        if loaded.backend != ExecutionBackend::Cuda || loaded.arch != LocalModelArch::CohereAsrV2 {
+            return false;
+        }
+
+        let Ok(cuda_mem) = MemoryInfo::new(
+            AllocationDevice::CUDA,
+            0,
+            AllocatorType::Device,
+            MemoryType::Default,
+        ) else {
+            return false;
+        };
+
+        if let Some(decoder) = loaded.decoder.as_mut() {
+            let (num_layers, dec_heads, enc_heads, head_dim, kv_dtype) =
+                inspect_cohere_decoder_layout(decoder);
+            let hidden_dim = decoder
+                .inputs()
+                .iter()
+                .find(|o| o.name() == "encoder_hidden_states")
+                .and_then(|o| o.dtype().tensor_shape())
+                .and_then(|s| s.get(2).copied())
+                .filter(|&d| d > 0)
+                .unwrap_or(1024) as usize;
+            let ids_arr = Array2::<i64>::zeros((1, 1));
+            let enc_arr = Array3::<f32>::zeros((1, 1, hidden_dim));
+            let ok = (|| -> Result<(), String> {
+                let mut binding = decoder.create_binding().map_err(|e| e.to_string())?;
+                let ids_val = make_int_2d_dyn_value(decoder, "input_ids", &ids_arr)?;
+                let enc_val = make_float_dyn_value(decoder, "encoder_hidden_states", enc_arr.view())?;
+                let empty_dec_k = make_empty_kv_dyn_value(kv_dtype, 1, dec_heads, head_dim)?;
+                let empty_dec_v = make_empty_kv_dyn_value(kv_dtype, 1, dec_heads, head_dim)?;
+                let empty_enc_k = make_empty_kv_dyn_value(kv_dtype, 1, enc_heads, head_dim)?;
+                let empty_enc_v = make_empty_kv_dyn_value(kv_dtype, 1, enc_heads, head_dim)?;
+                binding.bind_input("input_ids", &ids_val).map_err(|e| e.to_string())?;
+                binding
+                    .bind_input("encoder_hidden_states", &enc_val)
+                    .map_err(|e| e.to_string())?;
+                for l in 0..num_layers {
+                    binding
+                        .bind_input(format!("past_key_values.{l}.decoder.key"), &empty_dec_k)
+                        .map_err(|e| e.to_string())?;
+                    binding
+                        .bind_input(format!("past_key_values.{l}.decoder.value"), &empty_dec_v)
+                        .map_err(|e| e.to_string())?;
+                    binding
+                        .bind_input(format!("past_key_values.{l}.encoder.key"), &empty_enc_k)
+                        .map_err(|e| e.to_string())?;
+                    binding
+                        .bind_input(format!("past_key_values.{l}.encoder.value"), &empty_enc_v)
+                        .map_err(|e| e.to_string())?;
+                }
+                binding
+                    .bind_output_to_device("logits", &cuda_mem)
+                    .map_err(|e| e.to_string())?;
+                let _outs = decoder.run_binding(&binding).map_err(|e| e.to_string())?;
+                binding.synchronize_outputs().map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            return ok.is_ok();
+        }
+
+        // Post deep-idle compaction fallback: wake GPU via a tiny encoder pass.
+        let feat_arr = Array3::<f32>::zeros((1, 32, 128));
+        let ok = (|| -> Result<(), String> {
+            let mut binding = loaded.encoder.create_binding().map_err(|e| e.to_string())?;
+            let feat_val =
+                make_float_dyn_value(&loaded.encoder, "input_features", feat_arr.view())?;
+            binding
+                .bind_input("input_features", &feat_val)
+                .map_err(|e| e.to_string())?;
+            binding
+                .bind_output_to_device("last_hidden_state", &cuda_mem)
+                .map_err(|e| e.to_string())?;
+            let _outs = loaded
+                .encoder
+                .run_binding(&binding)
+                .map_err(|e| e.to_string())?;
+            binding.synchronize_outputs().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        ok.is_ok()
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.inner.try_lock().ok().and_then(|g| g.last_error.clone())
     }
@@ -3113,10 +3211,16 @@ fn mel_to_hz_slaney(mel: f64) -> f64 {
     }
 }
 
-/// 128 x 257 Slaney-normalized Slaney-scale mel filterbank matching
+struct SparseMelBand {
+    start_k: usize,
+    weights: Vec<f32>,
+}
+
+/// Sparse 128-band Slaney-normalized Slaney-scale mel filterbank matching
 /// `transformers.audio_utils.mel_filter_bank(257, 128, 0.0, 8000.0, 16000, norm="slaney", mel_scale="slaney")`.
-fn cohere_slaney_mel_filters() -> &'static [f32] {
-    static FILTERS: OnceLock<Vec<f32>> = OnceLock::new();
+/// Skipping zero weights eliminates ~95% of multiply-adds vs a dense 128x257 dot product.
+fn cohere_slaney_mel_filters() -> &'static [SparseMelBand] {
+    static FILTERS: OnceLock<Vec<SparseMelBand>> = OnceLock::new();
     FILTERS.get_or_init(|| {
         const N_MELS: usize = 128;
         const N_FREQS: usize = 257; // 512 / 2 + 1
@@ -3133,7 +3237,7 @@ fn cohere_slaney_mel_filters() -> &'static [f32] {
             .map(|k| 8000.0 * (k as f64) / ((N_FREQS - 1) as f64))
             .collect();
 
-        let mut weights = vec![0.0_f32; N_MELS * N_FREQS];
+        let mut bands = Vec::with_capacity(N_MELS);
         for m in 0..N_MELS {
             let f_left = filter_freqs[m];
             let f_center = filter_freqs[m + 1];
@@ -3141,59 +3245,115 @@ fn cohere_slaney_mel_filters() -> &'static [f32] {
             let denom_left = (f_center - f_left).max(1e-12);
             let denom_right = (f_right - f_center).max(1e-12);
             let enorm = 2.0 / (f_right - f_left).max(1e-12);
+            let mut first = None;
+            let mut last = 0usize;
+            let mut dense = [0.0_f32; N_FREQS];
             for k in 0..N_FREQS {
                 let f = fft_freqs[k];
                 let down = (f - f_left) / denom_left;
                 let up = (f_right - f) / denom_right;
-                let tri = down.min(up).max(0.0);
-                weights[m * N_FREQS + k] = (tri * enorm) as f32;
+                let w = (down.min(up).max(0.0) * enorm) as f32;
+                if w > 0.0 {
+                    if first.is_none() {
+                        first = Some(k);
+                    }
+                    last = k;
+                    dense[k] = w;
+                }
+            }
+            if let Some(start_k) = first {
+                bands.push(SparseMelBand {
+                    start_k,
+                    weights: dense[start_k..=last].to_vec(),
+                });
+            } else {
+                bands.push(SparseMelBand {
+                    start_k: 0,
+                    weights: Vec::new(),
+                });
             }
         }
-        weights
+        bands
+    })
+}
+
+fn cohere_hann_window() -> &'static [f32; 400] {
+    static WINDOW: OnceLock<[f32; 400]> = OnceLock::new();
+    WINDOW.get_or_init(|| {
+        std::array::from_fn(|n| {
+            0.5 - 0.5 * (2.0 * std::f32::consts::PI * (n as f32) / 399.0).cos()
+        })
+    })
+}
+
+struct Fft512Tables {
+    bit_rev: [u16; 512],
+    cos: [[f32; 256]; 9],
+    sin: [[f32; 256]; 9],
+}
+
+fn fft_512_tables() -> &'static Fft512Tables {
+    static TABLES: OnceLock<Fft512Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut bit_rev = [0u16; 512];
+        let mut j = 0usize;
+        for i in 1..512 {
+            let mut bit = 256usize;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            bit_rev[i] = j as u16;
+        }
+        let mut cos = [[0.0_f32; 256]; 9];
+        let mut sin = [[0.0_f32; 256]; 9];
+        for stage in 0..9 {
+            let half = 1usize << stage;
+            let len = half << 1;
+            for k in 0..half {
+                let angle = -2.0 * std::f64::consts::PI * (k as f64) / (len as f64);
+                cos[stage][k] = angle.cos() as f32;
+                sin[stage][k] = angle.sin() as f32;
+            }
+        }
+        Fft512Tables { bit_rev, cos, sin }
     })
 }
 
 fn fft_512_inplace(re: &mut [f32; 512], im: &mut [f32; 512]) {
-    let mut j = 0usize;
-    for i in 1..512 {
-        let mut bit = 256usize;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
+    let tables = fft_512_tables();
+    for i in 0..512 {
+        let j = tables.bit_rev[i] as usize;
         if i < j {
             re.swap(i, j);
             im.swap(i, j);
         }
     }
 
-    let mut len = 2usize;
-    while len <= 512 {
-        let half = len / 2;
-        let angle = -2.0 * std::f32::consts::PI / (len as f32);
-        let wlen_re = angle.cos();
-        let wlen_im = angle.sin();
+    for stage in 0..9 {
+        let half = 1usize << stage;
+        let len = half << 1;
+        let cos_row = &tables.cos[stage];
+        let sin_row = &tables.sin[stage];
         let mut start = 0usize;
         while start < 512 {
-            let mut w_re = 1.0_f32;
-            let mut w_im = 0.0_f32;
             for k in 0..half {
+                let w_re = cos_row[k];
+                let w_im = sin_row[k];
                 let u_re = re[start + k];
                 let u_im = im[start + k];
-                let v_re = re[start + k + half] * w_re - im[start + k + half] * w_im;
-                let v_im = re[start + k + half] * w_im + im[start + k + half] * w_re;
+                let t_re = re[start + k + half];
+                let t_im = im[start + k + half];
+                let v_re = t_re * w_re - t_im * w_im;
+                let v_im = t_re * w_im + t_im * w_re;
                 re[start + k] = u_re + v_re;
                 im[start + k] = u_im + v_im;
                 re[start + k + half] = u_re - v_re;
                 im[start + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
             }
             start += len;
         }
-        len <<= 1;
     }
 }
 
@@ -3216,7 +3376,8 @@ pub(crate) fn extract_cohere_log_mel_features(samples: &[f32]) -> Array3<f32> {
         return Array3::<f32>::zeros((1, 1, N_MELS));
     }
 
-    // Deterministic Gaussian dither seeded by waveform length (matches PyTorch manual_seed).
+    // Deterministic trig-free Irwin-Hall (4-uniform) bell dither (zero mean, std = DITHER)
+    // fused with preemphasis (0.97) directly into the zero-padded STFT buffer.
     let mut rng_state = (samples.len() as u64)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ 0x517C_C1B7_2722_0A95;
@@ -3229,86 +3390,79 @@ pub(crate) fn extract_cohere_log_mel_features(samples: &[f32]) -> Array3<f32> {
         rng_state ^= rng_state << 17;
         ((rng_state >> 40) as f32 + 0.5) / ((1u64 << 24) as f32)
     };
-
-    let mut dithered = Vec::with_capacity(samples.len());
-    let mut i = 0usize;
-    while i < samples.len() {
-        let u1 = next_u01().clamp(1e-7, 1.0);
-        let u2 = next_u01();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = 2.0 * std::f32::consts::PI * u2;
-        dithered.push(samples[i] + DITHER * r * theta.cos());
-        if i + 1 < samples.len() {
-            dithered.push(samples[i + 1] + DITHER * r * theta.sin());
-        }
-        i += 2;
-    }
-
-    // Preemphasis (0.97) with zero-padded STFT borders (`center=True, pad_mode="constant"`).
+    let dither_scale = DITHER * 3.0_f32.sqrt();
     let mut padded = vec![0.0_f32; samples.len() + PAD * 2];
-    padded[PAD] = dithered[0];
-    for t in 1..dithered.len() {
-        padded[PAD + t] = dithered[t] - PREEMPH * dithered[t - 1];
+    let mut prev = 0.0_f32;
+    for (t, &s) in samples.iter().enumerate() {
+        let bell = next_u01() + next_u01() + next_u01() + next_u01() - 2.0;
+        let d = s + dither_scale * bell;
+        padded[PAD + t] = if t == 0 { d } else { d - PREEMPH * prev };
+        prev = d;
     }
 
-    // Symmetric Hann window (periodic=False), length 400.
-    let window: [f32; WIN_LEN] = std::array::from_fn(|n| {
-        0.5 - 0.5 * (2.0 * std::f32::consts::PI * (n as f32) / ((WIN_LEN - 1) as f32)).cos()
-    });
-
+    let window = cohere_hann_window();
     let valid_frames = (samples.len() / HOP_LEN).max(1);
     let filters = cohere_slaney_mel_filters();
-    let mut mel = Array3::<f32>::zeros((1, valid_frames, N_MELS));
+    let mut mel_data = vec![0.0_f32; valid_frames * N_MELS];
     let mut re = [0.0_f32; N_FFT];
     let mut im = [0.0_f32; N_FFT];
     let mut power = [0.0_f32; N_FREQS];
 
-    for frame in 0..valid_frames {
+    for (frame, row) in mel_data.chunks_exact_mut(N_MELS).enumerate() {
         re.fill(0.0);
         im.fill(0.0);
         let base = frame * HOP_LEN + WIN_OFFSET;
-        for n in 0..WIN_LEN {
-            if let Some(&s) = padded.get(base + n) {
-                re[WIN_OFFSET + n] = s * window[n];
-            }
+        let src = &padded[base..padded.len().min(base + WIN_LEN)];
+        for (n, &s) in src.iter().enumerate() {
+            re[WIN_OFFSET + n] = s * window[n];
         }
         fft_512_inplace(&mut re, &mut im);
         for k in 0..N_FREQS {
             power[k] = re[k] * re[k] + im[k] * im[k];
         }
-        for m in 0..N_MELS {
-            let row = &filters[m * N_FREQS..(m + 1) * N_FREQS];
+        for (m, band) in filters.iter().enumerate() {
+            let p_slice = &power[band.start_k..band.start_k + band.weights.len()];
             let mut sum = 0.0_f32;
-            for k in 0..N_FREQS {
-                sum += row[k] * power[k];
+            for (&w, &p) in band.weights.iter().zip(p_slice.iter()) {
+                sum += w * p;
             }
-            mel[[0, frame, m]] = (sum + LOG_GUARD).ln();
+            row[m] = (sum + LOG_GUARD).ln();
         }
     }
 
-    // Per-mel-bin unbiased mean/std normalization along the valid time axis.
+    // Cache-friendly sequential per-mel-bin unbiased mean/std normalization.
     let count_f = valid_frames as f32;
     let var_denom = valid_frames.saturating_sub(1).max(1) as f32;
+    let mut means = [0.0_f32; N_MELS];
+    for row in mel_data.chunks_exact(N_MELS) {
+        for m in 0..N_MELS {
+            means[m] += row[m];
+        }
+    }
     for m in 0..N_MELS {
-        let mut mean = 0.0_f32;
-        for frame in 0..valid_frames {
-            mean += mel[[0, frame, m]];
-        }
-        mean /= count_f;
+        means[m] /= count_f;
+    }
 
-        let mut var_sum = 0.0_f32;
-        for frame in 0..valid_frames {
-            let d = mel[[0, frame, m]] - mean;
-            var_sum += d * d;
+    let mut vars = [0.0_f32; N_MELS];
+    for row in mel_data.chunks_exact(N_MELS) {
+        for m in 0..N_MELS {
+            let d = row[m] - means[m];
+            vars[m] += d * d;
         }
-        let std = (var_sum / var_denom).sqrt();
-        let inv_std = 1.0 / (std + NORM_EPS);
-        for frame in 0..valid_frames {
-            mel[[0, frame, m]] = (mel[[0, frame, m]] - mean) * inv_std;
+    }
+    let mut inv_stds = [0.0_f32; N_MELS];
+    for m in 0..N_MELS {
+        inv_stds[m] = 1.0 / ((vars[m] / var_denom).sqrt() + NORM_EPS);
+    }
+
+    for row in mel_data.chunks_exact_mut(N_MELS) {
+        for m in 0..N_MELS {
+            row[m] = (row[m] - means[m]) * inv_stds[m];
         }
     }
 
-    mel
+    Array3::from_shape_vec((1, valid_frames, N_MELS), mel_data)
+        .expect("mel shape matches allocated buffer")
 }
 
 fn argmax_f32(slice: &[f32]) -> usize {
@@ -3815,12 +3969,22 @@ mod tests {
         let _guard = engine.inner.lock().unwrap();
         assert!(!engine.compact_cpu_if_idle(Duration::ZERO));
         assert!(!engine.unload_if_idle(Duration::ZERO));
+        assert!(!engine.pulse_gpu_clock_if_resident());
         assert!(!engine.is_loaded());
         assert!(!engine.has_gpu_resident_model());
     }
 
     #[test]
     fn test_cohere_feature_extractor_shape_and_norm() {
+        let bands = cohere_slaney_mel_filters();
+        assert_eq!(bands.len(), 128);
+        assert!(bands.iter().all(|b| b.start_k + b.weights.len() <= 257));
+        let total_nnz: usize = bands.iter().map(|b| b.weights.len()).sum();
+        assert!(
+            total_nnz < 128 * 32,
+            "expected sparse mel filters, got {total_nnz} weights"
+        );
+
         // 1.0s of 440 Hz tone @ 16 kHz -> 100 frames x 128 mels, zero-mean per bin
         let tone: Vec<f32> = (0..16_000)
             .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin())

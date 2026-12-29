@@ -7533,6 +7533,45 @@ fn start_dictation(
     }
 
     let (provider, model, precision, backend, language) = snapshot_provider_metadata();
+    if provider == "local" && model.starts_with("cohere") {
+        if let Some(local_engine) = SHARED_TRANSCRIBER
+            .try_lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|tr| tr.try_lock().ok().map(|t| t.local_engine().clone()))
+        {
+            if local_engine.has_gpu_resident_model() {
+                let state_keep = Arc::clone(engine_state);
+                let gen_keep = Arc::clone(dictation_gen);
+                let _ = std::thread::Builder::new()
+                    .name("sotto-gpu-wake".to_string())
+                    .spawn(move || {
+                        let started = Instant::now();
+                        while started.elapsed() < Duration::from_secs(120) {
+                            if state_keep.load(Ordering::Acquire) != 1
+                                || gen_keep.load(Ordering::Acquire) != my_gen
+                            {
+                                break;
+                            }
+                            if !local_engine.pulse_gpu_clock_if_resident() {
+                                // Only retry on transient lock contention, exit if CPU/unloaded.
+                                if !local_engine.has_gpu_resident_model() {
+                                    break;
+                                }
+                            }
+                            for _ in 0..10 {
+                                std::thread::sleep(Duration::from_millis(100));
+                                if state_keep.load(Ordering::Acquire) != 1
+                                    || gen_keep.load(Ordering::Acquire) != my_gen
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+            }
+        }
+    }
     let target_app = start_win_ctx.app_name;
     telemetry::record_event(
         "dictation_started",
