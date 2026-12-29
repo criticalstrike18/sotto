@@ -193,6 +193,10 @@ struct EngineInner {
     gpu_fallback_until: Option<(String, PrecisionTier, Instant)>,
 }
 
+fn should_compact_decoder_on_idle(arch: LocalModelArch, backend: ExecutionBackend) -> bool {
+    !(arch == LocalModelArch::CohereAsrV2 && backend == ExecutionBackend::Cuda)
+}
+
 fn should_reload_for_request(
     loaded: Option<(&str, PrecisionTier, ExecutionBackend)>,
     requested_model_id: &str,
@@ -255,111 +259,14 @@ impl LocalSttEngine {
         self.gpu_resident.load(Ordering::Relaxed)
     }
 
-    /// Fires a tiny non-blocking GPU inference pulse so laptop GPUs wake from
-    /// idle `P8` clocks into boost `P0` while the user is still speaking.
-    /// Does not touch `last_used`, never blocks if another inference holds the
-    /// engine lock, and skips silently on CPU-only or non-Cohere sessions.
-    pub fn pulse_gpu_clock_if_resident(&self) -> bool {
-        if !self.has_gpu_resident_model() {
-            return false;
-        }
-        let Ok(mut guard) = self.inner.try_lock() else {
-            return false;
-        };
-        let Some(loaded) = guard.loaded.as_mut() else {
-            return false;
-        };
-        if loaded.backend != ExecutionBackend::Cuda || loaded.arch != LocalModelArch::CohereAsrV2 {
-            return false;
-        }
-
-        let Ok(cuda_mem) = MemoryInfo::new(
-            AllocationDevice::CUDA,
-            0,
-            AllocatorType::Device,
-            MemoryType::Default,
-        ) else {
-            return false;
-        };
-
-        if let Some(decoder) = loaded.decoder.as_mut() {
-            let (num_layers, dec_heads, enc_heads, head_dim, kv_dtype) =
-                inspect_cohere_decoder_layout(decoder);
-            let hidden_dim = decoder
-                .inputs()
-                .iter()
-                .find(|o| o.name() == "encoder_hidden_states")
-                .and_then(|o| o.dtype().tensor_shape())
-                .and_then(|s| s.get(2).copied())
-                .filter(|&d| d > 0)
-                .unwrap_or(1024) as usize;
-            let ids_arr = Array2::<i64>::zeros((1, 1));
-            let enc_arr = Array3::<f32>::zeros((1, 1, hidden_dim));
-            let ok = (|| -> Result<(), String> {
-                let mut binding = decoder.create_binding().map_err(|e| e.to_string())?;
-                let ids_val = make_int_2d_dyn_value(decoder, "input_ids", &ids_arr)?;
-                let enc_val = make_float_dyn_value(decoder, "encoder_hidden_states", enc_arr.view())?;
-                let empty_dec_k = make_empty_kv_dyn_value(kv_dtype, 1, dec_heads, head_dim)?;
-                let empty_dec_v = make_empty_kv_dyn_value(kv_dtype, 1, dec_heads, head_dim)?;
-                let empty_enc_k = make_empty_kv_dyn_value(kv_dtype, 1, enc_heads, head_dim)?;
-                let empty_enc_v = make_empty_kv_dyn_value(kv_dtype, 1, enc_heads, head_dim)?;
-                binding.bind_input("input_ids", &ids_val).map_err(|e| e.to_string())?;
-                binding
-                    .bind_input("encoder_hidden_states", &enc_val)
-                    .map_err(|e| e.to_string())?;
-                for l in 0..num_layers {
-                    binding
-                        .bind_input(format!("past_key_values.{l}.decoder.key"), &empty_dec_k)
-                        .map_err(|e| e.to_string())?;
-                    binding
-                        .bind_input(format!("past_key_values.{l}.decoder.value"), &empty_dec_v)
-                        .map_err(|e| e.to_string())?;
-                    binding
-                        .bind_input(format!("past_key_values.{l}.encoder.key"), &empty_enc_k)
-                        .map_err(|e| e.to_string())?;
-                    binding
-                        .bind_input(format!("past_key_values.{l}.encoder.value"), &empty_enc_v)
-                        .map_err(|e| e.to_string())?;
-                }
-                binding
-                    .bind_output_to_device("logits", &cuda_mem)
-                    .map_err(|e| e.to_string())?;
-                let _outs = decoder.run_binding(&binding).map_err(|e| e.to_string())?;
-                binding.synchronize_outputs().map_err(|e| e.to_string())?;
-                Ok(())
-            })();
-            return ok.is_ok();
-        }
-
-        // Post deep-idle compaction fallback: wake GPU via a tiny encoder pass.
-        let feat_arr = Array3::<f32>::zeros((1, 32, 128));
-        let ok = (|| -> Result<(), String> {
-            let mut binding = loaded.encoder.create_binding().map_err(|e| e.to_string())?;
-            let feat_val =
-                make_float_dyn_value(&loaded.encoder, "input_features", feat_arr.view())?;
-            binding
-                .bind_input("input_features", &feat_val)
-                .map_err(|e| e.to_string())?;
-            binding
-                .bind_output_to_device("last_hidden_state", &cuda_mem)
-                .map_err(|e| e.to_string())?;
-            let _outs = loaded
-                .encoder
-                .run_binding(&binding)
-                .map_err(|e| e.to_string())?;
-            binding.synchronize_outputs().map_err(|e| e.to_string())?;
-            Ok(())
-        })();
-        ok.is_ok()
-    }
-
     pub fn last_error(&self) -> Option<String> {
         self.inner.try_lock().ok().and_then(|g| g.last_error.clone())
     }
 
     /// Deep-idle compaction (e.g. after 5 minutes): drops lightweight CPU
     /// preprocessor/decoder sessions & their host ORT arenas while keeping the
-    /// GPU encoder weights warm so subsequent dictation wakes up in milliseconds.
+    /// GPU encoder weights (and Cohere's tiny ~113 MB CUDA decoder, which costs
+    /// ~560–620 ms to reload) warm so subsequent dictation wakes up immediately.
     pub fn compact_cpu_if_idle(&self, idle_timeout: Duration) -> bool {
         let (dropped_prep, dropped_dec) = {
             let Ok(mut guard) = self.inner.try_lock() else {
@@ -372,7 +279,11 @@ impl LocalSttEngine {
                 return false;
             }
             let prep = loaded.preprocessor.take();
-            let dec = loaded.decoder.take();
+            let dec = if should_compact_decoder_on_idle(loaded.arch, loaded.backend) {
+                loaded.decoder.take()
+            } else {
+                None
+            };
             loaded.cpu_compacted = true;
             if prep.is_none() && dec.is_none() {
                 return false;
@@ -3969,9 +3880,28 @@ mod tests {
         let _guard = engine.inner.lock().unwrap();
         assert!(!engine.compact_cpu_if_idle(Duration::ZERO));
         assert!(!engine.unload_if_idle(Duration::ZERO));
-        assert!(!engine.pulse_gpu_clock_if_resident());
         assert!(!engine.is_loaded());
         assert!(!engine.has_gpu_resident_model());
+    }
+
+    #[test]
+    fn test_should_compact_decoder_on_idle_keeps_cohere_cuda_warm() {
+        assert!(!should_compact_decoder_on_idle(
+            LocalModelArch::CohereAsrV2,
+            ExecutionBackend::Cuda
+        ));
+        assert!(should_compact_decoder_on_idle(
+            LocalModelArch::CohereAsrV2,
+            ExecutionBackend::Cpu
+        ));
+        assert!(should_compact_decoder_on_idle(
+            LocalModelArch::NemoConformerTdt,
+            ExecutionBackend::TensorRtRtx
+        ));
+        assert!(should_compact_decoder_on_idle(
+            LocalModelArch::NemoConformerAed,
+            ExecutionBackend::Cuda
+        ));
     }
 
     #[test]
