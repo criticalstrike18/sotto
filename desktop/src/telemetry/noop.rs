@@ -124,6 +124,13 @@ pub struct TelemetryRunRecord {
     pub error: Option<String>,
     pub wav_bytes: Option<Vec<u8>>,
     pub steps: Vec<TelemetryStepRecord>,
+    pub post_process_report: Option<crate::cleaner::PostProcessReport>,
+    pub dictionary_custom_count: usize,
+    pub dictionary_vocab_count: usize,
+    pub cloud_prompt_vocab_count: usize,
+    pub cloud_prompt_session_count: usize,
+    pub auto_learn_enabled: bool,
+    pub auto_learn_queue_count: usize,
 }
 
 pub fn default_telemetry_dir() -> PathBuf {
@@ -221,6 +228,13 @@ mod tests {
             error: None,
             wav_bytes: Some(vec![0u8; 64]),
             steps: trace.into_steps_and_summary().0,
+            post_process_report: None,
+            dictionary_custom_count: 0,
+            dictionary_vocab_count: 0,
+            cloud_prompt_vocab_count: 0,
+            cloud_prompt_session_count: 0,
+            auto_learn_enabled: true,
+            auto_learn_queue_count: 0,
         });
         flush();
 

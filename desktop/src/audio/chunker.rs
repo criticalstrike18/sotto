@@ -150,8 +150,7 @@ fn plan_chunk_split_impl<T>(
         ((min_chunk_ms as u64 * TARGET_SAMPLE_RATE as u64) / 1000) as usize;
 
     // First choice: the latest deliberate pause between the soft threshold and
-    // the hard ceiling. That is the "send up to the last visible long pause"
-    // rule from the design discussion.
+    // the hard ceiling (cutting at midpoint for >=150ms lead-in on chunk k+1).
     if let Some(pause) = find_last_pause(
         samples,
         hard_samples.min(samples.len()),
@@ -159,8 +158,6 @@ fn plan_chunk_split_impl<T>(
         min_pause_ms,
         frame_rms_fn,
     ) {
-        // A pause from before the soft budget is not useful: sealing there
-        // would create a small chunk and leave the budget almost untouched.
         if pause.sample_index >= soft_samples {
             return Some(pause);
         }
@@ -184,8 +181,27 @@ fn plan_chunk_split_impl<T>(
         }
     }
 
+    // Last resort: snap hard cut to the lowest-energy 10ms frame within the last 1.0s
+    // so syllables are least likely to be clipped right at `hard_samples`.
+    let snap_window = (TARGET_SAMPLE_RATE as usize).min(hard_samples / 4);
+    let snap_start = hard_samples.saturating_sub(snap_window);
+    let snap_frame = ((TARGET_SAMPLE_RATE as u64 * 10) / 1000) as usize;
+    let mut best_idx = hard_samples.max(1);
+    let mut best_rms = f32::INFINITY;
+    if snap_frame > 0 && hard_samples <= samples.len() && hard_samples >= snap_start + snap_frame {
+        let mut pos = snap_start;
+        while pos + snap_frame <= hard_samples {
+            let rms = frame_rms_fn(&samples[pos..pos + snap_frame]);
+            if rms < best_rms {
+                best_rms = rms;
+                best_idx = pos + snap_frame / 2;
+            }
+            pos += snap_frame;
+        }
+    }
+
     Some(SplitPlan {
-        sample_index: hard_samples.max(1),
+        sample_index: best_idx.max(1),
         reason: SplitReason::HardLimit,
         pause_ms: 0,
     })
@@ -286,10 +302,14 @@ fn consider_run(
     if pause_samples < min_pause_samples || end < min_chunk_samples {
         return;
     }
-    // The latest qualifying run wins; it is closest to the budget ceiling.
-    if best.map(|b| end > b.sample_index).unwrap_or(true) {
+    // Split at the pause midpoint (retaining at least 150ms lead-in for chunk k+1 when
+    // available) so the next chunk never starts flush on a consonant.
+    let midpoint = start + pause_samples / 2;
+    let lead_in_cap = end.saturating_sub((TARGET_SAMPLE_RATE as usize * 150) / 1000);
+    let cut = midpoint.min(lead_in_cap.max(start));
+    if best.map(|b| cut > b.sample_index).unwrap_or(true) {
         *best = Some(SplitPlan {
-            sample_index: end,
+            sample_index: cut,
             reason: SplitReason::Pause,
             pause_ms: (pause_samples as u64 * 1000 / TARGET_SAMPLE_RATE as u64) as u32,
         });
@@ -477,9 +497,10 @@ mod tests {
 
         let plan = plan_chunk_split(&audio, soft, hard, 300, 150, 1000).expect("pause split");
         assert_eq!(plan.reason, SplitReason::Pause);
-        let expected = ((2.0 + 0.4 + 2.0 + 0.5) * SR as f32) as usize;
+        // Midpoint of the 0.5s pause spanning [4.4s, 4.9s] is ~4.65s (giving chunk k+1 ~250ms lead-in).
+        let expected = ((2.0 + 0.4 + 2.0 + 0.25) * SR as f32) as usize;
         assert!(
-            (plan.sample_index as i64 - expected as i64).abs() <= 64,
+            (plan.sample_index as i64 - expected as i64).abs() <= 320,
             "split {} expected ~{}",
             plan.sample_index,
             expected
@@ -503,7 +524,8 @@ mod tests {
         let audio = speech(4.0);
         let plan = plan_chunk_split(&audio, soft, hard, 300, 150, 1000).expect("hard split");
         assert_eq!(plan.reason, SplitReason::HardLimit);
-        assert_eq!(plan.sample_index, samples_for_wav_bytes(hard));
+        let hard_samples = samples_for_wav_bytes(hard);
+        assert!(plan.sample_index <= hard_samples && plan.sample_index >= hard_samples - SR);
     }
 
     #[test]
@@ -573,8 +595,8 @@ mod tests {
         assert_eq!(plan.reason, SplitReason::Pause);
         let split_sec = plan.sample_index as f32 / SR as f32;
         assert!(
-            (split_sec - 4.7).abs() < 0.25,
-            "expected split around 4.7s pause, got {}s",
+            (split_sec - 4.4).abs() < 0.35,
+            "expected split around 4.4s pause midpoint, got {}s",
             split_sec
         );
     }

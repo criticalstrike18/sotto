@@ -5,7 +5,7 @@
 import { Theme } from "theme.slint";
 
 export component TabBar inherits Rectangle {
-    in property <[string]> labels: ["Dictations", "Providers", "Customization"];
+    in property <[string]> labels: ["Dictations", "Providers", "Customization", "About"];
     in-out property <int> active-tab: 0;
 
     out property <length> bar-h: self.height;
@@ -16,7 +16,7 @@ export component TabBar inherits Rectangle {
     }
 
     height: 36px;
-    width: 410px;
+    width: 496px;
     background: Theme.chrome-bg;
     border-radius: Theme.radius-pill;
     border-width: 1px;

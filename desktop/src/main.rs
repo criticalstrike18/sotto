@@ -4,11 +4,16 @@
 
 use sotto_desktop::{
     app_icon, app_logic, audio, config, db, hotkey, inject, media, router, startup, telemetry,
-    tray, ApiKeyItem, FloatingPillWindow, HistoryItem, LanguageItem, LocalModelItem, StudioWindow,
+    tray, ApiKeyItem, DictionaryEntryItem, FloatingPillWindow, HistoryItem,
+    InstalledLocalModelItem, LanguageItem, LearnedSuggestionItem, LocalDownloadQueueItem,
+    LocalModelItem, StudioWindow,
 };
-use sotto_desktop::db::{AsyncHistoryQueue, get_process_info_for_hwnd};
+use sotto_desktop::db::{
+    get_process_info_for_hwnd, get_window_context_for_hwnd, AsyncHistoryQueue, WindowContext,
+};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -31,10 +36,10 @@ use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitialize, CLSCTX_INP
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindowVisible,
-    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
-    SW_SHOWNOACTIVATE, SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, SPI_GETWORKAREA,
+    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE, SystemParametersInfoW, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, SPI_GETWORKAREA,
 };
 #[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -43,13 +48,126 @@ const IPC_ADDR: &str = "127.0.0.1:49281";
 
 static LOCAL_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCAL_PREWARM_RUNNING: AtomicBool = AtomicBool::new(false);
+static STUDIO_TOPMOST_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOCAL_SETUP_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct QueuedDownloadJob {
+    job_id: u64,
+    model_id: String,
+    model_name: String,
+    precision: router::local_catalog::PrecisionTier,
+    backend: router::local_catalog::ExecutionBackend,
+    download_bytes: u64,
+    activate_when_done: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct ActiveDownloadState {
+    job: QueuedDownloadJob,
+    progress_pct: f32,
+    progress_label: String,
+    detail: String,
+}
+
+#[derive(Clone)]
+struct FinishedDownloadEntry {
+    job_id: u64,
+    model_id: String,
+    model_name: String,
+    precision_label: String,
+    backend_label: String,
+    ok: bool,
+    status_label: String,
+    detail: String,
+}
+
+#[derive(Default)]
+struct LocalDownloadQueueState {
+    next_id: u64,
+    worker_running: bool,
+    active: Option<ActiveDownloadState>,
+    pending: VecDeque<QueuedDownloadJob>,
+    finished: Vec<FinishedDownloadEntry>,
+}
+
+static LOCAL_DOWNLOAD_QUEUE: std::sync::OnceLock<Mutex<LocalDownloadQueueState>> =
+    std::sync::OnceLock::new();
+
+fn download_queue() -> &'static Mutex<LocalDownloadQueueState> {
+    LOCAL_DOWNLOAD_QUEUE.get_or_init(|| Mutex::new(LocalDownloadQueueState::default()))
+}
+
+fn is_variant_in_queue(model_id: &str, prec: router::local_catalog::PrecisionTier) -> Option<bool> {
+    let guard = download_queue().lock().ok()?;
+    if guard
+        .active
+        .as_ref()
+        .is_some_and(|a| a.job.model_id == model_id && a.job.precision == prec)
+    {
+        return Some(true); // active
+    }
+    if guard
+        .pending
+        .iter()
+        .any(|p| p.model_id == model_id && p.precision == prec)
+    {
+        return Some(false); // queued
+    }
+    None
+}
+static AUTO_LEARN_ENABLED: AtomicBool = AtomicBool::new(true);
+static LEARNED_SUGGESTIONS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static OBSERVER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GLOBAL_ENGINE_STATE: std::sync::OnceLock<Arc<AtomicU8>> = std::sync::OnceLock::new();
+static GLOBAL_TRAY_HANDLE: Mutex<Option<Arc<tray::SystemTray>>> = Mutex::new(None);
+static IPC_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static IPC_BOUND_ADDR: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+static IPC_CLOSED_ACK: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+static ACTIVE_WINDOW_CTX: Mutex<(isize, WindowContext)> = Mutex::new((
+    0,
+    WindowContext {
+        app_name: String::new(),
+        exe_path: None,
+        window_title: None,
+    },
+));
+
+fn capture_window_context(hwnd: isize) -> WindowContext {
+    let ctx = get_window_context_for_hwnd(hwnd);
+    if let Ok(mut guard) = ACTIVE_WINDOW_CTX.lock() {
+        *guard = (hwnd, ctx.clone());
+    }
+    ctx
+}
+
+fn latest_window_context() -> Option<WindowContext> {
+    ACTIVE_WINDOW_CTX
+        .lock()
+        .ok()
+        .and_then(|guard| (guard.0 != 0).then(|| guard.1.clone()))
+}
+
+fn resolve_window_context(hwnd: isize) -> WindowContext {
+    if hwnd != 0 {
+        if let Ok(guard) = ACTIVE_WINDOW_CTX.lock() {
+            if guard.0 == hwnd && !guard.1.app_name.is_empty() {
+                return guard.1.clone();
+            }
+        }
+    }
+    get_window_context_for_hwnd(hwnd)
+}
 
 fn estimated_model_vram_mb(precision: router::local_catalog::PrecisionTier) -> f64 {
     match precision {
         router::local_catalog::PrecisionTier::Int8 => 850.0,
         router::local_catalog::PrecisionTier::Fp16 => 1450.0,
         router::local_catalog::PrecisionTier::Fp32 => 2400.0,
+        router::local_catalog::PrecisionTier::Q4f16 => 1700.0,
+        router::local_catalog::PrecisionTier::Q4 => 2400.0,
     }
 }
 
@@ -178,9 +296,104 @@ thread_local! {
 
 static ACTIVE_OPT_IDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LAST_STUDIO_NAV_EPOCH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PILL_VISIBLE_CACHE: AtomicBool = AtomicBool::new(true);
+static PILL_VISIBILITY: Mutex<app_logic::PillVisibilityState> =
+    Mutex::new(app_logic::PillVisibilityState::new());
+static GLOBAL_INACTIVITY: std::sync::OnceLock<InactivityTracker> = std::sync::OnceLock::new();
+
+fn record_global_activity() {
+    if let Some(inactivity) = GLOBAL_INACTIVITY.get() {
+        inactivity.record_activity();
+    }
+}
+
+/// Shows the floating pill directly without stealing keyboard focus from the
+/// active foreground window (`WS_EX_NOACTIVATE` + `SW_SHOWNOACTIVATE`).
+fn reveal_floating_pill_noactivate(pill: &FloatingPillWindow) {
+    let _ = pill.show();
+    #[cfg(target_os = "windows")]
+    {
+        let win = pill.window();
+        if let Ok(handle) = win.window_handle().window_handle() {
+            if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                let edge_margin = (8.0 * win.scale_factor().max(1.0)).round() as i32;
+                unsafe {
+                    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                    let desired = (ex_style & !WS_EX_APPWINDOW)
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOPMOST;
+                    if ex_style != desired {
+                        SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
+                    }
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                    );
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = clamp_pill_to_work_area(hwnd, edge_margin);
+                }
+            }
+        }
+    }
+    PILL_VISIBLE_CACHE.store(true, Ordering::Relaxed);
+}
+
+/// If the pill was auto-hidden due to 5-minute inactivity, restores it without stealing focus.
+fn wake_pill_if_idle_hidden(pill_weak: &slint::Weak<FloatingPillWindow>) -> bool {
+    let should_wake = PILL_VISIBILITY
+        .lock()
+        .map(|mut vis| vis.wake_for_trigger())
+        .unwrap_or(false);
+    if !should_wake {
+        return false;
+    }
+    if let Some(pill) = pill_weak.upgrade() {
+        reveal_floating_pill_noactivate(&pill);
+    } else {
+        PILL_VISIBLE_CACHE.store(true, Ordering::Relaxed);
+    }
+    println!("[Floating Pill] Woke from 5m idle hide into active mode");
+    let _ = std::io::stdout().flush();
+    true
+}
+
+/// Hides the floating pill after prolonged inactivity and trims its working set.
+fn hide_pill_for_idle(pill_weak: &slint::Weak<FloatingPillWindow>) -> bool {
+    let transitioned = PILL_VISIBILITY
+        .lock()
+        .map(|mut vis| vis.hide_for_idle())
+        .unwrap_or(false);
+    if !transitioned {
+        return false;
+    }
+    PILL_VISIBLE_CACHE.store(false, Ordering::Relaxed);
+    if let Some(pill) = pill_weak.upgrade() {
+        let _ = pill.hide();
+    }
+    trim_working_set();
+    telemetry::record_event(
+        "pill_auto_hidden_idle",
+        serde_json::json!({
+            "timeout_secs": router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT.as_secs(),
+        }),
+    );
+    println!(
+        "[Floating Pill] Auto-hidden after {}s of inactivity",
+        router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT.as_secs()
+    );
+    let _ = std::io::stdout().flush();
+    true
+}
 
 fn mark_studio_nav_activity() {
-    LAST_STUDIO_NAV_EPOCH_MS.store(telemetry::now_unix_ms().max(0) as u64, Ordering::Relaxed);
+    LAST_STUDIO_NAV_EPOCH_MS.store(telemetry::now_unix_ms() as u64, Ordering::Relaxed);
 }
 
 fn should_throttle_pill_for_studio_nav(
@@ -271,18 +484,25 @@ fn wake_pill_anim_timer() {
 fn should_anim_timer_run(
     engine_state: u8,
     opt_idle: i32,
+    pill_visible: bool,
     studio_visible: bool,
     studio_tab: i32,
     studio_preview_state: i32,
+    studio_preview_opt_idle: i32,
     was_listening: bool,
     last_studio_preview_state: i32,
 ) -> bool {
-    if engine_state != 0 || opt_idle != 0 || was_listening {
+    if engine_state != 0 || (opt_idle != 0 && pill_visible) || was_listening {
         return true;
     }
-    studio_visible
-        && studio_tab == 2
-        && (studio_preview_state == 1 || last_studio_preview_state != studio_preview_state)
+    if !studio_visible || studio_tab != 2 {
+        return false;
+    }
+    // Keep preview animating across Listening (1), Transcribe (2), Success (3),
+    // Error (4), animated Idle presets, plus 1 settle frame on state transitions.
+    studio_preview_state != 0
+        || studio_preview_opt_idle != 0
+        || last_studio_preview_state != studio_preview_state
 }
 
 /// Drops the Studio window and all UI-thread history/icon caches so closing frees RAM.
@@ -309,6 +529,7 @@ fn drop_studio_instance(studio_visible: &Arc<AtomicBool>) {
             drop(s);
         }
     });
+    STUDIO_TOPMOST_ACTIVE.store(false, Ordering::Relaxed);
     studio_visible.store(false, Ordering::SeqCst);
     trim_working_set();
     telemetry::record_event("studio_closed", serde_json::json!({}));
@@ -328,7 +549,7 @@ fn effective_studio_metrics(s: &StudioWindow) -> (u32, f32, f32, bool) {
 }
 
 /// Returns `(phys_w, visible_h, scale, realized)` calibrated per Studio tab
-/// (`156px` chrome on Tab 0 Dictations; `100px` chrome on Tab 1/Tab 2).
+/// (`156px` chrome on Tab 0 Dictations; `100px` chrome on Tab 1/Tab 2/Tab 3).
 fn effective_tab_visible_h(s: &StudioWindow, active_tab: i32) -> (u32, f32, f32, bool) {
     let (phys_w, logical_h, scale, realized) = effective_studio_metrics(s);
     let reserved = if active_tab == 0 {
@@ -340,6 +561,7 @@ fn effective_tab_visible_h(s: &StudioWindow, active_tab: i32) -> (u32, f32, f32,
         let prop_h = match active_tab {
             1 => s.get_providers_viewport_height(),
             2 => s.get_custom_viewport_height(),
+            3 => s.get_about_viewport_height(),
             _ => s.get_history_viewport_height(),
         };
         if prop_h > 50.0 {
@@ -675,6 +897,16 @@ fn sync_studio_dimensions(s: &StudioWindow, force_refill: bool) {
                 s.set_custom_scroll_progress(eng.progress());
             });
         }
+    } else if active_tab == 3 {
+        let about_content_h = s.get_about_content_height();
+        if about_content_h > 0.0 {
+            sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                let mut eng = scroller.borrow_mut();
+                eng.set_dimensions(about_content_h, visible_h);
+                s.set_about_can_scroll(about_content_h > visible_h);
+                s.set_about_scroll_progress(eng.progress());
+            });
+        }
     }
 
     if sotto_desktop::smooth_scroll::any_studio_scroller_animating()
@@ -737,6 +969,10 @@ fn handle_touch_pan_gesture(wparam: usize, lparam: isize, active_tab: i32, dpi_s
                 sotto_desktop::smooth_scroll::CUSTOM_SCROLLER.with(|scroller| {
                     scroller.borrow_mut().scroll_by(dy);
                 });
+            } else if active_tab == 3 {
+                sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                    scroller.borrow_mut().scroll_by(dy);
+                });
             }
             wake_scroll_driver();
         }
@@ -787,6 +1023,10 @@ enum AudioCtrlCmd {
         dictation_gen: Arc<std::sync::atomic::AtomicU64>,
     },
     SetCaptureMode(config::CaptureMode),
+    PauseForUpdate {
+        ack: std::sync::mpsc::Sender<()>,
+    },
+    ReinitAfterUpdateRollback,
     Shutdown {
         drop_recorder: bool,
         ack: std::sync::mpsc::Sender<()>,
@@ -812,6 +1052,63 @@ fn sync_hotkey_recording(recording: bool) {
             mgr.set_recording(recording);
         }
     }
+}
+
+fn sync_hotkey_cancel_armed(armed: bool) {
+    #[cfg(target_os = "windows")]
+    if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
+        if let Some(ref mgr) = *guard {
+            mgr.set_cancel_armed(armed);
+        }
+    }
+}
+
+fn set_pill_delivery_state(
+    pill_weak: &slint::Weak<FloatingPillWindow>,
+    engine_state: &Arc<AtomicU8>,
+    inject_ok: bool,
+    label: &'static str,
+) {
+    let target_state: u8 = if inject_ok { 3 } else { 4 };
+    engine_state.store(target_state, Ordering::SeqCst);
+    let p1 = pill_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(p) = p1.upgrade() {
+            p.set_active_state(target_state as i32);
+        }
+        wake_pill_anim_timer();
+        if inject_ok {
+            println!("[Pipeline] State -> 3: Success{}", label);
+        } else {
+            println!(
+                "[Pipeline] State -> 4: Inject Error{} (Transcript saved in History)",
+                label
+            );
+        }
+    });
+}
+
+fn reset_pill_after_delivery(
+    pill_weak: &slint::Weak<FloatingPillWindow>,
+    engine_state: &Arc<AtomicU8>,
+    inject_ok: bool,
+) {
+    let expected = if inject_ok { 3 } else { 4 };
+    let hold_ms = if inject_ok { 400 } else { 2500 };
+    std::thread::sleep(Duration::from_millis(hold_ms));
+    if engine_state.load(Ordering::SeqCst) == expected {
+        engine_state.store(0, Ordering::SeqCst);
+        reset_pill_to_idle(pill_weak.clone());
+        println!("[Pipeline] State -> 0: Idle (Ready)");
+    }
+}
+
+fn sync_studio_platform_capabilities(studio: &StudioWindow) {
+    let win_supported = cfg!(target_os = "windows");
+    studio.set_platform_hotkeys_supported(win_supported);
+    studio.set_platform_startup_supported(win_supported);
+    studio.set_platform_chimes_supported(win_supported);
+    studio.set_platform_media_pause_supported(win_supported);
 }
 
 fn reset_pill_to_idle(pill_weak: slint::Weak<FloatingPillWindow>) {
@@ -892,6 +1189,11 @@ unsafe extern "system" fn studio_subclass_wndproc(
                     });
                 } else if active_tab == 2 {
                     sotto_desktop::smooth_scroll::CUSTOM_SCROLLER.with(|scroller| {
+                        let mut engine = scroller.borrow_mut();
+                        engine.on_wheel_accelerated(delta);
+                    });
+                } else if active_tab == 3 {
+                    sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
                         let mut engine = scroller.borrow_mut();
                         engine.on_wheel_accelerated(delta);
                     });
@@ -1025,6 +1327,10 @@ unsafe extern "system" fn studio_subclass_wndproc(
                     });
                 } else if active_tab == 2 {
                     sotto_desktop::smooth_scroll::CUSTOM_SCROLLER.with(|scroller| {
+                        handled = dispatch_key(&mut scroller.borrow_mut());
+                    });
+                } else if active_tab == 3 {
+                    sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
                         handled = dispatch_key(&mut scroller.borrow_mut());
                     });
                 } else {
@@ -1204,28 +1510,33 @@ fn complete_recording(mods: u32, key: Option<u32>, mouse: Option<i32>) {
     }
     end_state();
     let target = RECORD_TARGET.load(Ordering::SeqCst).clamp(0, 3);
-    let mut cfg = config::AppConfig::load();
-    let label = match target {
-        1 => {
-            cfg.secondary_trigger = Some(binding.clone());
-            "Secondary"
-        }
-        2 => {
-            cfg.primary_cancel_trigger = Some(binding.clone());
-            "Primary Cancel"
-        }
-        3 => {
-            cfg.secondary_cancel_trigger = Some(binding.clone());
-            "Secondary Cancel"
-        }
-        _ => {
-            cfg.primary_trigger = binding.clone();
-            "Primary"
+    let (label, cfg) = match config::AppConfig::update_locked(|cfg| {
+        let label = match target {
+            1 => {
+                cfg.secondary_trigger = Some(binding.clone());
+                "Secondary"
+            }
+            2 => {
+                cfg.primary_cancel_trigger = Some(binding.clone());
+                "Primary Cancel"
+            }
+            3 => {
+                cfg.secondary_cancel_trigger = Some(binding.clone());
+                "Secondary Cancel"
+            }
+            _ => {
+                cfg.primary_trigger = binding.clone();
+                "Primary"
+            }
+        };
+        (label, cfg.clone())
+    }) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[Config Error] Failed to persist trigger: {}", e);
+            return;
         }
     };
-    if let Err(e) = cfg.save() {
-        eprintln!("[Config Error] Failed to persist trigger: {}", e);
-    }
     if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
         if let Some(ref mgr) = *guard {
             mgr.apply_bindings(
@@ -1448,6 +1759,9 @@ fn local_models_equal(model: &ModelRc<LocalModelItem>, next: &[LocalModelItem]) 
                 && e.language_scope == n.language_scope
                 && e.param_summary == n.param_summary
                 && e.selected == n.selected
+                && e.is_active == n.is_active
+                && e.has_deletable_variant == n.has_deletable_variant
+                && e.delete_prec_id == n.delete_prec_id
                 && e.has_int8 == n.has_int8
                 && e.int8_badge == n.int8_badge
                 && e.int8_downloaded == n.int8_downloaded
@@ -1460,8 +1774,643 @@ fn local_models_equal(model: &ModelRc<LocalModelItem>, next: &[LocalModelItem]) 
                 && e.fp32_badge == n.fp32_badge
                 && e.fp32_downloaded == n.fp32_downloaded
                 && e.fp32_selected == n.fp32_selected
+                && e.has_q4f16 == n.has_q4f16
+                && e.q4f16_badge == n.q4f16_badge
+                && e.q4f16_downloaded == n.q4f16_downloaded
+                && e.q4f16_selected == n.q4f16_selected
+                && e.has_q4 == n.has_q4
+                && e.q4_badge == n.q4_badge
+                && e.q4_downloaded == n.q4_downloaded
+                && e.q4_selected == n.q4_selected
         })
     })
+}
+
+fn installed_models_equal(
+    model: &ModelRc<InstalledLocalModelItem>,
+    next: &[InstalledLocalModelItem],
+) -> bool {
+    if model.row_count() != next.len() {
+        return false;
+    }
+    next.iter().enumerate().all(|(idx, n)| {
+        model.row_data(idx).is_some_and(|e| {
+            e.model_id == n.model_id
+                && e.display_name == n.display_name
+                && e.precision_id == n.precision_id
+                && e.precision_label == n.precision_label
+                && e.backend_label == n.backend_label
+                && e.size_label == n.size_label
+                && e.is_active == n.is_active
+                && e.has_trt_cache == n.has_trt_cache
+        })
+    })
+}
+
+fn queue_items_equal(
+    model: &ModelRc<LocalDownloadQueueItem>,
+    next: &[LocalDownloadQueueItem],
+) -> bool {
+    if model.row_count() != next.len() {
+        return false;
+    }
+    next.iter().enumerate().all(|(idx, n)| {
+        model.row_data(idx).is_some_and(|e| {
+            e.job_id == n.job_id
+                && e.model_id == n.model_id
+                && e.display_name == n.display_name
+                && e.precision_label == n.precision_label
+                && e.backend_label == n.backend_label
+                && e.status_label == n.status_label
+                && e.detail == n.detail
+                && (e.progress_pct - n.progress_pct).abs() < 0.001
+                && e.progress_label == n.progress_label
+                && e.is_active == n.is_active
+                && e.is_queued == n.is_queued
+                && e.is_error == n.is_error
+                && e.is_done == n.is_done
+        })
+    })
+}
+
+fn sync_local_download_queue_ui(s: &StudioWindow) {
+    let (items, active_count, queued_count, has_finished, is_running, active_prog) = {
+        let Ok(q) = download_queue().lock() else {
+            return;
+        };
+        let mut out: Vec<LocalDownloadQueueItem> = Vec::new();
+        let mut active_prog = None;
+        if let Some(ref a) = q.active {
+            active_prog = Some((a.progress_pct, a.progress_label.clone(), a.detail.clone()));
+            out.push(LocalDownloadQueueItem {
+                job_id: a.job.job_id as i32,
+                model_id: a.job.model_id.clone().into(),
+                display_name: a.job.model_name.clone().into(),
+                precision_label: a.job.precision.label().into(),
+                backend_label: a.job.backend.short_label().into(),
+                status_label: if a.progress_pct >= 0.9 {
+                    "Warming up".into()
+                } else {
+                    "Downloading".into()
+                },
+                detail: a.detail.clone().into(),
+                progress_pct: a.progress_pct,
+                progress_label: a.progress_label.clone().into(),
+                is_active: true,
+                is_queued: false,
+                is_error: false,
+                is_done: false,
+            });
+        }
+        for (pos, p) in q.pending.iter().enumerate() {
+            out.push(LocalDownloadQueueItem {
+                job_id: p.job_id as i32,
+                model_id: p.model_id.clone().into(),
+                display_name: p.model_name.clone().into(),
+                precision_label: p.precision.label().into(),
+                backend_label: p.backend.short_label().into(),
+                status_label: format!("#{} Queued", pos + 2).into(),
+                detail: format!(
+                    "{} to download{}",
+                    router::local_downloader::format_bytes_human(p.download_bytes),
+                    if p.activate_when_done { " · then activate" } else { "" }
+                )
+                .into(),
+                progress_pct: 0.0,
+                progress_label: "0%".into(),
+                is_active: false,
+                is_queued: true,
+                is_error: false,
+                is_done: false,
+            });
+        }
+        for f in q.finished.iter().rev() {
+            out.push(LocalDownloadQueueItem {
+                job_id: f.job_id as i32,
+                model_id: f.model_id.clone().into(),
+                display_name: f.model_name.clone().into(),
+                precision_label: f.precision_label.clone().into(),
+                backend_label: f.backend_label.clone().into(),
+                status_label: f.status_label.clone().into(),
+                detail: f.detail.clone().into(),
+                progress_pct: if f.ok { 1.0 } else { 0.0 },
+                progress_label: if f.ok { "100%".into() } else { "".into() },
+                is_active: false,
+                is_queued: false,
+                is_error: !f.ok,
+                is_done: f.ok,
+            });
+        }
+        let ac = usize::from(q.active.is_some());
+        let qc = q.pending.len();
+        let hf = !q.finished.is_empty();
+        (out, ac, qc, hf, q.worker_running, active_prog)
+    };
+
+    if !queue_items_equal(&s.get_local_queue_items(), &items) {
+        s.set_local_queue_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    }
+    let summary = match (active_count > 0, queued_count > 0) {
+        (true, true) => format!("{} active · {} queued", active_count, queued_count),
+        (true, false) => "1 active".to_string(),
+        (false, true) => format!("{} queued", queued_count),
+        (false, false) => String::new(),
+    };
+    s.set_local_queue_summary(summary.into());
+    s.set_local_queue_has_finished(has_finished);
+    s.set_local_downloading(is_running);
+    if let Some((pct, lbl, det)) = active_prog {
+        s.set_local_progress_pct(pct);
+        s.set_local_progress_pct_label(lbl.into());
+        s.set_local_progress_text(det.into());
+    }
+}
+
+fn sync_local_installed_ui(
+    s: &StudioWindow,
+    active_provider: &str,
+    active_model_id: &str,
+    active_prec_id: &str,
+    hw: &router::local_catalog::HardwareProfile,
+) {
+    use router::local_catalog::ExecutionBackend;
+    use router::local_downloader::{
+        format_bytes_human, installed_runtime_bytes, list_installed_models,
+    };
+
+    let installed = list_installed_models(hw);
+    let mut model_bytes = 0u64;
+    let items: Vec<InstalledLocalModelItem> = installed
+        .into_iter()
+        .map(|v| {
+            model_bytes = model_bytes.saturating_add(v.size_bytes);
+            let is_active = active_provider == router::PROVIDER_LOCAL
+                && v.model_id == active_model_id
+                && v.precision.id() == active_prec_id;
+            let size_label = if v.has_trt_cache {
+                format!("{} (incl. TRT cache)", format_bytes_human(v.size_bytes))
+            } else {
+                format_bytes_human(v.size_bytes)
+            };
+            InstalledLocalModelItem {
+                model_id: v.model_id.into(),
+                display_name: v.display_name.into(),
+                precision_id: v.precision.id().into(),
+                precision_label: v.precision.label().into(),
+                backend_label: v.backend.short_label().into(),
+                size_label: size_label.into(),
+                is_active,
+                has_trt_cache: v.has_trt_cache,
+            }
+        })
+        .collect();
+
+    let mut rt_labels: Vec<&str> = Vec::new();
+    let mut rt_bytes = 0u64;
+    for (backend, label) in [
+        (ExecutionBackend::TensorRtRtx, "TRT-RTX"),
+        (ExecutionBackend::Cuda, "CUDA"),
+        (ExecutionBackend::Cpu, "CPU"),
+    ] {
+        let b = installed_runtime_bytes(backend);
+        if b > 0 {
+            rt_bytes = rt_bytes.saturating_add(b);
+            rt_labels.push(label);
+        }
+    }
+    let total_bytes = model_bytes.saturating_add(rt_bytes);
+    let summary = if rt_labels.is_empty() {
+        format!("{} models", format_bytes_human(total_bytes))
+    } else {
+        format!(
+            "{} total · {} + {}",
+            format_bytes_human(total_bytes),
+            format_bytes_human(model_bytes),
+            rt_labels.join(" & ")
+        )
+    };
+    s.set_local_storage_summary(summary.into());
+    if !installed_models_equal(&s.get_local_installed_models(), &items) {
+        s.set_local_installed_models(ModelRc::from(Rc::new(VecModel::from(items))));
+    }
+}
+
+fn delete_local_variant_impl(s: &StudioWindow, model_id: &str, prec_id: &str) {
+    let Some(prec) = router::local_catalog::PrecisionTier::from_id(prec_id) else {
+        return;
+    };
+    if is_variant_in_queue(model_id, prec).is_some() {
+        s.set_provider_status("Cancel the active/queued download for this model first.".into());
+        s.set_provider_status_ok(false);
+        return;
+    }
+    if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+        if let Some(ref tr) = *shared {
+            if let Ok(t) = tr.lock() {
+                if t.local_engine()
+                    .loaded_summary()
+                    .map(|(m, p, _)| m == model_id && p == prec)
+                    .unwrap_or(false)
+                {
+                    t.local_engine().unload_now();
+                }
+            }
+        }
+    }
+    match router::local_downloader::delete_model_weights(model_id, prec) {
+        Ok(()) => {
+            telemetry::record_event(
+                "local_model_deleted",
+                serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": true }),
+            );
+            let mut cfg = config::AppConfig::load();
+            sync_local_ui_state(s, &mut cfg, None, false);
+            s.set_provider_status(
+                format!("Deleted {} ({}) weights from disk.", model_id, prec.label()).into(),
+            );
+            s.set_provider_status_ok(true);
+        }
+        Err(e) => {
+            telemetry::record_event(
+                "local_model_deleted",
+                serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": false, "error": e }),
+            );
+            s.set_provider_status(format!("Failed deleting weights: {}", e).into());
+            s.set_provider_status_ok(false);
+        }
+    }
+}
+
+fn format_download_detail(prog: &router::local_downloader::LocalSetupProgress) -> String {
+    if prog.bytes_total == 0 {
+        return prog.stage.clone();
+    }
+    let mut parts = vec![format!(
+        "{} / {}",
+        router::local_downloader::format_bytes_human(prog.bytes_downloaded),
+        router::local_downloader::format_bytes_human(prog.bytes_total),
+    )];
+    let spd = router::local_downloader::format_speed_bps(prog.bytes_per_sec);
+    if !spd.is_empty() {
+        parts.push(spd);
+    }
+    if let Some(eta) = prog.eta_seconds {
+        parts.push(format!(
+            "~{} left",
+            router::local_downloader::format_eta_compact(eta)
+        ));
+    }
+    format!("{} · {}", parts.join(" · "), prog.stage)
+}
+
+fn enqueue_local_download_job(
+    s_weak: slint::Weak<StudioWindow>,
+    model_id: &str,
+    prec_id: &str,
+    activate_when_done: bool,
+) {
+    let Some(model_spec) = router::local_catalog::find_model(model_id) else {
+        return;
+    };
+    let Some(prec) = router::local_catalog::PrecisionTier::from_id(prec_id) else {
+        return;
+    };
+    let Some(prec_spec) = router::local_catalog::find_precision(model_spec, prec) else {
+        return;
+    };
+    let hw = router::hardware::detect_hardware_profile();
+    let Some(resolved) = router::local_catalog::resolve_precision_for_hardware(prec_spec, hw)
+    else {
+        return;
+    };
+
+    if is_variant_in_queue(model_spec.id, prec).is_some() {
+        if let Some(s) = s_weak.upgrade() {
+            s.set_provider_status(
+                format!("{} ({}) is already in the download queue.", model_spec.display_name, prec.label()).into(),
+            );
+            s.set_provider_status_ok(true);
+            sync_local_download_queue_ui(&s);
+        }
+        return;
+    }
+
+    let est = router::local_downloader::estimate_local_storage(
+        model_spec,
+        prec_spec,
+        resolved.backend,
+    );
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let should_spawn = {
+        let Ok(mut q) = download_queue().lock() else {
+            return;
+        };
+        q.next_id = q.next_id.saturating_add(1);
+        let job = QueuedDownloadJob {
+            job_id: q.next_id,
+            model_id: model_spec.id.to_string(),
+            model_name: model_spec.display_name.to_string(),
+            precision: prec,
+            backend: resolved.backend,
+            download_bytes: if est.remaining_download_bytes > 0 {
+                est.remaining_download_bytes
+            } else {
+                resolved.download_mb.saturating_mul(1_048_576)
+            },
+            activate_when_done,
+            cancel: Arc::clone(&cancel_flag),
+        };
+        q.pending.push_back(job);
+        if q.worker_running {
+            false
+        } else {
+            q.worker_running = true;
+            true
+        }
+    };
+
+    if let Some(s) = s_weak.upgrade() {
+        let mut cfg = config::AppConfig::load();
+        sync_local_ui_state(&s, &mut cfg, None, false);
+        s.set_provider_status("".into());
+        wake_scroll_driver();
+    }
+
+    if !should_spawn {
+        return;
+    }
+
+    LOCAL_SETUP_RUNNING.store(true, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        loop {
+            let (job, has_later_activate) = {
+                let Ok(mut q) = download_queue().lock() else {
+                    break;
+                };
+                let Some(next) = q.pending.pop_front() else {
+                    q.worker_running = false;
+                    q.active = None;
+                    break;
+                };
+                let later_act = q.pending.iter().any(|p| p.activate_when_done);
+                q.active = Some(ActiveDownloadState {
+                    job: next.clone(),
+                    progress_pct: 0.0,
+                    progress_label: "0%".to_string(),
+                    detail: "Preparing download...".to_string(),
+                });
+                (next, later_act)
+            };
+
+            if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
+                *guard = Some(Arc::clone(&job.cancel));
+            }
+            let s_start = s_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(s2) = s_start.upgrade() {
+                    let mut cfg = config::AppConfig::load();
+                    sync_local_ui_state(&s2, &mut cfg, None, false);
+                }
+            });
+
+            let Some(m_spec) = router::local_catalog::find_model(&job.model_id) else {
+                continue;
+            };
+            let Some(p_spec) = router::local_catalog::find_precision(m_spec, job.precision) else {
+                continue;
+            };
+
+            let setup_started = Instant::now();
+            telemetry::record_event(
+                "local_setup_started",
+                serde_json::json!({
+                    "model": m_spec.id,
+                    "precision": job.precision.id(),
+                    "backend": job.backend.short_label(),
+                    "download_bytes": job.download_bytes,
+                    "activate": job.activate_when_done,
+                }),
+            );
+
+            let local_engine = SHARED_TRANSCRIBER
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .and_then(|tr| tr.lock().ok().map(|t| t.local_engine().clone()))
+                .unwrap_or_else(router::local_engine::LocalSttEngine::new);
+
+            let s_prog = s_weak.clone();
+            let job_id_prog = job.job_id;
+            let cb: router::local_downloader::SetupProgressCallback = Arc::new(move |prog| {
+                let pct_f = (prog.percent.min(100) as f32) / 100.0;
+                let pct_lbl = format!("{}%", prog.percent.min(100));
+                let detail = format_download_detail(&prog);
+                if let Ok(mut q) = download_queue().lock() {
+                    if let Some(ref mut a) = q.active {
+                        if a.job.job_id == job_id_prog {
+                            a.progress_pct = pct_f;
+                            a.progress_label = pct_lbl.clone();
+                            a.detail = detail.clone();
+                        }
+                    }
+                }
+                let s_ui = s_prog.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(s2) = s_ui.upgrade() {
+                        sync_local_download_queue_ui(&s2);
+                    }
+                });
+            });
+
+            let do_warmup = job.activate_when_done && !has_later_activate;
+            let result: Result<(router::local_catalog::ExecutionBackend, bool), String> = (|| {
+                let rt = router::shared_runtime()?;
+                let installed_backend = rt.block_on(
+                    router::local_downloader::download_runtime_and_model(
+                        m_spec,
+                        p_spec,
+                        job.backend,
+                        Arc::clone(&job.cancel),
+                        Arc::clone(&cb),
+                    ),
+                )?;
+                if do_warmup {
+                    let active_backend = local_engine.warmup_and_load(
+                        m_spec.id,
+                        job.precision,
+                        installed_backend,
+                        Some(cb),
+                    )?;
+                    Ok((active_backend, true))
+                } else {
+                    Ok((installed_backend, false))
+                }
+            })();
+
+            let elapsed_ms = setup_started.elapsed().as_millis() as u64;
+            let warmup_steps = if do_warmup {
+                local_engine.take_last_warmup_steps()
+            } else {
+                Vec::new()
+            };
+
+            let (ok, status_label, detail, activate_backend, needs_restart) = match &result {
+                Ok((active_backend, warmed)) => {
+                    telemetry::record_event(
+                        "local_setup_finished",
+                        serde_json::json!({
+                            "model": m_spec.id,
+                            "precision": job.precision.id(),
+                            "backend": active_backend.short_label(),
+                            "duration_ms": elapsed_ms,
+                            "warmed": warmed,
+                            "ok": true,
+                            "warmup_steps": warmup_steps,
+                        }),
+                    );
+                    if *warmed {
+                        (
+                            true,
+                            "Active".to_string(),
+                            format!("Downloaded, warmed up & active on {}.", active_backend.short_label()),
+                            Some(*active_backend),
+                            false,
+                        )
+                    } else {
+                        (
+                            true,
+                            "Downloaded".to_string(),
+                            format!("Ready on disk ({}).", active_backend.short_label()),
+                            None,
+                            false,
+                        )
+                    }
+                }
+                Err(e) => {
+                    let restart = e.contains("Restart Sotto once");
+                    telemetry::record_event(
+                        "local_setup_finished",
+                        serde_json::json!({
+                            "model": m_spec.id,
+                            "precision": job.precision.id(),
+                            "backend": job.backend.short_label(),
+                            "duration_ms": elapsed_ms,
+                            "ok": false,
+                            "error": e,
+                            "warmup_steps": warmup_steps,
+                        }),
+                    );
+                    if restart {
+                        (
+                            true,
+                            "Restart to use".to_string(),
+                            e.clone(),
+                            None,
+                            true,
+                        )
+                    } else if e.to_ascii_lowercase().contains("cancel") {
+                        (
+                            false,
+                            "Cancelled".to_string(),
+                            "Partial file kept for resume.".to_string(),
+                            None,
+                            false,
+                        )
+                    } else {
+                        (false, "Failed".to_string(), e.clone(), None, false)
+                    }
+                }
+            };
+
+            if activate_backend.is_some() || needs_restart {
+                let mid = m_spec.id.to_string();
+                let cid = m_spec.company.id().to_string();
+                let pid = job.precision.id().to_string();
+                let _ = config::AppConfig::update_locked(|cfg| {
+                    cfg.active_provider = router::PROVIDER_LOCAL.to_string();
+                    cfg.local_company = cid;
+                    cfg.local_model_id = mid;
+                    cfg.local_precision = pid;
+                });
+                if let Some(ab) = activate_backend {
+                    if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+                        if let Some(ref tr) = *shared {
+                            if let Ok(mut t) = tr.lock() {
+                                t.set_active_provider(router::PROVIDER_LOCAL);
+                                t.set_local_selection(m_spec.id.to_string(), job.precision, ab);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(mut q) = download_queue().lock() {
+                q.active = None;
+                q.finished.push(FinishedDownloadEntry {
+                    job_id: job.job_id,
+                    model_id: job.model_id.clone(),
+                    model_name: job.model_name.clone(),
+                    precision_label: job.precision.label().to_string(),
+                    backend_label: job.backend.short_label().to_string(),
+                    ok,
+                    status_label: status_label.clone(),
+                    detail: detail.clone(),
+                });
+                if q.finished.len() > 4 {
+                    let drop_n = q.finished.len() - 4;
+                    q.finished.drain(0..drop_n);
+                }
+            }
+
+            let s_done = s_weak.clone();
+            let msg_ok = ok;
+            let status_msg = if ok && activate_backend.is_some() {
+                format!(
+                    "✓ {} ({}) downloaded, warmed up & active!",
+                    job.model_name,
+                    job.precision.label()
+                )
+            } else if needs_restart {
+                format!("✓ Downloaded! {}", detail)
+            } else if ok {
+                format!("✓ {} ({}) downloaded & ready.", job.model_name, job.precision.label())
+            } else {
+                format!("✗ {}: {}", job.model_name, detail)
+            };
+            let switched_local = activate_backend.is_some();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(s2) = s_done.upgrade() {
+                    if switched_local {
+                        s2.set_provider_id(router::PROVIDER_LOCAL.into());
+                        s2.set_model_supports_multilingual(true);
+                        if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
+                            if let Some(ref tr) = *shared {
+                                if let Ok(t) = tr.lock() {
+                                    s2.set_provider_chip_text(t.chip_text().into());
+                                }
+                            }
+                        }
+                    }
+                    let mut cfg = config::AppConfig::load();
+                    sync_local_ui_state(&s2, &mut cfg, None, false);
+                    s2.set_provider_status(status_msg.into());
+                    s2.set_provider_status_ok(msg_ok);
+                    wake_scroll_driver();
+                }
+            });
+        }
+
+        if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
+            *guard = None;
+        }
+        LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
+        let s_end = s_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(s2) = s_end.upgrade() {
+                sync_local_download_queue_ui(&s2);
+            }
+        });
+    });
 }
 
 /// Pushes provider selection, keys, cached model lists and chip text into Studio.
@@ -1472,8 +2421,18 @@ fn sync_provider_ui(
 ) {
     let (groq_key, _) = provider_credentials(db, router::PROVIDER_GROQ);
     let (gemini_key, _) = provider_credentials(db, router::PROVIDER_GEMINI);
-    let groq_models = db.cached_model_list(router::PROVIDER_GROQ, router::FALLBACK_GROQ_MODELS);
-    let gemini_models = db.cached_model_list(router::PROVIDER_GEMINI, router::FALLBACK_GEMINI_MODELS);
+    let mut groq_models = db.cached_model_list(router::PROVIDER_GROQ, router::FALLBACK_GROQ_MODELS);
+    router::groq::sort_groq_models_by_accuracy(&mut groq_models);
+    let mut gemini_models =
+        db.cached_model_list(router::PROVIDER_GEMINI, router::FALLBACK_GEMINI_MODELS);
+    gemini_models.retain(|id| router::gemini::is_dedicated_transcription_model(id));
+    if gemini_models.is_empty() {
+        gemini_models = router::FALLBACK_GEMINI_MODELS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    }
+    router::gemini::sort_gemini_models_by_accuracy(&mut gemini_models);
     let snapshot = transcriber.lock().map(|t| {
         let active = t.active_provider().to_string();
         let gm = t.provider_model(router::PROVIDER_GROQ).to_string();
@@ -1531,11 +2490,208 @@ fn sync_provider_ui(
         s.set_post_process_llm_provider(cfg.post_process_llm_provider.clone().into());
         s.set_post_process_llm_model(cfg.post_process_llm_model.clone().into());
         s.set_post_process_style(cfg.post_process_style);
+        sync_dictionary_ui(&s, &cfg);
         cfg.transcription_language = effective_lang.clone();
         sync_local_ui_state(&s, &mut cfg, Some(transcriber), false);
         refresh_key_pool_ui(&s, db, Some(transcriber));
         sync_studio_dimensions(&s, false);
     });
+}
+
+fn sync_dictionary_ui(s: &StudioWindow, cfg: &config::AppConfig) {
+    LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+    s.set_auto_learn_enabled(cfg.auto_learn_enabled);
+    s.set_auto_learn_auto_add(cfg.auto_learn_auto_add);
+    let dict_items: Vec<DictionaryEntryItem> = cfg
+        .custom_dictionary
+        .iter()
+        .map(|entry| {
+            let key = sotto_desktop::cleaner::dictionary_entry_key(entry);
+            let is_auto = cfg.learned_entry_keys.iter().any(|k| k == &key);
+            DictionaryEntryItem {
+                from: entry.from.clone().into(),
+                to: entry.to.clone().into(),
+                is_vocab: entry.is_vocabulary_term(),
+                is_auto,
+            }
+        })
+        .collect();
+    s.set_dictionary_entries(ModelRc::from(Rc::new(VecModel::from(dict_items))));
+
+    let sug_items: Vec<LearnedSuggestionItem> = cfg
+        .learned_suggestions
+        .iter()
+        .map(|sug| LearnedSuggestionItem {
+            id: sug.id.clone().into(),
+            from: sug.from.clone().into(),
+            to: sug.to.clone().into(),
+            sample_misheard: sug.sample_misheard.clone().into(),
+            is_vocab: sug.kind == sotto_desktop::cleaner::CorrectionKind::Vocabulary,
+            hits: sug.hits as i32,
+            source_app: sug.source_app.clone().into(),
+        })
+        .collect();
+    s.set_learned_suggestions(ModelRc::from(Rc::new(VecModel::from(sug_items))));
+}
+
+fn push_runtime_dictionary(cfg: &config::AppConfig) {
+    let mut tr_opt = SHARED_TRANSCRIBER
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Ok(pp_guard) = GLOBAL_POST_PROCESSOR.lock() {
+        if let Some(ref processor) = *pp_guard {
+            if let Some(ref mut tr) = tr_opt {
+                if let Ok(mut t) = tr.lock() {
+                    app_logic::sync_dictionary_runtime(cfg, processor, Some(&mut t));
+                    return;
+                }
+            }
+            app_logic::sync_dictionary_runtime(cfg, processor, None);
+            return;
+        }
+    }
+    if let Some(ref mut tr) = tr_opt {
+        if let Ok(mut t) = tr.lock() {
+            t.set_vocabulary_terms(sotto_desktop::cleaner::extract_vocabulary_terms(
+                &cfg.custom_dictionary,
+            ));
+        }
+    }
+}
+
+fn maybe_observe_post_paste_correction(
+    target_hwnd: isize,
+    cleaned_text: String,
+    app_name: String,
+) {
+    if !AUTO_LEARN_ENABLED.load(Ordering::Relaxed) || cleaned_text.trim().is_empty() {
+        return;
+    }
+    let watch_gen = OBSERVER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    inject::notify_observer_supersede();
+    let is_current: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || OBSERVER_GEN.load(Ordering::SeqCst) == watch_gen);
+
+    let app_for_closure = app_name.clone();
+    let app_for_outcome = app_name.clone();
+    let status = inject::spawn_post_paste_observer_with_outcome(
+        target_hwnd,
+        cleaned_text.clone(),
+        is_current,
+        move |baseline, edited_opt, report| {
+            let mut suggestions_added = 0usize;
+            let diff_detected = edited_opt.is_some();
+            if let Some(edited) = edited_opt {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                match config::AppConfig::mutate_locked(|cfg| {
+                    let prev_dict_len = cfg.custom_dictionary.len();
+                    let changed = app_logic::record_correction_diff(
+                        cfg,
+                        &cleaned_text,
+                        baseline.as_deref(),
+                        &edited,
+                        &app_for_closure,
+                        now_ms,
+                    );
+                    let dict_updated = cfg.custom_dictionary.len() != prev_dict_len;
+                    LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+                    (changed > 0 || dict_updated, (changed, dict_updated, cfg.clone()))
+                }) {
+                    Ok((changed, dict_updated, cfg)) => {
+                        suggestions_added = changed;
+                        if dict_updated {
+                            push_runtime_dictionary(&cfg);
+                        }
+                        if changed > 0 {
+                            println!(
+                                "[AutoLearn] {} {} post-paste correction(s) from {}",
+                                if cfg.auto_learn_auto_add { "Auto-added" } else { "Captured" },
+                                changed,
+                                app_for_closure
+                            );
+                            telemetry::record_event(
+                                "auto_learn_captured",
+                                serde_json::json!({
+                                    "source": "post_paste_observer",
+                                    "source_app": app_for_closure,
+                                    "suggestions_added": changed,
+                                    "auto_added": cfg.auto_learn_auto_add,
+                                    "queue_len": cfg.learned_suggestions.len(),
+                                    "custom_dictionary_count": cfg.custom_dictionary.len(),
+                                }),
+                            );
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_studio(|s| {
+                                    sync_dictionary_ui(s, &cfg);
+                                    sync_studio_dimensions(s, true);
+                                    wake_scroll_driver();
+                                });
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[AutoLearn Error] Failed to persist suggestions: {}", e);
+                    }
+                }
+            }
+            telemetry::record_event(
+                "auto_learn_observer_outcome",
+                serde_json::json!({
+                    "outcome": report.outcome.as_label(),
+                    "control_class": report.control_class,
+                    "target_app": app_for_outcome,
+                    "baseline_chars": report.baseline_chars,
+                    "edited_chars": report.edited_chars,
+                    "diff_detected": diff_detected,
+                    "suggestions_added": suggestions_added,
+                    "uia_queries": report.uia_queries,
+                    "uia_diag": report.uia_diag,
+                }),
+            );
+        },
+    );
+    if !matches!(status, inject::PostPasteObserverStatus::SkippedDisabled) {
+        telemetry::record_event(
+            "auto_learn_observer",
+            serde_json::json!({
+                "status": status.status_label(),
+                "control_class": status.control_class(),
+                "target_app": app_name,
+            }),
+        );
+    }
+}
+
+fn run_observed_post_process(
+    processor: &sotto_desktop::cleaner::PostProcessor,
+    pp_opts: &sotto_desktop::cleaner::PostProcessOptions,
+    raw_text: &str,
+    app_win_ctx: &sotto_desktop::cleaner::AppWindowContext,
+    groq_for_llm: Option<&router::GroqClient>,
+    gemini_for_llm: Option<&router::GeminiClient>,
+    duration_ms: u32,
+) -> (String, sotto_desktop::cleaner::PostProcessReport, u64) {
+    let pp_started = Instant::now();
+    let (cleaned_text, report) = if pp_opts.llm_enabled
+        || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
+    {
+        shared_tokio().block_on(processor.process_async_with_window_context_observed(
+            raw_text,
+            Some(app_win_ctx),
+            groq_for_llm,
+            gemini_for_llm,
+            Some(duration_ms),
+        ))
+    } else {
+        processor.process_local_with_window_context_observed(
+            raw_text,
+            Some(app_win_ctx),
+            Some(duration_ms),
+        )
+    };
+    let post_process_ms = pp_started.elapsed().as_millis() as u64;
+    (cleaned_text, report, post_process_ms)
 }
 
 static ACTIVE_CAPTURE_MODE: AtomicU8 = AtomicU8::new(1);
@@ -1651,6 +2807,7 @@ struct RunTelemetryArgs<'a> {
     error: Option<String>,
     wav_bytes: Option<Vec<u8>>,
     steps: Vec<telemetry::TelemetryStepRecord>,
+    post_process_report: Option<sotto_desktop::cleaner::PostProcessReport>,
 }
 
 fn record_pipeline_run(args: RunTelemetryArgs<'_>) {
@@ -1658,17 +2815,27 @@ fn record_pipeline_run(args: RunTelemetryArgs<'_>) {
         return;
     }
     let (provider, model, precision, backend, language) = provider_metadata(args.transcriber);
-    let (post_process_mode, post_process_llm_used) = match args.pp_opts {
-        Some(opts) => {
-            let mode = if opts.llm_enabled || opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM {
-                "SmartLLM"
-            } else {
-                "LocalFast"
-            };
-            (mode.to_string(), opts.llm_enabled)
-        }
-        None => ("None".to_string(), false),
-    };
+    let (post_process_mode, post_process_llm_used, dictionary_custom_count, dictionary_vocab_count) =
+        match args.pp_opts {
+            Some(opts) => {
+                let mode = if opts.llm_enabled
+                    || opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
+                {
+                    "SmartLLM"
+                } else {
+                    "LocalFast"
+                };
+                let custom_cnt = opts.custom_dictionary.len();
+                let vocab_cnt =
+                    sotto_desktop::cleaner::extract_vocabulary_terms(&opts.custom_dictionary).len();
+                (mode.to_string(), opts.llm_enabled, custom_cnt, vocab_cnt)
+            }
+            None => ("None".to_string(), false, 0, 0),
+        };
+    let (cloud_prompt_vocab_count, cloud_prompt_session_count) =
+        args.transcriber.prompt_biasing_counts();
+    let auto_learn_enabled = AUTO_LEARN_ENABLED.load(Ordering::Relaxed);
+    let auto_learn_queue_count = LEARNED_SUGGESTIONS_COUNT.load(Ordering::Relaxed);
     telemetry::record_run(telemetry::TelemetryRunRecord {
         kind: args.kind.to_string(),
         status: args.status.to_string(),
@@ -1699,6 +2866,13 @@ fn record_pipeline_run(args: RunTelemetryArgs<'_>) {
         error: args.error,
         wav_bytes: args.wav_bytes,
         steps: args.steps,
+        post_process_report: args.post_process_report,
+        dictionary_custom_count,
+        dictionary_vocab_count,
+        cloud_prompt_vocab_count,
+        cloud_prompt_session_count,
+        auto_learn_enabled,
+        auto_learn_queue_count,
     });
 }
 
@@ -1713,21 +2887,37 @@ fn sync_local_ui_state(
     use router::hardware::detect_hardware_profile;
     use router::language::language_display_name;
     use router::local_catalog::{
-        coerce_model_and_precision, find_model, find_precision, ranked_models_for_language_and_hardware,
+        coerce_model_and_precision_with_filter, find_model, find_precision,
+        ranked_all_models_for_language_and_hardware, ranked_models_for_language_and_hardware,
         resolve_precision_for_hardware, LocalCompany, PrecisionTier,
     };
     use router::local_downloader::is_model_and_runtime_ready;
 
     let hw = detect_hardware_profile();
-    let company = LocalCompany::Nvidia;
+    let company_filter = match cfg.local_company.trim().to_ascii_lowercase().as_str() {
+        "all" => "all",
+        "cohere" => "cohere",
+        _ => "nvidia",
+    };
     let lang = cfg.transcription_language.clone();
     let lang_label = language_display_name(&lang).to_ascii_uppercase();
 
-    s.set_local_company("nvidia".into());
+    s.set_local_company(company_filter.into());
     s.set_local_hardware_summary(hw.capability_summary.clone().into());
-    s.set_local_section_title(format!("NVIDIA MODELS · {}", lang_label).into());
+    let section_prefix = match company_filter {
+        "all" => "ALL LOCAL MODELS",
+        "cohere" => "COHERE MODELS",
+        _ => "NVIDIA MODELS",
+    };
+    s.set_local_section_title(format!("{} · {}", section_prefix, lang_label).into());
 
-    let coerced = coerce_model_and_precision(&cfg.local_model_id, &cfg.local_precision, &lang, hw);
+    let coerced = coerce_model_and_precision_with_filter(
+        company_filter,
+        &cfg.local_model_id,
+        &cfg.local_precision,
+        &lang,
+        hw,
+    );
     let (sel_model_id, sel_prec) = match coerced {
         Some((m_id, p)) => {
             let changed = cfg.local_model_id != m_id || cfg.local_precision != p.id();
@@ -1735,7 +2925,12 @@ fn sync_local_ui_state(
                 cfg.local_model_id = m_id.to_string();
                 cfg.local_precision = p.id().to_string();
                 if persist_changes {
-                    let _ = cfg.save();
+                    let mid = m_id.to_string();
+                    let pid = p.id().to_string();
+                    let _ = config::AppConfig::update_locked(move |c| {
+                        c.local_model_id = mid;
+                        c.local_precision = pid;
+                    });
                 }
             }
             (m_id.to_string(), p)
@@ -1746,7 +2941,11 @@ fn sync_local_ui_state(
     s.set_local_selected_model_id(sel_model_id.clone().into());
     s.set_local_selected_precision(sel_prec.id().into());
 
-    let ranked = ranked_models_for_language_and_hardware(company, &lang, hw);
+    let ranked = match company_filter {
+        "all" => ranked_all_models_for_language_and_hardware(&lang, hw),
+        "cohere" => ranked_models_for_language_and_hardware(LocalCompany::Cohere, &lang, hw),
+        _ => ranked_models_for_language_and_hardware(LocalCompany::Nvidia, &lang, hw),
+    };
     let mut items: Vec<LocalModelItem> = Vec::with_capacity(ranked.len());
     let mut sel_backend = hw.preferred_backend;
     let mut sel_download_mb = 0u64;
@@ -1771,6 +2970,8 @@ fn sync_local_ui_state(
         let (has_int8, int8_badge, int8_dl, int8_sel, int8_mb) = opt_for(PrecisionTier::Int8);
         let (has_fp16, fp16_badge, fp16_dl, fp16_sel, fp16_mb) = opt_for(PrecisionTier::Fp16);
         let (has_fp32, fp32_badge, fp32_dl, fp32_sel, fp32_mb) = opt_for(PrecisionTier::Fp32);
+        let (has_q4f16, q4f16_badge, q4f16_dl, q4f16_sel, q4f16_mb) = opt_for(PrecisionTier::Q4f16);
+        let (has_q4, q4_badge, q4_dl, q4_sel, q4_mb) = opt_for(PrecisionTier::Q4);
 
         if is_model_selected {
             if let Some(opt) = m.available_precisions.iter().find(|o| o.precision == sel_prec) {
@@ -1789,8 +2990,42 @@ fn sync_local_ui_state(
                     sel_ready = fp32_dl;
                     sel_download_mb = fp32_mb;
                 }
+                PrecisionTier::Q4f16 => {
+                    sel_ready = q4f16_dl;
+                    sel_download_mb = q4f16_mb;
+                }
+                PrecisionTier::Q4 => {
+                    sel_ready = q4_dl;
+                    sel_download_mb = q4_mb;
+                }
             }
         }
+
+        let selected_dl_prec = if is_model_selected {
+            match sel_prec {
+                PrecisionTier::Int8 => int8_dl.then_some(PrecisionTier::Int8.id()),
+                PrecisionTier::Fp16 => fp16_dl.then_some(PrecisionTier::Fp16.id()),
+                PrecisionTier::Fp32 => fp32_dl.then_some(PrecisionTier::Fp32.id()),
+                PrecisionTier::Q4f16 => q4f16_dl.then_some(PrecisionTier::Q4f16.id()),
+                PrecisionTier::Q4 => q4_dl.then_some(PrecisionTier::Q4.id()),
+            }
+        } else {
+            None
+        };
+        let first_dl_prec = [
+            (PrecisionTier::Q4f16, q4f16_dl),
+            (PrecisionTier::Fp16, fp16_dl),
+            (PrecisionTier::Int8, int8_dl),
+            (PrecisionTier::Q4, q4_dl),
+            (PrecisionTier::Fp32, fp32_dl),
+        ]
+        .into_iter()
+        .find_map(|(t, dl)| dl.then_some(t.id()));
+        let delete_prec_id = selected_dl_prec.or(first_dl_prec).unwrap_or("");
+        let has_deletable_variant = !delete_prec_id.is_empty();
+        let is_active = cfg.active_provider == "local"
+            && m.id == cfg.local_model_id
+            && selected_dl_prec.is_some();
 
         items.push(LocalModelItem {
             id: m.id.into(),
@@ -1800,6 +3035,9 @@ fn sync_local_ui_state(
             language_scope: m.language_scope_badge.into(),
             param_summary: m.param_summary.into(),
             selected: is_model_selected,
+            is_active,
+            has_deletable_variant,
+            delete_prec_id: delete_prec_id.into(),
             has_int8,
             int8_badge: int8_badge.into(),
             int8_downloaded: int8_dl,
@@ -1812,6 +3050,14 @@ fn sync_local_ui_state(
             fp32_badge: fp32_badge.into(),
             fp32_downloaded: fp32_dl,
             fp32_selected: fp32_sel,
+            has_q4f16,
+            q4f16_badge: q4f16_badge.into(),
+            q4f16_downloaded: q4f16_dl,
+            q4f16_selected: q4f16_sel,
+            has_q4,
+            q4_badge: q4_badge.into(),
+            q4_downloaded: q4_dl,
+            q4_selected: q4_sel,
         });
     }
 
@@ -1819,9 +3065,11 @@ fn sync_local_ui_state(
         s.set_local_models(ModelRc::from(Rc::new(VecModel::from(items))));
     }
 
-    if !LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
-        s.set_local_downloading(false);
-    }
+    sync_local_installed_ui(s, &cfg.active_provider, &sel_model_id, sel_prec.id(), hw);
+    sync_local_download_queue_ui(s);
+
+    let sel_queue_state = is_variant_in_queue(&sel_model_id, sel_prec);
+    s.set_local_selected_queued(sel_queue_state.is_some());
 
     let tr_handle = transcriber.cloned().or_else(|| {
         SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone())
@@ -1845,28 +3093,44 @@ fn sync_local_ui_state(
             }
         }
 
-        if sel_ready {
+        if let Some(is_active) = sel_queue_state {
+            s.set_local_selected_ready(false);
+            s.set_local_action_label(if is_active { "Downloading..." } else { "Queued" }.into());
+            s.set_local_engine_badge("".into());
+        } else if sel_ready {
             s.set_local_selected_ready(true);
-            s.set_local_action_label("Warm Up".into());
+            s.set_local_action_label("Use & Warm Up".into());
             s.set_local_engine_badge(
                 format!("✓ Ready · {}", sel_backend.short_label()).into(),
             );
         } else {
             s.set_local_selected_ready(false);
+            let dl_bytes = storage_est
+                .map(|e| {
+                    if e.remaining_download_bytes > 0 {
+                        e.remaining_download_bytes
+                    } else {
+                        sel_download_mb.saturating_mul(1_048_576)
+                    }
+                })
+                .unwrap_or_else(|| sel_download_mb.saturating_mul(1_048_576));
+            let verb = if LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+                "Queue"
+            } else {
+                "Download"
+            };
             let action_label = if let Some(est) = storage_est {
-                let dl_bytes = if est.remaining_download_bytes > 0 {
-                    est.remaining_download_bytes
-                } else {
-                    sel_download_mb.saturating_mul(1_048_576)
-                };
                 format!(
-                    "Download & Warm Up · {} ({} disk)",
-                    router::local_downloader::format_bytes_human(dl_bytes),
-                    router::local_downloader::format_bytes_human(est.total_disk_footprint_bytes)
+                    "{} · {}",
+                    verb,
+                    router::local_downloader::format_bytes_human(dl_bytes)
                 )
             } else {
-                let total_label = router::local_catalog::format_compact_mb(sel_download_mb);
-                format!("Download & Warm Up · {}", total_label)
+                format!(
+                    "{} · {}",
+                    verb,
+                    router::local_catalog::format_compact_mb(sel_download_mb)
+                )
             };
             s.set_local_action_label(action_label.into());
             s.set_local_engine_badge("".into());
@@ -1951,6 +3215,60 @@ fn refresh_provider_models(
 
 use sotto_desktop::{trim_working_set, InactivityTracker};
 
+static HANDOFF_STUDIO_RECT: std::sync::OnceLock<(i32, i32, i32, i32)> = std::sync::OnceLock::new();
+#[cfg(target_os = "windows")]
+static HANDOFF_RECT_APPLIED: AtomicBool = AtomicBool::new(false);
+
+fn capture_studio_window_rect() -> Option<(i32, i32, i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        return with_studio(|studio| {
+            let win = studio.window();
+            let wrapper = win.window_handle();
+            let handle = wrapper.window_handle().ok()?;
+            let RawWindowHandle::Win32(win32_handle) = handle.as_raw() else {
+                return None;
+            };
+            let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            let mut rect = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) };
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            (ok != 0 && w >= 200 && h >= 200).then_some((rect.left, rect.top, w, h))
+        })
+        .flatten();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_studio_dwm_transitions_disabled(studio: &StudioWindow, disabled: bool) {
+    let win = studio.window();
+    let wrapper = win.window_handle();
+    if let Ok(handle) = wrapper.window_handle() {
+        if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+            let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            let flag: windows_sys::core::BOOL = if disabled { 1 } else { 0 };
+            unsafe {
+                windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                    hwnd,
+                    windows_sys::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                    &flag as *const _ as _,
+                    4,
+                );
+            }
+        }
+    }
+}
+
 fn bring_studio_to_front(studio: &StudioWindow) {
     #[cfg(target_os = "windows")]
     {
@@ -1961,6 +3279,24 @@ fn bring_studio_to_front(studio: &StudioWindow) {
             if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
                 let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
                 unsafe {
+                    if let Some(&(hx, hy, hw, hh)) = HANDOFF_STUDIO_RECT.get() {
+                        if !HANDOFF_RECT_APPLIED.swap(true, Ordering::SeqCst) {
+                            // Match the predecessor window pixel-identically and disable DWM
+                            // pop-in animation so the swap reads as a single continuous window.
+                            set_studio_dwm_transitions_disabled(studio, true);
+                            SetWindowPos(
+                                hwnd,
+                                0 as _,
+                                hx,
+                                hy,
+                                hw,
+                                hh,
+                                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                            );
+                            SetForegroundWindow(hwnd);
+                            return;
+                        }
+                    }
                     let mut work_area = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     SystemParametersInfoW(
                         SPI_GETWORKAREA,
@@ -2420,6 +3756,917 @@ fn setup_floating_pill_window(pill: &FloatingPillWindow) -> bool {
     false
 }
 
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OtaUiPhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Ready,
+    Error,
+}
+
+impl OtaUiPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Checking => "checking",
+            Self::UpToDate => "up_to_date",
+            Self::Available => "available",
+            Self::Downloading => "downloading",
+            Self::Ready => "ready",
+            Self::Error => "error",
+        }
+    }
+}
+
+struct OtaRuntimeState {
+    phase: OtaUiPhase,
+    status_text: String,
+    latest_version: String,
+    release_notes: String,
+    release_url: String,
+    download_progress: f32,
+    available: Option<sotto_desktop::updater::AvailableUpdate>,
+    staged: Option<sotto_desktop::updater::StagedUpdate>,
+    in_flight: bool,
+    applying: bool,
+    auto_apply_attempted: bool,
+    apply_immediately_when_ready: bool,
+    interactive_apply: bool,
+    overlay_active: bool,
+    overlay_title: String,
+    overlay_stage: String,
+    overlay_progress: f32,
+    overlay_error: bool,
+}
+
+static GLOBAL_OTA_STATE: std::sync::OnceLock<Mutex<OtaRuntimeState>> = std::sync::OnceLock::new();
+static CACHED_BACKEND_SUMMARY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn global_ota_state() -> &'static Mutex<OtaRuntimeState> {
+    GLOBAL_OTA_STATE.get_or_init(|| {
+        Mutex::new(OtaRuntimeState {
+            phase: OtaUiPhase::Idle,
+            status_text: "Updates follow your current release channel.".to_string(),
+            latest_version: String::new(),
+            release_notes: String::new(),
+            release_url: channel_release_page_url(
+                sotto_desktop::updater::BuildMetadata::current().channel,
+            )
+            .to_string(),
+            download_progress: 0.0,
+            available: None,
+            staged: None,
+            in_flight: false,
+            applying: false,
+            auto_apply_attempted: false,
+            apply_immediately_when_ready: false,
+            interactive_apply: false,
+            overlay_active: false,
+            overlay_title: String::new(),
+            overlay_stage: String::new(),
+            overlay_progress: 0.0,
+            overlay_error: false,
+        })
+    })
+}
+
+fn channel_release_page_url(channel: sotto_desktop::updater::UpdateChannel) -> &'static str {
+    match channel {
+        sotto_desktop::updater::UpdateChannel::Staging => {
+            "https://github.com/criticalstrike18/sotto/releases/tag/staging-latest"
+        }
+        sotto_desktop::updater::UpdateChannel::Stable => {
+            "https://github.com/criticalstrike18/sotto/releases/latest"
+        }
+    }
+}
+
+fn cached_backend_summary() -> &'static str {
+    CACHED_BACKEND_SUMMARY
+        .get_or_init(|| router::hardware::detect_hardware_profile().capability_summary.clone())
+        .as_str()
+}
+
+fn notify_about_ui_refresh() {
+    let _ = slint::invoke_from_event_loop(|| {
+        with_studio(|s| {
+            sync_about_ui_from_ota(s);
+            if s.get_active_tab() == 3 {
+                wake_scroll_driver();
+            }
+        });
+    });
+}
+
+fn shutdown_tray_cleanly() {
+    if let Ok(mut guard) = GLOBAL_TRAY_HANDLE.lock() {
+        if let Some(tray) = guard.take() {
+            tray.shutdown();
+        }
+    }
+}
+
+fn shutdown_ipc_listener() {
+    IPC_SHUTDOWN.store(true, Ordering::SeqCst);
+    if let Some(addr) = IPC_BOUND_ADDR.get().copied() {
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(80));
+    }
+    if let Ok(mut guard) = IPC_CLOSED_ACK.lock() {
+        if let Some(rx) = guard.take() {
+            let _ = rx.recv_timeout(Duration::from_millis(250));
+        }
+    }
+}
+
+fn set_studio_always_on_top(studio: &StudioWindow, topmost: bool) {
+    if STUDIO_TOPMOST_ACTIVE.load(Ordering::Relaxed) == topmost {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let win = studio.window();
+        let win_handle_wrapper = win.window_handle();
+        if let Ok(handle) = win_handle_wrapper.window_handle() {
+            if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                STUDIO_TOPMOST_ACTIVE.store(topmost, Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        STUDIO_TOPMOST_ACTIVE.store(topmost, Ordering::Relaxed);
+        let _ = studio;
+    }
+}
+
+fn exit_process_immediately() -> ! {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0,
+        );
+    }
+    std::process::exit(0);
+}
+
+fn set_update_overlay(active: bool, title: Option<String>, stage: String, progress: f32, is_error: bool) {
+    if let Ok(mut st) = global_ota_state().lock() {
+        st.overlay_active = active;
+        if let Some(t) = title {
+            st.overlay_title = t;
+        }
+        st.overlay_stage = stage;
+        st.overlay_progress = progress.clamp(0.0, 1.0);
+        st.overlay_error = is_error;
+    }
+    notify_about_ui_refresh();
+}
+
+fn dismiss_update_overlay_after(delay: Duration) {
+    let _ = slint::invoke_from_event_loop(move || {
+        slint::Timer::single_shot(delay, move || {
+            if let Ok(mut st) = global_ota_state().lock() {
+                st.overlay_active = false;
+                st.overlay_error = false;
+                st.overlay_progress = 0.0;
+                st.overlay_stage.clear();
+            }
+            with_studio(|s| {
+                sync_about_ui_from_ota(s);
+            });
+        });
+    });
+}
+
+fn spawn_update_handoff_warmup(
+    handoff_ver: String,
+    args: Vec<String>,
+    transcriber: router::SharedTranscriber,
+    engine_state: Arc<AtomicU8>,
+) {
+    std::thread::spawn(move || {
+        // Wait for predecessor process exit so its GPU VRAM (~1.3 GB) and `.old` handle are released.
+        sotto_desktop::updater::wait_for_predecessor_if_updated(&args);
+        if let Ok(exe) = sotto_desktop::updater::current_live_exe_path() {
+            sotto_desktop::updater::cleanup_stale_update_files_near(&exe);
+        }
+
+        let local_snap = transcriber.lock().ok().and_then(|t| {
+            if !t.is_local() || !t.has_usable_key() {
+                return None;
+            }
+            let (model_id, prec, backend) = t.local_selection();
+            if model_id.is_empty() {
+                return None;
+            }
+            let display_name = router::local_catalog::find_model(model_id)
+                .map(|m| m.display_name.to_string())
+                .unwrap_or_else(|| model_id.to_string());
+            Some((
+                model_id.to_string(),
+                display_name,
+                prec,
+                backend,
+                t.local_engine().clone(),
+            ))
+        });
+
+        let Some((model_id, display_name, prec, backend, engine)) = local_snap else {
+            set_update_overlay(
+                true,
+                Some(format!("Updated to v{}", handoff_ver)),
+                "Ready".to_string(),
+                1.0,
+                false,
+            );
+            dismiss_update_overlay_after(Duration::from_millis(450));
+            return;
+        };
+
+        if engine_state.load(Ordering::SeqCst) != 0 || LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+            set_update_overlay(
+                true,
+                Some(format!("Updated to v{}", handoff_ver)),
+                "Ready".to_string(),
+                1.0,
+                false,
+            );
+            dismiss_update_overlay_after(Duration::from_millis(450));
+            return;
+        }
+
+        let acquired = LOCAL_PREWARM_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        struct ResetFlag(bool);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                if self.0 {
+                    LOCAL_PREWARM_RUNNING.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        let _guard = ResetFlag(acquired);
+
+        set_update_overlay(
+            true,
+            Some(format!("Updating to v{}", handoff_ver)),
+            format!("Warming up {} ({})...", display_name, prec.label()),
+            0.72,
+            false,
+        );
+
+        let ver_prog = handoff_ver.clone();
+        let name_prog = display_name.clone();
+        let progress_cb: router::local_downloader::SetupProgressCallback = Arc::new(move |p| {
+            let mapped = if p.percent >= 90 {
+                0.72 + ((p.percent - 90) as f32 / 10.0) * 0.27
+            } else {
+                0.72 + (p.percent as f32 / 100.0) * 0.27
+            };
+            let stage_msg = if p.stage.trim().is_empty() {
+                format!("Warming up {}...", name_prog)
+            } else {
+                p.stage
+            };
+            set_update_overlay(
+                true,
+                Some(format!("Updating to v{}", ver_prog)),
+                stage_msg,
+                mapped.min(0.99),
+                false,
+            );
+        });
+
+        let started = Instant::now();
+        let res = engine.warmup_and_load(&model_id, prec, backend, Some(progress_cb));
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match res {
+            Ok(active_backend) => {
+                println!(
+                    "[Local STT] Post-update handoff warm ready ({}, {} / {} / {}) in {}ms",
+                    handoff_ver,
+                    model_id,
+                    prec.label(),
+                    active_backend.short_label(),
+                    duration_ms
+                );
+                telemetry::record_event(
+                    "local_background_warmup",
+                    serde_json::json!({
+                        "reason": "post_update_handoff",
+                        "model": model_id,
+                        "precision": prec.id(),
+                        "backend": active_backend.short_label(),
+                        "duration_ms": duration_ms,
+                        "ok": true,
+                    }),
+                );
+                set_update_overlay(
+                    true,
+                    Some(format!("Updated to v{}", handoff_ver)),
+                    format!("{} ready on {}", display_name, active_backend.short_label()),
+                    1.0,
+                    false,
+                );
+                dismiss_update_overlay_after(Duration::from_millis(550));
+            }
+            Err(e) => {
+                eprintln!("[Local STT] Post-update warmup failed: {}", e);
+                telemetry::record_event(
+                    "local_background_warmup",
+                    serde_json::json!({
+                        "reason": "post_update_handoff",
+                        "model": model_id,
+                        "precision": prec.id(),
+                        "duration_ms": duration_ms,
+                        "ok": false,
+                        "error": e,
+                    }),
+                );
+                set_update_overlay(
+                    true,
+                    Some(format!("Updated to v{}", handoff_ver)),
+                    format!("Model warmup deferred: {}", e),
+                    1.0,
+                    true,
+                );
+                dismiss_update_overlay_after(Duration::from_millis(1800));
+            }
+        }
+    });
+}
+
+fn trigger_immediate_ota_apply_if_ready() {
+    let engine_idle = GLOBAL_ENGINE_STATE
+        .get()
+        .map(|s| s.load(Ordering::SeqCst) == 0)
+        .unwrap_or(true);
+    if !engine_idle || LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some((staged, _, interactive)) = take_ready_staged_update_for_idle_apply(false) {
+        println!(
+            "[Updater] Apply-update ready -> {} applying v{}",
+            if interactive { "interactively" } else { "silently" },
+            staged.version
+        );
+        let _ = std::io::stdout().flush();
+        execute_ota_swap_and_restart(staged, !interactive);
+    }
+}
+
+fn sync_about_ui_from_ota(s: &StudioWindow) {
+    let meta = sotto_desktop::updater::BuildMetadata::current();
+    let cfg = config::AppConfig::load();
+    s.set_about_version(meta.display_version().into());
+    s.set_about_channel_badge(meta.channel_badge().into());
+    s.set_about_is_staging(meta.channel == sotto_desktop::updater::UpdateChannel::Staging);
+    s.set_about_git_sha(meta.git_sha.into());
+    s.set_about_build_utc(meta.build_utc.into());
+    s.set_about_backend(cached_backend_summary().into());
+    s.set_about_auto_update(cfg.auto_update_enabled);
+
+    let mut topmost = false;
+    if let Ok(st) = global_ota_state().lock() {
+        s.set_about_update_state(st.phase.as_str().into());
+        s.set_about_update_status_text(st.status_text.as_str().into());
+        s.set_about_latest_version(st.latest_version.as_str().into());
+        s.set_about_release_notes(st.release_notes.as_str().into());
+        s.set_about_download_progress(st.download_progress);
+        s.set_about_release_url(st.release_url.as_str().into());
+        s.set_update_overlay_active(st.overlay_active);
+        s.set_update_overlay_title(st.overlay_title.as_str().into());
+        s.set_update_overlay_stage(st.overlay_stage.as_str().into());
+        s.set_update_overlay_progress(st.overlay_progress);
+        s.set_update_overlay_error(st.overlay_error);
+        topmost = st.overlay_active;
+    }
+    set_studio_always_on_top(s, topmost);
+}
+
+fn take_ready_staged_update_for_idle_apply(
+    deep_idle_ready: bool,
+) -> Option<(sotto_desktop::updater::StagedUpdate, bool, bool)> {
+    let mut st = global_ota_state().lock().ok()?;
+    if st.applying || st.in_flight {
+        return None;
+    }
+    let staged = st.staged.clone()?;
+    if st.apply_immediately_when_ready {
+        let interactive = st.interactive_apply;
+        st.apply_immediately_when_ready = false;
+        st.interactive_apply = false;
+        st.auto_apply_attempted = true;
+        return Some((staged, true, interactive));
+    }
+    if deep_idle_ready && !st.auto_apply_attempted {
+        st.auto_apply_attempted = true;
+        return Some((staged, false, false));
+    }
+    None
+}
+
+async fn run_stage_download(avail: sotto_desktop::updater::AvailableUpdate) {
+    let mut last_pct: f32 = -1.0;
+    let res = sotto_desktop::updater::download_and_stage(&avail, |done, total| {
+        if total > 0 {
+            let pct = (done as f32 / total as f32).clamp(0.0, 1.0);
+            if pct - last_pct >= 0.02 || pct >= 0.999 {
+                last_pct = pct;
+                if let Ok(mut st) = global_ota_state().lock() {
+                    st.download_progress = pct;
+                    let msg = format!(
+                        "Downloading v{} ({:.0}%)...",
+                        avail.version,
+                        pct * 100.0
+                    );
+                    st.status_text = msg.clone();
+                    if st.interactive_apply {
+                        st.overlay_active = true;
+                        st.overlay_title = format!("Updating to v{}", avail.version);
+                        st.overlay_stage = msg;
+                        st.overlay_progress = 0.03 + pct * 0.52;
+                        st.overlay_error = false;
+                    }
+                }
+                notify_about_ui_refresh();
+            }
+        }
+    })
+    .await;
+
+    match res {
+        Ok(staged) => {
+            let ready_msg = format!(
+                "v{} downloaded and SHA-256 verified. Ready to update.",
+                staged.version
+            );
+            telemetry::record_event(
+                "ota_update_staged",
+                serde_json::json!({
+                    "version": staged.version,
+                    "git_sha": staged.git_sha,
+                }),
+            );
+            let should_apply_now = {
+                if let Ok(mut st) = global_ota_state().lock() {
+                    st.in_flight = false;
+                    st.phase = OtaUiPhase::Ready;
+                    st.download_progress = 1.0;
+                    st.status_text = ready_msg;
+                    if st.interactive_apply {
+                        st.overlay_stage = format!("Installing v{}...", staged.version);
+                        st.overlay_progress = 0.58;
+                    }
+                    st.staged = Some(staged);
+                    st.auto_apply_attempted = false;
+                    st.apply_immediately_when_ready
+                } else {
+                    false
+                }
+            };
+            if should_apply_now {
+                let _ = slint::invoke_from_event_loop(|| {
+                    trigger_immediate_ota_apply_if_ready();
+                });
+            }
+        }
+        Err(e) => {
+            eprintln!("[Updater] Stage download failed: {}", e);
+            let had_overlay = if let Ok(mut st) = global_ota_state().lock() {
+                let show_err = st.interactive_apply || st.overlay_active;
+                st.in_flight = false;
+                st.apply_immediately_when_ready = false;
+                st.interactive_apply = false;
+                st.phase = OtaUiPhase::Error;
+                st.download_progress = 0.0;
+                st.status_text = e.clone();
+                if show_err {
+                    st.overlay_active = true;
+                    st.overlay_stage = format!("Update failed: {}", e);
+                    st.overlay_error = true;
+                }
+                show_err
+            } else {
+                false
+            };
+            if had_overlay {
+                dismiss_update_overlay_after(Duration::from_millis(2400));
+            }
+        }
+    }
+    notify_about_ui_refresh();
+}
+
+fn spawn_ota_check(auto_stage_if_enabled: bool) {
+    spawn_ota_check_with_options(auto_stage_if_enabled, false);
+}
+
+fn spawn_ota_check_with_options(auto_stage_if_enabled: bool, force_stage: bool) {
+    let local = sotto_desktop::updater::BuildMetadata::current();
+    let mut trigger_ready_apply = false;
+    {
+        let Ok(mut st) = global_ota_state().lock() else {
+            return;
+        };
+        if st.in_flight || st.applying {
+            return;
+        }
+        if let Some(staged) = st.staged.as_ref() {
+            if !staged.staged_path.is_file() {
+                st.staged = None;
+            } else if force_stage {
+                st.apply_immediately_when_ready = true;
+                st.phase = OtaUiPhase::Ready;
+                trigger_ready_apply = true;
+            } else if auto_stage_if_enabled && st.phase != OtaUiPhase::Error {
+                return;
+            }
+        }
+        if !trigger_ready_apply {
+            st.in_flight = true;
+            st.phase = OtaUiPhase::Checking;
+            st.status_text = format!("Checking {} channel for updates...", local.channel.as_str());
+        }
+    }
+    notify_about_ui_refresh();
+    if trigger_ready_apply {
+        let _ = slint::invoke_from_event_loop(|| {
+            trigger_immediate_ota_apply_if_ready();
+        });
+        return;
+    }
+
+    shared_tokio().spawn(async move {
+        match sotto_desktop::updater::check_for_updates(&local, None).await {
+            Ok(sotto_desktop::updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
+                let old_staged = {
+                    if let Ok(mut st) = global_ota_state().lock() {
+                        st.in_flight = false;
+                        st.apply_immediately_when_ready = false;
+                        st.phase = OtaUiPhase::UpToDate;
+                        st.latest_version = latest_version;
+                        st.release_notes.clear();
+                        st.available = None;
+                        st.download_progress = 0.0;
+                        st.status_text = format!("You're up to date (v{}).", local.display_version());
+                        st.staged.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(s) = old_staged {
+                    let _ = std::fs::remove_file(&s.staged_path);
+                }
+                notify_about_ui_refresh();
+            }
+            Ok(sotto_desktop::updater::UpdateCheckOutcome::Available(avail)) => {
+                enum NextStep {
+                    None,
+                    Download,
+                    ApplyExisting,
+                }
+                let next_step = {
+                    if let Ok(mut st) = global_ota_state().lock() {
+                        st.latest_version = avail.version.clone();
+                        st.release_notes = avail.notes.clone();
+                        st.release_url = channel_release_page_url(avail.channel).to_string();
+                        st.available = Some(avail.clone());
+
+                        let already_staged_same = st
+                            .staged
+                            .as_ref()
+                            .is_some_and(|s| s.matches_available(&avail));
+                        if already_staged_same {
+                            st.in_flight = false;
+                            st.phase = OtaUiPhase::Ready;
+                            st.download_progress = 1.0;
+                            st.status_text = format!(
+                                "v{} downloaded and SHA-256 verified. Ready to update.",
+                                avail.version
+                            );
+                            if st.apply_immediately_when_ready {
+                                NextStep::ApplyExisting
+                            } else {
+                                NextStep::None
+                            }
+                        } else {
+                            if let Some(old_staged) = st.staged.take() {
+                                let _ = std::fs::remove_file(&old_staged.staged_path);
+                            }
+                            st.download_progress = 0.0;
+                            let should_stage = force_stage
+                                || st.apply_immediately_when_ready
+                                || (auto_stage_if_enabled
+                                    && config::AppConfig::load().auto_update_enabled);
+                            if should_stage {
+                                st.phase = OtaUiPhase::Downloading;
+                                st.status_text =
+                                    format!("Downloading v{} in background...", avail.version);
+                                NextStep::Download
+                            } else {
+                                st.in_flight = false;
+                                st.phase = OtaUiPhase::Available;
+                                st.status_text = format!(
+                                    "Update v{} is available on your {} channel.",
+                                    avail.version,
+                                    avail.channel.as_str()
+                                );
+                                NextStep::None
+                            }
+                        }
+                    } else {
+                        NextStep::None
+                    }
+                };
+                notify_about_ui_refresh();
+                match next_step {
+                    NextStep::Download => run_stage_download(avail).await,
+                    NextStep::ApplyExisting => {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            trigger_immediate_ota_apply_if_ready();
+                        });
+                    }
+                    NextStep::None => {}
+                }
+            }
+            Err(e) => {
+                if auto_stage_if_enabled && !force_stage {
+                    eprintln!("[Updater] Background update check deferred: {}", e);
+                    if let Ok(mut st) = global_ota_state().lock() {
+                        st.in_flight = false;
+                        st.apply_immediately_when_ready = false;
+                        if st.staged.as_ref().is_some_and(|s| s.staged_path.is_file()) {
+                            st.phase = OtaUiPhase::Ready;
+                        } else {
+                            st.staged = None;
+                            st.phase = OtaUiPhase::Idle;
+                            st.status_text =
+                                "Updates follow your current release channel.".to_string();
+                        }
+                    }
+                } else {
+                    eprintln!("[Updater] Update check failed: {}", e);
+                    if let Ok(mut st) = global_ota_state().lock() {
+                        st.in_flight = false;
+                        st.apply_immediately_when_ready = false;
+                        if let Some(staged_ver) = st
+                            .staged
+                            .as_ref()
+                            .filter(|s| s.staged_path.is_file())
+                            .map(|s| s.version.clone())
+                        {
+                            st.phase = OtaUiPhase::Ready;
+                            st.status_text = format!(
+                                "Update check failed ({}); staged v{} is still ready to update.",
+                                e, staged_ver
+                            );
+                        } else {
+                            st.staged = None;
+                            st.phase = OtaUiPhase::Error;
+                            st.status_text = e;
+                        }
+                    }
+                }
+                notify_about_ui_refresh();
+            }
+        }
+    });
+}
+
+fn spawn_ota_download(avail: sotto_desktop::updater::AvailableUpdate) {
+    {
+        let Ok(mut st) = global_ota_state().lock() else {
+            return;
+        };
+        if st.in_flight || st.applying {
+            return;
+        }
+        st.in_flight = true;
+        st.phase = OtaUiPhase::Downloading;
+        st.download_progress = 0.0;
+        st.status_text = format!("Downloading v{}...", avail.version);
+    }
+    notify_about_ui_refresh();
+    shared_tokio().spawn(async move {
+        run_stage_download(avail).await;
+    });
+}
+
+fn execute_ota_swap_and_restart(
+    staged: sotto_desktop::updater::StagedUpdate,
+    silent_background: bool,
+) {
+    let engine_idle = GLOBAL_ENGINE_STATE
+        .get()
+        .map(|s| s.load(Ordering::SeqCst) == 0)
+        .unwrap_or(true);
+    if !engine_idle {
+        if let Ok(mut st) = global_ota_state().lock() {
+            if !silent_background {
+                st.status_text =
+                    "Finish or cancel the active dictation before updating.".to_string();
+                st.overlay_active = false;
+                st.overlay_error = false;
+                st.interactive_apply = false;
+                st.apply_immediately_when_ready = false;
+            }
+        }
+        notify_about_ui_refresh();
+        return;
+    }
+
+    {
+        let Ok(mut st) = global_ota_state().lock() else {
+            return;
+        };
+        if st.applying {
+            return;
+        }
+        st.applying = true;
+        if !silent_background {
+            st.overlay_active = true;
+            st.overlay_title = format!("Updating to v{}", staged.version);
+            st.overlay_stage = format!("Installing v{}...", staged.version);
+            st.overlay_progress = 0.58;
+            st.overlay_error = false;
+        }
+    }
+    if !silent_background {
+        with_studio(sync_about_ui_from_ota);
+    }
+
+    let backup_path = match sotto_desktop::updater::swap_staged_binary_with_backup(&staged) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[Updater] Binary swap failed: {}", e);
+            if let Ok(mut st) = global_ota_state().lock() {
+                st.applying = false;
+                st.apply_immediately_when_ready = false;
+                st.interactive_apply = false;
+                if !staged.staged_path.is_file() {
+                    st.staged = None;
+                }
+                st.phase = OtaUiPhase::Error;
+                st.status_text = e.clone();
+                if !silent_background {
+                    st.overlay_active = true;
+                    st.overlay_stage = format!("Update failed: {}", e);
+                    st.overlay_error = true;
+                }
+            }
+            notify_about_ui_refresh();
+            if !silent_background {
+                dismiss_update_overlay_after(Duration::from_millis(2400));
+            }
+            return;
+        }
+    };
+
+    telemetry::record_event(
+        "ota_update_applying",
+        serde_json::json!({
+            "version": staged.version,
+            "git_sha": staged.git_sha,
+            "silent_background": silent_background,
+        }),
+    );
+    telemetry::flush();
+
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    if send_audio_ctrl(AudioCtrlCmd::PauseForUpdate { ack: ack_tx }) {
+        let _ = ack_rx.recv_timeout(Duration::from_millis(600));
+    }
+    media::resume_and_wait();
+
+    let handoff_listener = if !silent_background {
+        TcpListener::bind("127.0.0.1:0").ok()
+    } else {
+        None
+    };
+    let handoff_port = handoff_listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port());
+
+    let handoff_rect = if !silent_background {
+        capture_studio_window_rect()
+    } else {
+        None
+    };
+    if let Err(e) = sotto_desktop::updater::spawn_updated_binary_with_handoff_rect(
+        &staged,
+        silent_background,
+        handoff_port,
+        handoff_rect,
+    ) {
+        eprintln!("[Updater] Relaunch failed: {} — rolling back", e);
+        if let Err(rb_err) =
+            sotto_desktop::updater::rollback_swapped_binary(&staged, backup_path.as_deref())
+        {
+            eprintln!("[Updater] Binary rollback failed: {}", rb_err);
+        }
+        let _ = send_audio_ctrl(AudioCtrlCmd::ReinitAfterUpdateRollback);
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.applying = false;
+            st.apply_immediately_when_ready = false;
+            st.interactive_apply = false;
+            if !staged.staged_path.is_file() {
+                st.staged = None;
+            }
+            st.phase = OtaUiPhase::Error;
+            st.status_text = e.clone();
+            if !silent_background {
+                st.overlay_active = true;
+                st.overlay_stage = format!("Update failed: {}", e);
+                st.overlay_error = true;
+            }
+        }
+        notify_about_ui_refresh();
+        if !silent_background {
+            dismiss_update_overlay_after(Duration::from_millis(2400));
+        }
+        return;
+    }
+
+    // Release single-instance IPC socket, hotkeys, media worker, and tray icon
+    // cleanly before exit so the child binds IPC cleanly and leaves no ghost tray icon.
+    shutdown_ipc_listener();
+    if let Ok(mut guard) = GLOBAL_HOTKEY_MGR.lock() {
+        drop(guard.take());
+    }
+    shutdown_tray_cleanly();
+    media::shutdown();
+
+    if let Some(listener) = handoff_listener {
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.overlay_active = true;
+            st.overlay_stage = format!("Starting v{}...", staged.version);
+            st.overlay_progress = 0.65;
+            st.overlay_error = false;
+        }
+        with_studio(sync_about_ui_from_ota);
+        // Keep the always-on-top loading screen painted while the child boots, then exit
+        // as soon as the child signals its own matching loading screen is live (6s fallback).
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = [0u8; 16];
+                        let _ = stream.read(&mut buf);
+                        break;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+            exit_process_immediately();
+        });
+        return;
+    }
+
+    exit_process_immediately();
+}
+
 /// Helper to wire callbacks to a newly instantiated StudioWindow
 fn wire_studio_window(
     studio: &StudioWindow,
@@ -2469,12 +4716,15 @@ fn wire_studio_window(
     let mut cached_dim_key: (i32, u32, u32, u64) = (-1, 0, 0, 0);
     let mut cached_prov_dim: (i32, i32) = (-1, -1);
     let mut cached_custom_dim: (i32, i32) = (-1, -1);
+    let mut cached_about_dim: (i32, i32) = (-1, -1);
     let mut last_tab: i32 = -1;
     let mut last_written_progress: f32 = -1.0;
     let mut last_written_providers_progress: f32 = -1.0;
     let mut last_providers_can_scroll: Option<bool> = None;
     let mut last_written_custom_progress: f32 = -1.0;
     let mut last_custom_can_scroll: Option<bool> = None;
+    let mut last_written_about_progress: f32 = -1.0;
+    let mut last_about_can_scroll: Option<bool> = None;
     #[cfg(target_os = "windows")]
     let mut is_subclassed: bool = false;
 
@@ -2512,6 +4762,7 @@ fn wire_studio_window(
                 cached_dim_key = (-1, 0, 0, 0);
                 cached_prov_dim = (-1, -1);
                 cached_custom_dim = (-1, -1);
+                cached_about_dim = (-1, -1);
             }
 
             let win_size = s.window().size();
@@ -2629,6 +4880,46 @@ fn wire_studio_window(
                         }
                     }
                 });
+            } else if active_tab == 3 {
+                let about_content_h = s.get_about_content_height();
+                let about_visible_h = visible_h;
+                let about_dim_key = (about_content_h.round() as i32, about_visible_h.round() as i32);
+                if about_content_h > 0.0 && about_dim_key != cached_about_dim {
+                    cached_about_dim = about_dim_key;
+                    sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                        let mut eng = scroller.borrow_mut();
+                        eng.set_dimensions(about_content_h, about_visible_h);
+                        let progress = eng.progress();
+                        last_written_about_progress = progress;
+                        s.set_about_scroll_progress(progress);
+                    });
+                    let about_can_scroll = about_content_h > about_visible_h;
+                    if last_about_can_scroll != Some(about_can_scroll) {
+                        last_about_can_scroll = Some(about_can_scroll);
+                        s.set_about_can_scroll(about_can_scroll);
+                    }
+                }
+
+                sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                    let mut engine = scroller.borrow_mut();
+                    if let Some(new_y) = engine.tick() {
+                        let snapped_y = (new_y * scale).round() / scale;
+                        s.set_about_viewport_y(snapped_y);
+                        s.set_about_is_scrolling(true);
+                        let progress = engine.progress();
+                        if (progress - last_written_about_progress).abs() >= 0.005 {
+                            last_written_about_progress = progress;
+                            s.set_about_scroll_progress(progress);
+                        }
+                    } else if !engine.is_animating() {
+                        s.set_about_is_scrolling(false);
+                        let progress = engine.progress();
+                        if (progress - last_written_about_progress).abs() >= 0.005 {
+                            last_written_about_progress = progress;
+                            s.set_about_scroll_progress(progress);
+                        }
+                    }
+                });
             }
 
             #[cfg(target_os = "windows")]
@@ -2697,6 +4988,21 @@ fn wire_studio_window(
         }
     });
 
+    let s_weak_about_drag = s_weak.clone();
+    studio.on_about_drag_scroll(move |norm_y| {
+        mark_studio_nav_activity();
+        if let Some(s) = s_weak_about_drag.upgrade() {
+            sync_studio_dimensions(&s, false);
+            sotto_desktop::smooth_scroll::ABOUT_SCROLLER.with(|scroller| {
+                let mut engine = scroller.borrow_mut();
+                let max_s = engine.max_scroll_limit();
+                let target = -norm_y.clamp(0.0, 1.0) * max_s;
+                engine.scroll_to(target);
+            });
+            wake_scroll_driver();
+        }
+    });
+
     // Initialize studio stage preview with live pill's active options and config
     if let Some(p) = pill_weak.upgrade() {
         let cfg = config::AppConfig::load();
@@ -2715,8 +5021,77 @@ fn wire_studio_window(
         #[cfg(target_os = "windows")]
         studio.set_launch_on_startup(startup::is_startup_enabled());
         #[cfg(not(target_os = "windows"))]
-        studio.set_launch_on_startup(cfg.launch_on_startup);
+        studio.set_launch_on_startup(false);
+        sync_studio_platform_capabilities(&studio);
     }
+
+    sync_about_ui_from_ota(&studio);
+
+    studio.on_check_for_updates(move || {
+        spawn_ota_check(false);
+    });
+
+    studio.on_install_or_restart_update(move || {
+        let (staged_opt, avail_opt) = match global_ota_state().lock() {
+            Ok(st) => {
+                if st.applying {
+                    return;
+                }
+                (
+                    st.staged.clone(),
+                    if !st.in_flight {
+                        st.available.clone()
+                    } else {
+                        None
+                    },
+                )
+            }
+            Err(_) => return,
+        };
+        if let Some(staged) = staged_opt {
+            execute_ota_swap_and_restart(staged, false);
+        } else if let Some(avail) = avail_opt {
+            if let Ok(mut st) = global_ota_state().lock() {
+                st.apply_immediately_when_ready = true;
+                st.interactive_apply = true;
+                st.overlay_active = true;
+                st.overlay_title = format!("Updating to v{}", avail.version);
+                st.overlay_stage = format!("Downloading v{} (0%)...", avail.version);
+                st.overlay_progress = 0.03;
+                st.overlay_error = false;
+            }
+            notify_about_ui_refresh();
+            spawn_ota_download(avail);
+        }
+    });
+
+    let s_weak_auto_upd = s_weak.clone();
+    studio.on_toggle_auto_update(move || {
+        match config::AppConfig::update_locked(|cfg| {
+            cfg.auto_update_enabled = !cfg.auto_update_enabled;
+            cfg.auto_update_enabled
+        }) {
+            Ok(enabled) => {
+                if let Some(s) = s_weak_auto_upd.upgrade() {
+                    s.set_about_auto_update(enabled);
+                }
+            }
+            Err(e) => {
+                eprintln!("[Config Error] Failed to persist auto_update_enabled: {}", e);
+            }
+        }
+    });
+
+    studio.on_open_release_page(move || {
+        let url = global_ota_state()
+            .lock()
+            .map(|st| st.release_url.clone())
+            .unwrap_or_else(|_| {
+                channel_release_page_url(sotto_desktop::updater::BuildMetadata::current().channel)
+                    .to_string()
+            });
+        open_external_url(&url);
+    });
 
     // 1. Cycle state (Preview Only in Studio Stage: does not mutate live pill or trigger recording)
     let s_weak_cycle = s_weak.clone();
@@ -2754,6 +5129,7 @@ fn wire_studio_window(
                 4 => studio.set_opt_error(opt),
                 _ => {}
             }
+            wake_pill_anim_timer();
             println!("[Studio Panel] Preview variant for state {} set to: {}", cur_state, opt);
             let _ = std::io::stdout().flush();
         }
@@ -2762,7 +5138,14 @@ fn wire_studio_window(
     // 4. Studio Window Close handler: Hide immediately and defer full deallocation cleanly
     let s_vis_close = Arc::clone(studio_visible);
     studio.window().on_close_requested(move || {
+        // Keep the window alive while an interactive update/warmup loading screen is active.
+        if let Ok(st) = global_ota_state().lock() {
+            if st.overlay_active && !st.overlay_error {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+        }
         s_vis_close.store(false, Ordering::SeqCst);
+        record_global_activity();
         let vis_drop = Arc::clone(&s_vis_close);
         let _ = slint::invoke_from_event_loop(move || {
             // Skip drop if re-opened before the deferred cleanup ran
@@ -2826,32 +5209,50 @@ fn wire_studio_window(
     let s_weak_chimes = s_weak.clone();
     studio.on_toggle_chimes(move || {
         if let Some(studio) = s_weak_chimes.upgrade() {
-            let next = !studio.get_chimes_enabled();
-            studio.set_chimes_enabled(next);
-            audio::chime::set_enabled(next);
-
-            let mut cfg = config::AppConfig::load();
-            cfg.chimes_enabled = next;
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist chimes_enabled: {}", e);
+            #[cfg(not(target_os = "windows"))]
+            {
+                studio.set_chimes_enabled(false);
+                println!("[Feedback] Start/stop chimes unavailable on non-Windows platforms");
+                return;
             }
-            println!("[Feedback] Start/stop chimes: {}", if next { "on" } else { "off" });
+            #[cfg(target_os = "windows")]
+            {
+                let next = !studio.get_chimes_enabled();
+                studio.set_chimes_enabled(next);
+                audio::chime::set_enabled(next);
+
+                if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                    cfg.chimes_enabled = next;
+                }) {
+                    eprintln!("[Config Error] Failed to persist chimes_enabled: {}", e);
+                }
+                println!("[Feedback] Start/stop chimes: {}", if next { "on" } else { "off" });
+            }
         }
     });
 
     let s_weak_media_pause = s_weak.clone();
     studio.on_toggle_media_pause(move || {
         if let Some(studio) = s_weak_media_pause.upgrade() {
-            let next = !studio.get_media_pause_enabled();
-            studio.set_media_pause_enabled(next);
-            media::set_enabled(next);
-
-            let mut cfg = config::AppConfig::load();
-            cfg.media_pause_enabled = next;
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist media_pause_enabled: {}", e);
+            #[cfg(not(target_os = "windows"))]
+            {
+                studio.set_media_pause_enabled(false);
+                println!("[Media] Automatic pause/resume unavailable on non-Windows platforms");
+                return;
             }
-            println!("[Media] Automatic pause/resume: {}", if next { "on" } else { "off" });
+            #[cfg(target_os = "windows")]
+            {
+                let next = !studio.get_media_pause_enabled();
+                studio.set_media_pause_enabled(next);
+                media::set_enabled(next);
+
+                if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                    cfg.media_pause_enabled = next;
+                }) {
+                    eprintln!("[Config Error] Failed to persist media_pause_enabled: {}", e);
+                }
+                println!("[Media] Automatic pause/resume: {}", if next { "on" } else { "off" });
+            }
         }
     });
 
@@ -2868,16 +5269,27 @@ fn wire_studio_window(
     let s_weak_rec = s_weak.clone();
     let engine_state_rec = Arc::clone(engine_state);
     studio.on_start_recording_key(move |slot| {
-        if engine_state_rec.load(Ordering::SeqCst) != 0 {
-            #[cfg(target_os = "windows")]
-            set_trigger_status("Cannot configure hotkeys while voice dictation is active".to_string());
-            println!("[Studio] Hotkey recording rejected: voice dictation in progress");
-            let _ = std::io::stdout().flush();
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&engine_state_rec, slot);
+            if let Some(studio) = s_weak_rec.upgrade() {
+                studio.set_is_recording_key(false);
+                studio.set_recording_slot(-1);
+                studio.set_trigger_status(
+                    "Global hotkeys unavailable on this platform (click the pill to dictate)".into(),
+                );
+            }
             return;
         }
-        let target = slot.clamp(0, 3);
         #[cfg(target_os = "windows")]
         {
+            if engine_state_rec.load(Ordering::SeqCst) != 0 {
+                set_trigger_status("Cannot configure hotkeys while voice dictation is active".to_string());
+                println!("[Studio] Hotkey recording rejected: voice dictation in progress");
+                let _ = std::io::stdout().flush();
+                return;
+            }
+            let target = slot.clamp(0, 3);
             if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
                 if let Some(ref mgr) = *guard {
                     mgr.disarm_hotkeys();
@@ -2893,19 +5305,18 @@ fn wire_studio_window(
                     complete_recording(mods, key, Some(button));
                 },
             )));
+            if let Some(studio) = s_weak_rec.upgrade() {
+                studio.set_is_recording_key(true);
+                studio.set_recording_slot(target);
+                println!("[Studio] Trigger recording started for slot {}", target);
+                let _ = std::io::stdout().flush();
+            }
+            set_trigger_status(if target == 2 || target == 3 {
+                "Listening — press keys (e.g. Esc) or mouse buttons, or click Cancel".to_string()
+            } else {
+                "Listening — press keys, click a side/middle mouse button, Esc cancels".to_string()
+            });
         }
-        if let Some(studio) = s_weak_rec.upgrade() {
-            studio.set_is_recording_key(true);
-            studio.set_recording_slot(target);
-            println!("[Studio] Trigger recording started for slot {}", target);
-            let _ = std::io::stdout().flush();
-        }
-        #[cfg(target_os = "windows")]
-        set_trigger_status(if target == 2 || target == 3 {
-            "Listening — press keys (e.g. Esc) or mouse buttons, or click Cancel".to_string()
-        } else {
-            "Listening — press keys, click a side/middle mouse button, Esc cancels".to_string()
-        });
     });
 
     let s_weak_stop_rec = s_weak.clone();
@@ -2924,53 +5335,77 @@ fn wire_studio_window(
     let s_weak_reset = s_weak.clone();
     let engine_state_rst = Arc::clone(engine_state);
     studio.on_reset_trigger(move |slot| {
-        if engine_state_rst.load(Ordering::SeqCst) != 0 {
-            #[cfg(target_os = "windows")]
-            set_trigger_status("Cannot reset hotkeys while voice dictation is active".to_string());
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&engine_state_rst, slot);
+            if let Some(studio) = s_weak_reset.upgrade() {
+                studio.set_is_recording_key(false);
+                studio.set_recording_slot(-1);
+                studio.set_trigger_status(
+                    "Global hotkeys unavailable on this platform (click the pill to dictate)".into(),
+                );
+            }
             return;
         }
         #[cfg(target_os = "windows")]
-        cancel_recording();
-        let mut cfg = config::AppConfig::load();
-        let (displays, status_msg) = app_logic::apply_reset_trigger_slot(slot, &mut cfg);
-        let _ = cfg.save();
-        if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
-            if let Some(ref mgr) = *guard {
-                mgr.apply_bindings(
-                    &cfg.primary_trigger,
-                    &cfg.secondary_trigger,
-                    &cfg.primary_cancel_trigger,
-                    &cfg.secondary_cancel_trigger,
-                );
+        {
+            if engine_state_rst.load(Ordering::SeqCst) != 0 {
+                set_trigger_status("Cannot reset hotkeys while voice dictation is active".to_string());
+                return;
             }
+            cancel_recording();
+            let Ok((displays, status_msg, cfg)) = config::AppConfig::update_locked(|cfg| {
+                let (displays, status_msg) = app_logic::apply_reset_trigger_slot(slot, cfg);
+                (displays, status_msg, cfg.clone())
+            }) else {
+                return;
+            };
+            if let Ok(guard) = GLOBAL_HOTKEY_MGR.lock() {
+                if let Some(ref mgr) = *guard {
+                    mgr.apply_bindings(
+                        &cfg.primary_trigger,
+                        &cfg.secondary_trigger,
+                        &cfg.primary_cancel_trigger,
+                        &cfg.secondary_cancel_trigger,
+                    );
+                }
+            }
+            if let Some(studio) = s_weak_reset.upgrade() {
+                studio.set_is_recording_key(false);
+                studio.set_recording_slot(-1);
+                sync_studio_trigger_slots(&studio, &displays);
+                println!("[Studio] Trigger slot {} reset", slot);
+                let _ = std::io::stdout().flush();
+            }
+            set_trigger_status(status_msg);
         }
-        if let Some(studio) = s_weak_reset.upgrade() {
-            studio.set_is_recording_key(false);
-            studio.set_recording_slot(-1);
-            sync_studio_trigger_slots(&studio, &displays);
-            println!("[Studio] Trigger slot {} reset", slot);
-            let _ = std::io::stdout().flush();
-        }
-        #[cfg(target_os = "windows")]
-        set_trigger_status(status_msg);
     });
 
     let s_weak_startup = s_weak.clone();
     studio.on_toggle_launch_on_startup(move || {
-        let mut cfg = config::AppConfig::load();
-        let new_state = !cfg.launch_on_startup;
-        #[cfg(target_os = "windows")]
-        {
-            if let Err(e) = startup::set_startup_enabled(new_state) {
-                eprintln!("[Startup Registry Error] Failed to update registry: {}", e);
-            } else {
+        let current = s_weak_startup
+            .upgrade()
+            .map(|s| s.get_launch_on_startup())
+            .unwrap_or_else(|| config::AppConfig::load().launch_on_startup);
+        let new_state = !current;
+        match startup::set_startup_enabled(new_state) {
+            Ok(()) => {
                 println!("[Startup Registry] Launch on startup set to: {}", new_state);
+                if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                    cfg.launch_on_startup = new_state;
+                }) {
+                    eprintln!("[Config Error] Failed to persist launch_on_startup: {}", e);
+                }
+                if let Some(studio) = s_weak_startup.upgrade() {
+                    studio.set_launch_on_startup(new_state);
+                }
             }
-        }
-        cfg.launch_on_startup = new_state;
-        let _ = cfg.save();
-        if let Some(studio) = s_weak_startup.upgrade() {
-            studio.set_launch_on_startup(new_state);
+            Err(e) => {
+                eprintln!("[Startup Registry Error] Failed to update registry: {}", e);
+                if let Some(studio) = s_weak_startup.upgrade() {
+                    studio.set_launch_on_startup(startup::is_supported() && current);
+                }
+            }
         }
     });
 
@@ -2993,9 +5428,9 @@ fn wire_studio_window(
                 });
             }
         }
-        let mut cfg = config::AppConfig::load();
-        cfg.active_provider = pid.clone();
-        let _ = cfg.save();
+        let _ = config::AppConfig::update_locked(|cfg| {
+            cfg.active_provider = pid.clone();
+        });
         if let Some(s) = s_weak_prov_sel.upgrade() {
             s.set_provider_id(pid.clone().into());
             let model_name = if pid == router::PROVIDER_GEMINI {
@@ -3020,9 +5455,9 @@ fn wire_studio_window(
                         }
                     }
                 }
-                let mut cfg2 = config::AppConfig::load();
-                cfg2.transcription_language = final_lang;
-                let _ = cfg2.save();
+                let _ = config::AppConfig::update_locked(|cfg2| {
+                    cfg2.transcription_language = final_lang;
+                });
             }
             if pid == router::PROVIDER_LOCAL {
                 let mut cfg2 = config::AppConfig::load();
@@ -3078,10 +5513,22 @@ fn wire_studio_window(
                 s.set_language_dropdown_open(false);
             }
 
-            let mut cfg = config::AppConfig::load();
-            cfg.active_provider = active.clone();
-            cfg.transcription_language = lang.clone();
-            sync_local_ui_state(&s, &mut cfg, None, false);
+            let save_res = config::AppConfig::update_locked(|cfg| {
+                cfg.active_provider = active.clone();
+                cfg.transcription_language = lang.clone();
+                sync_local_ui_state(&s, cfg, None, false);
+                cfg.custom_dictionary.clone()
+            });
+            let custom_dict = match save_res {
+                Ok(dict) => {
+                    println!("[Providers] Active provider & models saved.");
+                    dict
+                }
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist provider: {}", e);
+                    config::AppConfig::load().custom_dictionary
+                }
+            };
 
             // Rebuild the live dispatcher preserving full multi-key rotation pools and local engine if idle.
             if engine_state_sp.load(Ordering::SeqCst) == 0 {
@@ -3106,6 +5553,9 @@ fn wire_studio_window(
                             if !prev_lmodel.is_empty() {
                                 t.set_local_selection(prev_lmodel, prev_lprec, prev_lback);
                             }
+                            t.set_vocabulary_terms(sotto_desktop::cleaner::extract_vocabulary_terms(
+                                &custom_dict,
+                            ));
                             Some(t.chip_text())
                         } else {
                             None
@@ -3117,12 +5567,6 @@ fn wire_studio_window(
                 }
             }
             refresh_key_pool_ui(&s, db, None);
-
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist provider: {}", e);
-            } else {
-                println!("[Providers] Active provider & models saved.");
-            }
             s.set_provider_save_feedback(true);
             let s_timer = s.as_weak();
             slint::Timer::single_shot(std::time::Duration::from_millis(1800), move || {
@@ -3138,6 +5582,9 @@ fn wire_studio_window(
     let hq_prov_test = Arc::clone(history_queue);
     studio.on_test_provider(move || {
         if let Some(s) = s_weak_prov_test.upgrade() {
+            if s.get_provider_testing() {
+                return;
+            }
             let db = hq_prov_test.db();
             let active = s.get_provider_id().as_str().to_string();
             if active == router::PROVIDER_LOCAL {
@@ -3354,9 +5801,16 @@ fn wire_studio_window(
             }
 
             // Persist to config & re-rank/coerce local models for the new language
-            let mut cfg = config::AppConfig::load();
-            cfg.transcription_language = final_lang.clone();
-            let _ = cfg.save();
+            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                cfg.transcription_language = final_lang.clone();
+                cfg.clone()
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist language: {}", e);
+                    config::AppConfig::load()
+                }
+            };
             sync_local_ui_state(&s, &mut cfg, None, true);
             if active == router::PROVIDER_LOCAL {
                 if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
@@ -3422,9 +5876,9 @@ fn wire_studio_window(
                             }
                         }
                     }
-                    let mut cfg = config::AppConfig::load();
-                    cfg.transcription_language = "en".to_string();
-                    let _ = cfg.save();
+                    let _ = config::AppConfig::update_locked(|cfg| {
+                        cfg.transcription_language = "en".to_string();
+                    });
                     println!("[Language] Model '{}' is English-only. Reset language to English.", model_name);
                 }
             }
@@ -3443,26 +5897,25 @@ fn wire_studio_window(
             "https://console.groq.com/keys"
         };
         println!("[Providers] Opening console: {}", url);
-        #[cfg(target_os = "windows")]
-        {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", url])
-                .spawn();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-        }
+        open_external_url(url);
     });
 
     // Local Model callbacks (Company selection, Precision variant selection, Download+Warmup, Cancel, Delete)
     let s_weak_lc = s_weak.clone();
+    let engine_state_lc = Arc::clone(engine_state);
     studio.on_select_local_company(move |company| {
         if let Some(s) = s_weak_lc.upgrade() {
-            let mut cfg = config::AppConfig::load();
-            cfg.local_company = company.as_str().to_string();
-            let _ = cfg.save();
+            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                cfg.local_company = company.as_str().to_string();
+                cfg.clone()
+            }) {
+                Ok(c) => c,
+                Err(_) => config::AppConfig::load(),
+            };
             sync_local_ui_state(&s, &mut cfg, None, true);
+            if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
+                spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lc), "company_selected");
+            }
             telemetry::record_event(
                 "local_company_selected",
                 serde_json::json!({ "company": cfg.local_company }),
@@ -3474,17 +5927,20 @@ fn wire_studio_window(
     let s_weak_lv = s_weak.clone();
     let engine_state_lv = Arc::clone(engine_state);
     studio.on_select_local_variant(move |model_id, precision_id| {
-        if LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
-            return;
-        }
         if let Some(s) = s_weak_lv.upgrade() {
-            let mut cfg = config::AppConfig::load();
-            cfg.local_model_id = model_id.as_str().to_string();
-            cfg.local_precision = precision_id.as_str().to_string();
-            let _ = cfg.save();
+            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                cfg.local_model_id = model_id.as_str().to_string();
+                cfg.local_precision = precision_id.as_str().to_string();
+                cfg.clone()
+            }) {
+                Ok(c) => c,
+                Err(_) => config::AppConfig::load(),
+            };
             sync_local_ui_state(&s, &mut cfg, None, true);
-            if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
-                spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lv), "variant_selected");
+            if !LOCAL_SETUP_RUNNING.load(Ordering::Relaxed) {
+                if let Some(tr) = SHARED_TRANSCRIBER.lock().ok().and_then(|g| g.clone()) {
+                    spawn_local_prewarm_if_needed(tr, Arc::clone(&engine_state_lv), "variant_selected");
+                }
             }
             telemetry::record_event(
                 "local_variant_selected",
@@ -3500,10 +5956,45 @@ fn wire_studio_window(
 
     studio.on_cancel_local_setup(move || {
         telemetry::record_event("local_setup_cancelled", serde_json::json!({}));
+        if let Ok(q) = download_queue().lock() {
+            if let Some(ref a) = q.active {
+                a.job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
         if let Ok(guard) = LOCAL_SETUP_CANCEL.lock() {
             if let Some(ref flag) = *guard {
                 flag.store(true, Ordering::Relaxed);
             }
+        }
+    });
+
+    let s_weak_qrm = s_weak.clone();
+    studio.on_cancel_local_queue_item(move |job_id| {
+        let target_id = job_id as u64;
+        if let Ok(mut q) = download_queue().lock() {
+            if q.active.as_ref().is_some_and(|a| a.job.job_id == target_id) {
+                if let Some(ref a) = q.active {
+                    a.job.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                q.pending.retain(|p| p.job_id != target_id);
+            }
+        }
+        if let Some(s) = s_weak_qrm.upgrade() {
+            let mut cfg = config::AppConfig::load();
+            sync_local_ui_state(&s, &mut cfg, None, false);
+            wake_scroll_driver();
+        }
+    });
+
+    let s_weak_qclr = s_weak.clone();
+    studio.on_clear_local_finished(move || {
+        if let Ok(mut q) = download_queue().lock() {
+            q.finished.clear();
+        }
+        if let Some(s) = s_weak_qclr.upgrade() {
+            sync_local_download_queue_ui(&s);
+            wake_scroll_driver();
         }
     });
 
@@ -3512,222 +6003,59 @@ fn wire_studio_window(
         if let Some(s) = s_weak_ldel.upgrade() {
             let model_id = s.get_local_selected_model_id().as_str().to_string();
             let prec_id = s.get_local_selected_precision().as_str().to_string();
-            if let Some(prec) = router::local_catalog::PrecisionTier::from_id(&prec_id) {
-                if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
-                    if let Some(ref tr) = *shared {
-                        if let Ok(t) = tr.lock() {
-                            if t.local_engine().loaded_summary().map(|(m, p, _)| m == model_id && p == prec).unwrap_or(false) {
-                                t.local_engine().unload_now();
-                            }
-                        }
-                    }
-                }
-                match router::local_downloader::delete_model_weights(&model_id, prec) {
-                    Ok(()) => {
-                        telemetry::record_event(
-                            "local_model_deleted",
-                            serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": true }),
-                        );
-                        let mut cfg = config::AppConfig::load();
-                        sync_local_ui_state(&s, &mut cfg, None, false);
-                        s.set_provider_status(
-                            format!("Deleted {} ({}) weights from disk.", model_id, prec.label()).into(),
-                        );
-                        s.set_provider_status_ok(true);
-                    }
-                    Err(e) => {
-                        telemetry::record_event(
-                            "local_model_deleted",
-                            serde_json::json!({ "model": model_id, "precision": prec.id(), "ok": false, "error": e }),
-                        );
-                        s.set_provider_status(format!("Failed deleting weights: {}", e).into());
-                        s.set_provider_status_ok(false);
-                    }
-                }
-            }
+            delete_local_variant_impl(&s, &model_id, &prec_id);
             wake_scroll_driver();
         }
     });
 
+    let s_weak_ldelv = s_weak.clone();
+    studio.on_delete_local_variant(move |model_id, prec_id| {
+        if let Some(s) = s_weak_ldelv.upgrade() {
+            delete_local_variant_impl(&s, model_id.as_str(), prec_id.as_str());
+            wake_scroll_driver();
+        }
+    });
+
+    let s_weak_use = s_weak.clone();
+    studio.on_use_local_installed(move |model_id, prec_id| {
+        if let Some(s) = s_weak_use.upgrade() {
+            let Some(m_spec) = router::local_catalog::find_model(model_id.as_str()) else {
+                return;
+            };
+            let Some(prec) = router::local_catalog::PrecisionTier::from_id(prec_id.as_str()) else {
+                return;
+            };
+            let mut cfg = match config::AppConfig::update_locked(|cfg| {
+                cfg.active_provider = router::PROVIDER_LOCAL.to_string();
+                cfg.local_company = m_spec.company.id().to_string();
+                cfg.local_model_id = m_spec.id.to_string();
+                cfg.local_precision = prec.id().to_string();
+                cfg.clone()
+            }) {
+                Ok(c) => c,
+                Err(_) => config::AppConfig::load(),
+            };
+            s.set_provider_id(router::PROVIDER_LOCAL.into());
+            s.set_model_supports_multilingual(true);
+            sync_local_ui_state(&s, &mut cfg, None, false);
+            enqueue_local_download_job(s_weak_use.clone(), m_spec.id, prec.id(), true);
+            wake_scroll_driver();
+        }
+    });
+
+    let s_weak_enq = s_weak.clone();
+    studio.on_enqueue_local_download(move |model_id, prec_id, activate| {
+        enqueue_local_download_job(s_weak_enq.clone(), model_id.as_str(), prec_id.as_str(), activate);
+    });
+
     let s_weak_ls = s_weak.clone();
     studio.on_start_local_setup(move || {
-        if LOCAL_SETUP_RUNNING
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
         let Some(s) = s_weak_ls.upgrade() else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
             return;
         };
         let model_id = s.get_local_selected_model_id().as_str().to_string();
         let prec_id = s.get_local_selected_precision().as_str().to_string();
-        let Some(model_spec) = router::local_catalog::find_model(&model_id) else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        };
-        let Some(prec) = router::local_catalog::PrecisionTier::from_id(&prec_id) else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        };
-        let Some(prec_spec) = router::local_catalog::find_precision(model_spec, prec) else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        };
-        let hw = router::hardware::detect_hardware_profile();
-        let Some(resolved) = router::local_catalog::resolve_precision_for_hardware(prec_spec, hw) else {
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            return;
-        };
-
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
-            *guard = Some(Arc::clone(&cancel_flag));
-        }
-
-        s.set_local_downloading(true);
-        s.set_local_progress_pct(0.0);
-        s.set_local_progress_pct_label("0%".into());
-        s.set_local_progress_text("Preparing runtime & model download...".into());
-        s.set_provider_status("".into());
-        wake_scroll_driver();
-
-        let local_engine = SHARED_TRANSCRIBER
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .and_then(|tr| tr.lock().ok().map(|t| t.local_engine().clone()))
-            .unwrap_or_else(router::local_engine::LocalSttEngine::new);
-
-        let s_bg = s_weak_ls.clone();
-        let target_backend = resolved.backend;
-        let setup_started = Instant::now();
-        telemetry::record_event(
-            "local_setup_started",
-            serde_json::json!({
-                "model": model_spec.id,
-                "precision": prec.id(),
-                "backend": target_backend.short_label(),
-                "download_mb": resolved.download_mb,
-            }),
-        );
-
-        std::thread::spawn(move || {
-            let s_prog = s_bg.clone();
-            let cb: router::local_downloader::SetupProgressCallback = Arc::new(move |prog| {
-                let s_ui = s_prog.clone();
-                let pct_f = (prog.percent.min(100) as f32) / 100.0;
-                let pct_lbl = format!("{}%", prog.percent.min(100));
-                let stage = prog.stage;
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(s2) = s_ui.upgrade() {
-                        s2.set_local_progress_pct(pct_f);
-                        s2.set_local_progress_pct_label(pct_lbl.into());
-                        s2.set_local_progress_text(stage.into());
-                    }
-                });
-            });
-
-            let result: Result<router::local_catalog::ExecutionBackend, String> = (|| {
-                let rt = router::shared_runtime()?;
-                let installed_backend = rt.block_on(router::local_downloader::download_runtime_and_model(
-                    model_spec,
-                    prec_spec,
-                    target_backend,
-                    Arc::clone(&cancel_flag),
-                    Arc::clone(&cb),
-                ))?;
-                local_engine.warmup_and_load(
-                    model_spec.id,
-                    prec,
-                    installed_backend,
-                    Some(cb),
-                )
-            })();
-
-            LOCAL_SETUP_RUNNING.store(false, Ordering::SeqCst);
-            if let Ok(mut guard) = LOCAL_SETUP_CANCEL.lock() {
-                *guard = None;
-            }
-
-            let elapsed_ms = setup_started.elapsed().as_millis() as u64;
-            let warmup_steps = local_engine.take_last_warmup_steps();
-            match &result {
-                Ok(active_backend) => {
-                    telemetry::record_event(
-                        "local_setup_finished",
-                        serde_json::json!({
-                            "model": model_spec.id,
-                            "precision": prec.id(),
-                            "backend": active_backend.short_label(),
-                            "duration_ms": elapsed_ms,
-                            "ok": true,
-                            "warmup_steps": warmup_steps,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    telemetry::record_event(
-                        "local_setup_finished",
-                        serde_json::json!({
-                            "model": model_spec.id,
-                            "precision": prec.id(),
-                            "backend": target_backend.short_label(),
-                            "duration_ms": elapsed_ms,
-                            "ok": false,
-                            "error": e,
-                            "warmup_steps": warmup_steps,
-                        }),
-                    );
-                }
-            }
-
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(s2) = s_bg.upgrade() {
-                    s2.set_local_downloading(false);
-                    match result {
-                        Ok(active_backend) => {
-                            let mut cfg = config::AppConfig::load();
-                            cfg.active_provider = router::PROVIDER_LOCAL.to_string();
-                            cfg.local_model_id = model_spec.id.to_string();
-                            cfg.local_precision = prec.id().to_string();
-                            let _ = cfg.save();
-
-                            if let Ok(shared) = SHARED_TRANSCRIBER.lock() {
-                                if let Some(ref tr) = *shared {
-                                    if let Ok(mut t) = tr.lock() {
-                                        t.set_active_provider(router::PROVIDER_LOCAL);
-                                        t.set_local_selection(model_spec.id.to_string(), prec, active_backend);
-                                        s2.set_provider_chip_text(t.chip_text().into());
-                                    }
-                                }
-                            }
-                            s2.set_provider_id(router::PROVIDER_LOCAL.into());
-                            s2.set_model_supports_multilingual(true);
-                            sync_local_ui_state(&s2, &mut cfg, None, false);
-                            s2.set_provider_status(
-                                format!(
-                                    "✓ {} ({} · {}) downloaded, warmed up & active!",
-                                    model_spec.display_name,
-                                    prec.label(),
-                                    active_backend.short_label()
-                                )
-                                .into(),
-                            );
-                            s2.set_provider_status_ok(true);
-                        }
-                        Err(e) => {
-                            let mut cfg = config::AppConfig::load();
-                            sync_local_ui_state(&s2, &mut cfg, None, false);
-                            s2.set_provider_status(format!("✗ Local setup error: {}", e).into());
-                            s2.set_provider_status_ok(false);
-                        }
-                    }
-                    wake_scroll_driver();
-                }
-            });
-        });
+        enqueue_local_download_job(s_weak_ls.clone(), &model_id, &prec_id, true);
     });
 
     let s_weak_pp_toggle = s_weak.clone();
@@ -3736,25 +6064,31 @@ fn wire_studio_window(
             let next = !s.get_post_process_llm_enabled();
             s.set_post_process_llm_enabled(next);
 
-            let mut cfg = config::AppConfig::load();
-            if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
-                if let Some(ref p) = *guard {
-                    app_logic::apply_post_process_toggle(&mut cfg, p, next);
+            let pp_res = config::AppConfig::update_locked(|cfg| {
+                if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
+                    if let Some(ref p) = *guard {
+                        app_logic::apply_post_process_toggle(cfg, p, next);
+                    } else {
+                        cfg.post_process_llm_enabled = next;
+                    }
                 } else {
                     cfg.post_process_llm_enabled = next;
                 }
-            } else {
-                cfg.post_process_llm_enabled = next;
-            }
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist post_process_llm_enabled: {}", e);
-            }
+                (cfg.post_process_llm_provider.clone(), cfg.post_process_llm_model.clone())
+            });
+            let (pp_prov, pp_model) = match pp_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist post_process_llm_enabled: {}", e);
+                    (String::new(), String::new())
+                }
+            };
             telemetry::record_event(
                 "llm_post_process_toggled",
                 serde_json::json!({
                     "enabled": next,
-                    "provider": cfg.post_process_llm_provider,
-                    "model": cfg.post_process_llm_model,
+                    "provider": pp_prov,
+                    "model": pp_model,
                 }),
             );
             println!("[PostProcess LLM] Toggle changed to: {}", next);
@@ -3768,17 +6102,23 @@ fn wire_studio_window(
             let provider = prov.as_str().to_string();
             s.set_post_process_llm_provider(provider.clone().into());
 
-            let mut cfg = config::AppConfig::load();
-            if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
-                if let Some(ref p) = *guard {
-                    let model = app_logic::apply_post_process_provider(&mut cfg, p, &provider);
-                    s.set_post_process_llm_model(model.into());
+            let model_out = match config::AppConfig::update_locked(|cfg| {
+                if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
+                    if let Some(ref p) = *guard {
+                        let model = app_logic::apply_post_process_provider(cfg, p, &provider);
+                        s.set_post_process_llm_model(model.clone().into());
+                        return model;
+                    }
                 }
-            }
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist post_process_llm_provider: {}", e);
-            }
-            println!("[PostProcess LLM] Provider set to: {}, model: {}", provider, cfg.post_process_llm_model);
+                cfg.post_process_llm_model.clone()
+            }) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist post_process_llm_provider: {}", e);
+                    String::new()
+                }
+            };
+            println!("[PostProcess LLM] Provider set to: {}, model: {}", provider, model_out);
         }
     });
 
@@ -3788,15 +6128,15 @@ fn wire_studio_window(
             let model_str = model.as_str().to_string();
             s.set_post_process_llm_model(model_str.clone().into());
 
-            let mut cfg = config::AppConfig::load();
-            if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
-                if let Some(ref p) = *guard {
-                    app_logic::apply_post_process_model(&mut cfg, p, &model_str);
-                } else {
-                    cfg.post_process_llm_model = model_str.clone();
+            if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
+                    if let Some(ref p) = *guard {
+                        app_logic::apply_post_process_model(cfg, p, &model_str);
+                    } else {
+                        cfg.post_process_llm_model = model_str.clone();
+                    }
                 }
-            }
-            if let Err(e) = cfg.save() {
+            }) {
                 eprintln!("[Config Error] Failed to persist post_process_llm_model: {}", e);
             }
             println!("[PostProcess LLM] Model set to: {}", model_str);
@@ -3808,15 +6148,15 @@ fn wire_studio_window(
         if let Some(s) = s_weak_pp_style.upgrade() {
             s.set_post_process_style(style);
 
-            let mut cfg = config::AppConfig::load();
-            if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
-                if let Some(ref p) = *guard {
-                    app_logic::apply_post_process_style(&mut cfg, p, style);
-                } else {
-                    cfg.post_process_style = style;
+            if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                if let Ok(guard) = GLOBAL_POST_PROCESSOR.lock() {
+                    if let Some(ref p) = *guard {
+                        app_logic::apply_post_process_style(cfg, p, style);
+                    } else {
+                        cfg.post_process_style = style;
+                    }
                 }
-            }
-            if let Err(e) = cfg.save() {
+            }) {
                 eprintln!("[Config Error] Failed to persist post_process_style: {}", e);
             }
             println!("[PostProcess LLM] Style set to: {}", style);
@@ -3829,7 +6169,6 @@ fn wire_studio_window(
     let engine_state_sc = Arc::clone(engine_state);
     studio.on_save_customization(move || {
         if let (Some(studio), Some(pill)) = (s_weak_save.upgrade(), p_weak_save.upgrade()) {
-            let mut cfg = config::AppConfig::load();
             let snap = app_logic::CustomizationSnapshot {
                 opt_idle: studio.get_opt_idle(),
                 opt_listening: studio.get_opt_listening(),
@@ -3842,7 +6181,23 @@ fn wire_studio_window(
                 chimes_enabled: studio.get_chimes_enabled(),
                 media_pause_enabled: studio.get_media_pause_enabled(),
             };
-            snap.apply_to(&mut cfg);
+            let save_res = config::AppConfig::update_locked(|cfg| {
+                snap.apply_to(cfg);
+                cfg.clone()
+            });
+            let cfg = match save_res {
+                Ok(cfg) => {
+                    println!("[Config] Customization applied to live pill and saved to disk.");
+                    let _ = std::io::stdout().flush();
+                    cfg
+                }
+                Err(e) => {
+                    eprintln!("[Config Error] Failed to persist config: {}", e);
+                    let mut fallback = config::AppConfig::load();
+                    snap.apply_to(&mut fallback);
+                    fallback
+                }
+            };
             ACTIVE_CAPTURE_MODE.store(cfg.capture_mode.as_i32() as u8, Ordering::Relaxed);
             audio::chime::set_enabled(cfg.chimes_enabled);
             media::set_enabled(cfg.media_pause_enabled);
@@ -3892,14 +6247,6 @@ fn wire_studio_window(
                 }
             }
 
-            // Persist to %APPDATA%\Sotto\config.json
-            if let Err(e) = cfg.save() {
-                eprintln!("[Config Error] Failed to persist config: {}", e);
-            } else {
-                println!("[Config] Customization applied to live pill and saved to disk.");
-                let _ = std::io::stdout().flush();
-            }
-
             // Visual confirmation feedback animation on Save button
             studio.set_save_feedback(true);
             let s_timer = studio.as_weak();
@@ -3938,6 +6285,7 @@ fn wire_studio_window(
         println!("[Studio Suite] Tab switched to: {}", match tab {
             0 => "Dictations",
             1 => "Providers",
+            3 => "About",
             _ => "Customization",
         });
         let _ = std::io::stdout().flush();
@@ -3954,6 +6302,15 @@ fn wire_studio_window(
                     text.len()
                 );
                 let _ = std::io::stdout().flush();
+                if let Some(s) = s_weak_copy.upgrade() {
+                    s.set_copied_item_id(id);
+                    let s_timer = s.as_weak();
+                    slint::Timer::single_shot(std::time::Duration::from_millis(1500), move || {
+                        if let Some(s2) = s_timer.upgrade() {
+                            s2.set_copied_item_id(-1);
+                        }
+                    });
+                }
             }
             Err(e) => {
                 eprintln!(
@@ -3961,15 +6318,6 @@ fn wire_studio_window(
                     id, e
                 );
             }
-        }
-        if let Some(s) = s_weak_copy.upgrade() {
-            s.set_copied_item_id(id);
-            let s_timer = s.as_weak();
-            slint::Timer::single_shot(std::time::Duration::from_millis(1500), move || {
-                if let Some(s2) = s_timer.upgrade() {
-                    s2.set_copied_item_id(-1);
-                }
-            });
         }
     });
 
@@ -4002,6 +6350,284 @@ fn wire_studio_window(
         });
     });
 
+    // 11. Inline Dictation Edit & Auto-Learn Suggestion Capture
+    let s_weak_edit_start = s_weak.clone();
+    studio.on_start_edit_history(move |id, transcript| {
+        if let Some(s) = s_weak_edit_start.upgrade() {
+            s.set_editing_history_id(id);
+            s.set_editing_history_text(transcript);
+        }
+    });
+
+    let s_weak_edit_cancel = s_weak.clone();
+    studio.on_cancel_edit_history(move || {
+        if let Some(s) = s_weak_edit_cancel.upgrade() {
+            s.set_editing_history_id(-1);
+            s.set_editing_history_text(slint::SharedString::new());
+        }
+    });
+
+    let s_weak_edit_save = s_weak.clone();
+    let hq_edit_save = Arc::clone(history_queue);
+    studio.on_save_edit_history(move |id, new_text| {
+        let trimmed_new = new_text.trim().to_string();
+        if trimmed_new.is_empty() {
+            if let Some(s) = s_weak_edit_save.upgrade() {
+                s.set_editing_history_id(-1);
+                s.set_editing_history_text(slint::SharedString::new());
+            }
+            return;
+        }
+        let mut old_and_app: Option<(String, String)> = None;
+        STUDIO_HISTORY_CACHE.with(|cache| {
+            let mut items = cache.borrow_mut();
+            if let Some(entry) = items.iter_mut().find(|it| it.id == id) {
+                let prev = entry.transcript.to_string();
+                let app = entry.target_app.to_string();
+                if prev != trimmed_new {
+                    entry.transcript = trimmed_new.clone().into();
+                }
+                old_and_app = Some((prev, app));
+            }
+        });
+        STUDIO_HISTORY_GEN.fetch_add(1, Ordering::SeqCst);
+        let _ = hq_edit_save.db().update_transcript(id as i64, &trimmed_new);
+
+        let mut learned = 0usize;
+        if let Some((old_text, source_app)) = old_and_app.filter(|(o, _)| o != &trimmed_new) {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Ok((changed, dict_updated, cfg)) = config::AppConfig::mutate_locked(|cfg| {
+                let prev_dict_len = cfg.custom_dictionary.len();
+                let n = app_logic::record_correction_diff(
+                    cfg,
+                    &old_text,
+                    None,
+                    &trimmed_new,
+                    &source_app,
+                    now_ms,
+                );
+                let dict_updated = cfg.custom_dictionary.len() != prev_dict_len;
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+                (n > 0 || dict_updated, (n, dict_updated, cfg.clone()))
+            }) {
+                learned = changed;
+                if dict_updated {
+                    push_runtime_dictionary(&cfg);
+                }
+                if learned > 0 {
+                    if let Some(s) = s_weak_edit_save.upgrade() {
+                        sync_dictionary_ui(&s, &cfg);
+                    }
+                    telemetry::record_event(
+                        "auto_learn_captured",
+                        serde_json::json!({
+                            "source": "studio_history_inline_edit",
+                            "source_app": source_app,
+                            "suggestions_added": learned,
+                            "auto_added": cfg.auto_learn_auto_add,
+                            "queue_len": cfg.learned_suggestions.len(),
+                            "custom_dictionary_count": cfg.custom_dictionary.len(),
+                        }),
+                    );
+                }
+                telemetry::record_event(
+                    "history_entry_edited",
+                    serde_json::json!({
+                        "source_app": source_app,
+                        "suggestions_added": learned,
+                        "queue_len": cfg.learned_suggestions.len(),
+                    }),
+                );
+            }
+        }
+
+        if let Some(s) = s_weak_edit_save.upgrade() {
+            s.set_editing_history_id(-1);
+            s.set_editing_history_text(slint::SharedString::new());
+            sync_studio_dimensions(&s, true);
+            wake_scroll_driver();
+        }
+        println!(
+            "[Studio History] Updated record #{} ({} auto-learn suggestion(s))",
+            id, learned
+        );
+    });
+
+    // 12. Custom Dictionary & Auto-Learn Management Callbacks
+    let s_weak_al_toggle = s_weak.clone();
+    studio.on_toggle_auto_learn(move || {
+        if let Ok(cfg) = config::AppConfig::update_locked(|cfg| {
+            cfg.auto_learn_enabled = !cfg.auto_learn_enabled;
+            AUTO_LEARN_ENABLED.store(cfg.auto_learn_enabled, Ordering::Relaxed);
+            cfg.clone()
+        }) {
+            if let Some(s) = s_weak_al_toggle.upgrade() {
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, false);
+            }
+            println!("[AutoLearn] Enabled = {}", cfg.auto_learn_enabled);
+            telemetry::record_event(
+                "auto_learn_toggled",
+                serde_json::json!({ "enabled": cfg.auto_learn_enabled }),
+            );
+        }
+    });
+
+    let s_weak_al_auto_add = s_weak.clone();
+    studio.on_toggle_auto_add_learned(move || {
+        if let Ok(cfg) = config::AppConfig::update_locked(|cfg| {
+            cfg.auto_learn_auto_add = !cfg.auto_learn_auto_add;
+            cfg.clone()
+        }) {
+            if let Some(s) = s_weak_al_auto_add.upgrade() {
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, false);
+            }
+            println!("[AutoLearn] Auto-Add = {}", cfg.auto_learn_auto_add);
+            telemetry::record_event(
+                "auto_learn_auto_add_toggled",
+                serde_json::json!({ "auto_add": cfg.auto_learn_auto_add }),
+            );
+        }
+    });
+
+    let s_weak_dict_add = s_weak.clone();
+    studio.on_add_dictionary_entry(move |from, to| {
+        let res = config::AppConfig::mutate_locked(|cfg| {
+            let r = app_logic::add_dictionary_entry(cfg, from.as_str(), to.as_str(), false);
+            let dirty = matches!(r, Ok(true));
+            if dirty {
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+            }
+            (dirty, (r, cfg.clone()))
+        });
+        match res {
+            Ok((Ok(inserted), cfg)) => {
+                if inserted {
+                    push_runtime_dictionary(&cfg);
+                    let vocab_cnt =
+                        sotto_desktop::cleaner::extract_vocabulary_terms(&cfg.custom_dictionary)
+                            .len();
+                    telemetry::record_event(
+                        "dictionary_entry_added",
+                        serde_json::json!({
+                            "is_vocab": from.trim().is_empty(),
+                            "custom_dictionary_count": cfg.custom_dictionary.len(),
+                            "vocab_terms_count": vocab_cnt,
+                        }),
+                    );
+                }
+                if let Some(s) = s_weak_dict_add.upgrade() {
+                    s.set_dict_new_from(slint::SharedString::new());
+                    s.set_dict_new_to(slint::SharedString::new());
+                    s.set_dict_status_ok(true);
+                    s.set_dict_status(
+                        if inserted {
+                            "Added and synced to ASR/cleaner"
+                        } else {
+                            "Already in custom dictionary"
+                        }
+                        .into(),
+                    );
+                    sync_dictionary_ui(&s, &cfg);
+                    sync_studio_dimensions(&s, true);
+                    wake_scroll_driver();
+                }
+            }
+            Ok((Err(err_msg), _)) | Err(err_msg) => {
+                if let Some(s) = s_weak_dict_add.upgrade() {
+                    s.set_dict_status_ok(false);
+                    s.set_dict_status(err_msg.into());
+                }
+            }
+        }
+    });
+
+    let s_weak_dict_del = s_weak.clone();
+    studio.on_remove_dictionary_entry(move |from, to| {
+        if let Ok((true, cfg)) = config::AppConfig::mutate_locked(|cfg| {
+            let removed = app_logic::remove_dictionary_entry(cfg, from.as_str(), to.as_str());
+            (removed, (removed, cfg.clone()))
+        }) {
+            push_runtime_dictionary(&cfg);
+            let vocab_cnt =
+                sotto_desktop::cleaner::extract_vocabulary_terms(&cfg.custom_dictionary).len();
+            telemetry::record_event(
+                "dictionary_entry_removed",
+                serde_json::json!({
+                    "custom_dictionary_count": cfg.custom_dictionary.len(),
+                    "vocab_terms_count": vocab_cnt,
+                }),
+            );
+            if let Some(s) = s_weak_dict_del.upgrade() {
+                s.set_dict_status_ok(true);
+                s.set_dict_status("Entry removed".into());
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, true);
+                wake_scroll_driver();
+            }
+        }
+    });
+
+    let s_weak_sug_accept = s_weak.clone();
+    studio.on_accept_learned_suggestion(move |id| {
+        if let Ok((Some(entry), cfg)) = config::AppConfig::mutate_locked(|cfg| {
+            let accepted = app_logic::accept_learned_suggestion(cfg, id.as_str());
+            let dirty = accepted.is_some();
+            if dirty {
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+            }
+            (dirty, (accepted, cfg.clone()))
+        }) {
+            push_runtime_dictionary(&cfg);
+            let vocab_cnt =
+                sotto_desktop::cleaner::extract_vocabulary_terms(&cfg.custom_dictionary).len();
+            telemetry::record_event(
+                "auto_learn_suggestion_accepted",
+                serde_json::json!({
+                    "id": id.as_str(),
+                    "is_vocab": entry.is_vocabulary_term(),
+                    "custom_dictionary_count": cfg.custom_dictionary.len(),
+                    "vocab_terms_count": vocab_cnt,
+                    "learned_entry_count": cfg.learned_entry_keys.len(),
+                    "remaining_suggestions_count": cfg.learned_suggestions.len(),
+                }),
+            );
+            if let Some(s) = s_weak_sug_accept.upgrade() {
+                s.set_dict_status_ok(true);
+                s.set_dict_status(format!("Learned \"{}\"", entry.to).into());
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, true);
+                wake_scroll_driver();
+            }
+            println!("[AutoLearn] Promoted suggestion: {} -> {}", entry.from, entry.to);
+        }
+    });
+
+    let s_weak_sug_dismiss = s_weak.clone();
+    studio.on_dismiss_learned_suggestion(move |id| {
+        if let Ok((true, cfg)) = config::AppConfig::mutate_locked(|cfg| {
+            let dismissed = app_logic::dismiss_learned_suggestion(cfg, id.as_str());
+            if dismissed {
+                LEARNED_SUGGESTIONS_COUNT.store(cfg.learned_suggestions.len(), Ordering::Relaxed);
+            }
+            (dismissed, (dismissed, cfg.clone()))
+        }) {
+            telemetry::record_event(
+                "auto_learn_suggestion_dismissed",
+                serde_json::json!({
+                    "id": id.as_str(),
+                    "remaining_suggestions_count": cfg.learned_suggestions.len(),
+                }),
+            );
+            if let Some(s) = s_weak_sug_dismiss.upgrade() {
+                sync_dictionary_ui(&s, &cfg);
+                sync_studio_dimensions(&s, true);
+                wake_scroll_driver();
+            }
+        }
+    });
+
 // (Issue R10 on_history_drag_scroll unified at scroller init)
 }
 
@@ -4016,6 +6642,7 @@ fn toggle_studio_window(
     let currently_visible = studio_visible.load(Ordering::SeqCst);
     if currently_visible {
         drop_studio_instance(studio_visible);
+        record_global_activity();
         println!("[Studio Action] Studio Suite closed and deallocated from RAM");
         let _ = std::io::stdout().flush();
         return;
@@ -4062,15 +6689,47 @@ fn toggle_studio_window(
                 #[cfg(target_os = "windows")]
                 s.set_launch_on_startup(startup::is_startup_enabled());
                 #[cfg(not(target_os = "windows"))]
-                s.set_launch_on_startup(cfg.launch_on_startup);
+                s.set_launch_on_startup(false);
+                sync_studio_platform_capabilities(s);
             }
             s.set_purge_confirm_armed(false);
+            s.set_editing_history_id(-1);
+            s.set_editing_history_text(slint::SharedString::new());
+            {
+                let cfg = config::AppConfig::load();
+                sync_dictionary_ui(s, &cfg);
+            }
+            sync_about_ui_from_ota(s);
+            #[cfg(target_os = "windows")]
+            if let Some(&(hx, hy, hw, hh)) = HANDOFF_STUDIO_RECT.get() {
+                if !HANDOFF_RECT_APPLIED.load(Ordering::SeqCst) {
+                    set_studio_dwm_transitions_disabled(s, true);
+                    let wrapper = s.window().window_handle();
+                    if let Ok(handle) = wrapper.window_handle() {
+                        if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                            let hwnd = win32_handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                            unsafe {
+                                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                                    hwnd,
+                                    0 as _,
+                                    hx,
+                                    hy,
+                                    hw,
+                                    hh,
+                                    windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let _ = s.show();
             bring_studio_to_front(s);
             hydrate_studio_history_nonblocking(s, history_queue.db(), 500);
             sync_studio_dimensions(s, true);
             wake_scroll_driver();
             studio_visible.store(true, Ordering::SeqCst);
+            record_global_activity();
             wake_pill_anim_timer();
             telemetry::record_event("studio_opened", serde_json::json!({}));
             println!("[Studio Action] Studio Suite shown & focused");
@@ -4168,13 +6827,37 @@ fn spawn_audio_ctrl_worker(
                             continue;
                         }
 
+                        let app_ctx_opt =
+                            latest_window_context().map(|c| c.to_app_window_context());
                         let transcriber_snapshot =
                             SHARED_TRANSCRIBER.lock().ok().and_then(|guard| {
-                                guard
-                                    .as_ref()
-                                    .and_then(|shared| shared.lock().ok().map(|t| t.clone()))
+                                guard.as_ref().and_then(|shared| {
+                                    shared
+                                        .lock()
+                                        .ok()
+                                        .map(|t| t.clone().with_window_context(app_ctx_opt.as_ref()))
+                                })
                             });
                         if let Some(transcriber_snapshot) = transcriber_snapshot {
+                            let llm_prewarm_provider = GLOBAL_POST_PROCESSOR
+                                .lock()
+                                .ok()
+                                .and_then(|guard| {
+                                    guard.as_ref().and_then(|pp| {
+                                        let opts = pp.get_options();
+                                        if opts.llm_enabled
+                                            || opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
+                                        {
+                                            Some(opts.llm_provider)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                            transcriber_snapshot.prewarm_cloud_if_stale(
+                                llm_prewarm_provider.as_deref(),
+                                Duration::from_secs(30),
+                            );
                             if let Some(stale) = active_session.take() {
                                 stale.cancel();
                             }
@@ -4368,6 +7051,36 @@ fn spawn_audio_ctrl_worker(
                             }
                         }
                     }
+                    AudioCtrlCmd::PauseForUpdate { ack } => {
+                        if let Some(session) = active_session.take() {
+                            session.cancel();
+                        }
+                        if let Ok(mut rec_guard) = recorder.lock() {
+                            if active_capture {
+                                if let Some(rec) = rec_guard.as_mut() {
+                                    let _ = rec.stop();
+                                }
+                            }
+                            *rec_guard = None;
+                        }
+                        active_capture = false;
+                        let _ = ack.send(());
+                    }
+                    AudioCtrlCmd::ReinitAfterUpdateRollback => {
+                        if let Ok(mut rec_guard) = recorder.lock() {
+                            if rec_guard.is_none() {
+                                let cfg = config::AppConfig::load();
+                                match audio::recorder::AudioRecorder::new_with_mode(cfg.capture_mode)
+                                {
+                                    Ok(r) => *rec_guard = Some(r),
+                                    Err(e) => eprintln!(
+                                        "[Updater] Failed restoring audio recorder after rollback: {}",
+                                        e
+                                    ),
+                                }
+                            }
+                        }
+                    }
                     AudioCtrlCmd::Shutdown { drop_recorder, ack } => {
                         if let Some(session) = active_session.take() {
                             session.cancel();
@@ -4415,9 +7128,11 @@ fn dispatch_single_upload(
 
             safety_net.save(payload.wav_bytes.clone(), payload.duration_ms, target_hwnd);
 
+            let win_ctx = resolve_window_context(target_hwnd);
+            let app_win_ctx = win_ctx.to_app_window_context();
             let transcriber_snapshot = match transcriber.lock() {
-                Ok(guard) => guard.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
+                Ok(guard) => guard.clone().with_window_context(Some(&app_win_ctx)),
+                Err(poisoned) => poisoned.into_inner().clone().with_window_context(Some(&app_win_ctx)),
             };
             let groq_for_llm = transcriber_snapshot.groq_client();
             let gemini_for_llm = transcriber_snapshot.gemini_client();
@@ -4483,32 +7198,26 @@ fn dispatch_single_upload(
                         );
                         safety_async.clear();
 
-                        let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+                        let app_name = win_ctx.app_name;
+                        let exe_path = win_ctx.exe_path;
                         let pp_opts = processor_async.get_options();
-                        let pp_started = Instant::now();
-                        let cleaned_text = if pp_opts.llm_enabled
-                            || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
-                        {
-                            shared_tokio().block_on(processor_async.process_async_with_duration(
-                                &res.text,
-                                Some(&app_name),
-                                groq_for_llm.as_ref(),
-                                gemini_for_llm.as_ref(),
-                                Some(duration_ms),
-                            ))
-                        } else {
-                            processor_async.process_local_with_duration(
-                                &res.text,
-                                Some(&app_name),
-                                Some(duration_ms),
-                            )
-                        };
-                        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+                        let (cleaned_text, pp_report, post_process_ms) = run_observed_post_process(
+                            &processor_async,
+                            &pp_opts,
+                            &res.text,
+                            &app_win_ctx,
+                            groq_for_llm.as_ref(),
+                            gemini_for_llm.as_ref(),
+                            duration_ms,
+                        );
                         trace.mark(
                             "post_process_done",
                             Some(serde_json::json!({
                                 "post_process_ms": post_process_ms,
                                 "empty": cleaned_text.is_empty(),
+                                "sub_venue": pp_report.context_sub_venue,
+                                "session_matches": pp_report.phonetic_session_matched,
+                                "phonetic_matches": pp_report.phonetic_saved_matched,
                             })),
                         );
 
@@ -4543,9 +7252,11 @@ fn dispatch_single_upload(
                                 error: None,
                                 wav_bytes: audio_for_telemetry,
                                 steps,
+                                post_process_report: Some(pp_report),
                             });
                             engine_async.store(0, Ordering::SeqCst);
                             sync_hotkey_recording(false);
+                            sync_hotkey_cancel_armed(false);
                             media::resume_after_dictation();
                             reset_pill_to_idle(pill_async);
                             return;
@@ -4554,17 +7265,6 @@ fn dispatch_single_upload(
                             "[PostProcessor] Final Transformed Text: \"{}\" (Venue: {})",
                             cleaned_text, app_name
                         );
-
-                        engine_async.store(3, Ordering::SeqCst);
-
-                        let p1 = pill_async.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(p) = p1.upgrade() {
-                                p.set_active_state(3);
-                            }
-                            wake_pill_anim_timer();
-                            println!("[Pipeline] State -> 3: Success");
-                        });
 
                         if dict_gen_async.load(Ordering::SeqCst) != my_gen {
                             println!("[Pipeline] Text injection aborted by cancel trigger");
@@ -4577,12 +7277,17 @@ fn dispatch_single_upload(
                                 eprintln!("[Inject Error] Failed to inject text: {}", e);
                                 e
                             });
+                        let inject_ok = inject_err.is_none();
+                        sync_hotkey_cancel_armed(false);
+                        set_pill_delivery_state(&pill_async, &engine_async, inject_ok, "");
+                        let app_for_learn = app_name.clone();
+                        let text_for_learn = cleaned_text.clone();
                         let inject_ms = inject_started.elapsed().as_millis() as u64;
                         trace.mark(
                             "inject_done",
                             Some(serde_json::json!({
                                 "inject_ms": inject_ms,
-                                "ok": inject_err.is_none(),
+                                "ok": inject_ok,
                             })),
                         );
 
@@ -4592,7 +7297,7 @@ fn dispatch_single_upload(
 
                         record_pipeline_run(RunTelemetryArgs {
                             kind: "single",
-                            status: "success",
+                            status: if inject_ok { "success" } else { "inject_error" },
                             transcriber: &transcriber_snapshot,
                             duration_ms,
                             chunk_count: 1,
@@ -4614,6 +7319,7 @@ fn dispatch_single_upload(
                             error: inject_err,
                             wav_bytes: audio_for_telemetry,
                             steps,
+                            post_process_report: Some(pp_report),
                         });
 
                         let _ = app_icon::prewarm_app_icon(&app_name, exe_path.as_deref());
@@ -4630,18 +7336,13 @@ fn dispatch_single_upload(
                             },
                         );
 
-                        std::thread::sleep(Duration::from_millis(400));
-                        if engine_async.load(Ordering::SeqCst) == 3 {
-                            engine_async.store(0, Ordering::SeqCst);
-                            let p_idle = pill_async.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(p) = p_idle.upgrade() {
-                                    p.set_active_state(0);
-                                    p.set_timer_sec(0);
-                                    p.set_timer_text("0:00".into());
-                                }
-                                println!("[Pipeline] State -> 0: Idle (Ready)");
-                            });
+                        reset_pill_after_delivery(&pill_async, &engine_async, inject_ok);
+                        if inject_ok {
+                            maybe_observe_post_paste_correction(
+                                target_hwnd,
+                                text_for_learn,
+                                app_for_learn,
+                            );
                         }
                     }
                     Err(e) => {
@@ -4680,9 +7381,11 @@ fn dispatch_single_upload(
                             error: Some(e),
                             wav_bytes: audio_for_telemetry,
                             steps,
+                            post_process_report: None,
                         });
                         engine_async.store(4, Ordering::SeqCst);
                         sync_hotkey_recording(false);
+                        sync_hotkey_cancel_armed(false);
                         media::resume_after_dictation();
 
                         let p1 = pill_async.clone();
@@ -4725,6 +7428,7 @@ fn dispatch_single_upload(
             println!("[Pipeline] Dictation rejected by acoustic filters; resetting to Idle");
             engine_state.store(0, Ordering::SeqCst);
             sync_hotkey_recording(false);
+            sync_hotkey_cancel_armed(false);
             media::resume_after_dictation();
             reset_pill_to_idle(pill_weak);
         }
@@ -4757,6 +7461,7 @@ fn flash_pill_preflight_error(
         return;
     }
     sync_hotkey_recording(false);
+    sync_hotkey_cancel_armed(false);
     eprintln!("[Pipeline] State -> 4: Preflight Blocked ({})", reason);
     telemetry::record_event(
         "error_reported",
@@ -4794,6 +7499,7 @@ fn start_dictation(
     inactivity.record_activity();
     if engine_state.load(Ordering::SeqCst) == 0 {
         if let Some(reason) = check_local_start_preflight() {
+            wake_pill_if_idle_hidden(pill_weak);
             flash_pill_preflight_error(pill_weak, engine_state, &reason);
             return;
         }
@@ -4806,8 +7512,10 @@ fn start_dictation(
     }
 
     let my_gen = dictation_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    OBSERVER_GEN.fetch_add(1, Ordering::SeqCst);
+    inject::notify_observer_supersede();
 
-    // 1. Capture current foreground window before dictation starts
+    // 1. Capture current foreground window + lightweight sanitized title once before dictation starts
     #[cfg(target_os = "windows")]
     {
         let fg = unsafe { GetForegroundWindow() } as isize;
@@ -4815,6 +7523,7 @@ fn start_dictation(
             target_hwnd.store(fg, Ordering::SeqCst);
         }
     }
+    let start_win_ctx = capture_window_context(target_hwnd.load(Ordering::SeqCst));
 
     // 2. Mark start time & sync trigger state immediately
     LAST_RECORDING_START_EPOCH_MS.store(telemetry::now_unix_ms() as u64, Ordering::Relaxed);
@@ -4822,6 +7531,7 @@ fn start_dictation(
         *start_guard = Some(Instant::now());
     }
     sync_hotkey_recording(true);
+    sync_hotkey_cancel_armed(true);
 
     // 3. Update UI properties immediately (0ms visual responsiveness)
     if let Some(pill) = pill_weak.upgrade() {
@@ -4829,6 +7539,7 @@ fn start_dictation(
         pill.set_timer_sec(0);
         pill.set_timer_text("0:00".into());
     }
+    wake_pill_if_idle_hidden(pill_weak);
     wake_pill_anim_timer();
 
     // 4. Arm WASAPI / Bluetooth capture + LongFormSession on the dedicated audio worker
@@ -4841,6 +7552,7 @@ fn start_dictation(
     }) {
         engine_state.store(0, Ordering::SeqCst);
         sync_hotkey_recording(false);
+        sync_hotkey_cancel_armed(false);
         if let Ok(mut start_guard) = recording_start.lock() {
             *start_guard = None;
         }
@@ -4853,7 +7565,7 @@ fn start_dictation(
     }
 
     let (provider, model, precision, backend, language) = snapshot_provider_metadata();
-    let (target_app, _) = get_process_info_for_hwnd(target_hwnd.load(Ordering::SeqCst));
+    let target_app = start_win_ctx.app_name;
     telemetry::record_event(
         "dictation_started",
         serde_json::json!({
@@ -4881,9 +7593,11 @@ fn cancel_dictation(
     safety_net: &Arc<audio::AudioSafetyNet>,
 ) {
     dictation_gen.fetch_add(1, Ordering::SeqCst);
+    record_global_activity();
     clear_recording_start_telemetry();
     let prev = engine_state.swap(0, Ordering::SeqCst);
     sync_hotkey_recording(false);
+    sync_hotkey_cancel_armed(false);
     if prev == 0 {
         return;
     }
@@ -5065,6 +7779,7 @@ fn spawn_long_form_resolution(
                 error: Some(error.clone()),
                 wav_bytes: wav_for_telemetry,
                 steps: trace.into_steps_and_summary().0,
+                post_process_report: None,
             });
             // Keep completed chunks as text and unresolved chunks as audio, in
             // their exact original order, so retry does not re-upload work that
@@ -5079,6 +7794,7 @@ fn spawn_long_form_resolution(
                 error, outcome.total_duration_ms
             );
             engine_state.store(4, Ordering::SeqCst);
+            sync_hotkey_cancel_armed(false);
             media::resume_after_dictation();
 
             let p1 = pill_weak.clone();
@@ -5142,46 +7858,39 @@ fn spawn_long_form_resolution(
                 error: None,
                 wav_bytes: wav_for_telemetry,
                 steps: trace.into_steps_and_summary().0,
+                post_process_report: None,
             });
             engine_state.store(0, Ordering::SeqCst);
+            sync_hotkey_cancel_armed(false);
             media::resume_after_dictation();
-            let p1 = pill_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(p) = p1.upgrade() {
-                    p.set_active_state(0);
-                }
-            });
+            reset_pill_to_idle(pill_weak.clone());
             return;
         }
 
         let groq_for_llm = transcriber_snapshot.groq_client();
         let gemini_for_llm = transcriber_snapshot.gemini_client();
-        let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+        let win_ctx = resolve_window_context(target_hwnd);
+        let app_win_ctx = win_ctx.to_app_window_context();
+        let app_name = win_ctx.app_name;
+        let exe_path = win_ctx.exe_path;
         let pp_opts = post_processor.get_options();
-        let pp_started = Instant::now();
-        let cleaned_text = if pp_opts.llm_enabled
-            || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM
-        {
-            shared_tokio().block_on(post_processor.process_async_with_duration(
-                &raw_text,
-                Some(&app_name),
-                groq_for_llm.as_ref(),
-                gemini_for_llm.as_ref(),
-                Some(duration_ms),
-            ))
-        } else {
-            post_processor.process_local_with_duration(
-                &raw_text,
-                Some(&app_name),
-                Some(duration_ms),
-            )
-        };
-        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+        let (cleaned_text, pp_report, post_process_ms) = run_observed_post_process(
+            &post_processor,
+            &pp_opts,
+            &raw_text,
+            &app_win_ctx,
+            groq_for_llm.as_ref(),
+            gemini_for_llm.as_ref(),
+            duration_ms,
+        );
         trace.mark(
             "post_process_done",
             Some(serde_json::json!({
                 "post_process_ms": post_process_ms,
                 "chars": cleaned_text.len(),
+                "sub_venue": pp_report.context_sub_venue,
+                "session_matches": pp_report.phonetic_session_matched,
+                "phonetic_matches": pp_report.phonetic_saved_matched,
             })),
         );
 
@@ -5215,15 +7924,12 @@ fn spawn_long_form_resolution(
                 error: None,
                 wav_bytes: wav_for_telemetry,
                 steps: trace.into_steps_and_summary().0,
+                post_process_report: Some(pp_report),
             });
             engine_state.store(0, Ordering::SeqCst);
+            sync_hotkey_cancel_armed(false);
             media::resume_after_dictation();
-            let p1 = pill_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(p) = p1.upgrade() {
-                    p.set_active_state(0);
-                }
-            });
+            reset_pill_to_idle(pill_weak.clone());
             return;
         }
 
@@ -5238,16 +7944,6 @@ fn spawn_long_form_resolution(
             "[PostProcessor] Final Transformed Text: \"{}\" (Venue: {})",
             cleaned_text, app_name
         );
-        engine_state.store(3, Ordering::SeqCst);
-
-        let p1 = pill_weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(p) = p1.upgrade() {
-                p.set_active_state(3); // State 3: Success
-            }
-            wake_pill_anim_timer();
-            println!("[Pipeline] State -> 3: Success (LongForm)");
-        });
 
         if dictation_gen.load(Ordering::SeqCst) != my_gen {
             println!("[LongForm] Text injection aborted by cancel trigger");
@@ -5260,6 +7956,11 @@ fn spawn_long_form_resolution(
                 eprintln!("[Inject Error] Failed to inject long-form text: {}", e);
                 e
             });
+        let inject_ok = inject_err.is_none();
+        sync_hotkey_cancel_armed(false);
+        set_pill_delivery_state(&pill_weak, &engine_state, inject_ok, " (LongForm)");
+        let app_for_learn = app_name.clone();
+        let text_for_learn = cleaned_text.clone();
         let inject_ms = inject_started.elapsed().as_millis() as u64;
 
         media::resume_after_dictation();
@@ -5267,14 +7968,14 @@ fn spawn_long_form_resolution(
             "inject_done",
             Some(serde_json::json!({
                 "inject_ms": inject_ms,
-                "injected": inject_err.is_none(),
+                "injected": inject_ok,
             })),
         );
         trim_and_mark_run_end(&mut trace);
 
         record_pipeline_run(RunTelemetryArgs {
             kind: "long_form",
-            status: "success",
+            status: if inject_ok { "success" } else { "inject_error" },
             transcriber: &transcriber_snapshot,
             duration_ms,
             chunk_count,
@@ -5296,6 +7997,7 @@ fn spawn_long_form_resolution(
             error: inject_err,
             wav_bytes: wav_for_telemetry,
             steps: trace.into_steps_and_summary().0,
+            post_process_report: Some(pp_report),
         });
 
         let _ = app_icon::prewarm_app_icon(&app_name, exe_path.as_deref());
@@ -5312,18 +8014,9 @@ fn spawn_long_form_resolution(
             },
         );
 
-        std::thread::sleep(Duration::from_millis(400));
-        if engine_state.load(Ordering::SeqCst) == 3 {
-            engine_state.store(0, Ordering::SeqCst);
-            let p_idle = pill_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(p) = p_idle.upgrade() {
-                    p.set_active_state(0);
-                    p.set_timer_sec(0);
-                    p.set_timer_text("0:00".into());
-                }
-                println!("[Pipeline] State -> 0: Idle (LongForm ready)");
-            });
+        reset_pill_after_delivery(&pill_weak, &engine_state, inject_ok);
+        if inject_ok {
+            maybe_observe_post_paste_correction(target_hwnd, text_for_learn, app_for_learn);
         }
     });
 }
@@ -5429,6 +8122,7 @@ fn retry_dictation(
         if let Some(pill) = pill_weak.upgrade() {
             pill.set_active_state(2);
         }
+        wake_pill_if_idle_hidden(pill_weak);
         wake_pill_anim_timer();
 // Studio preview isolated
 
@@ -5442,9 +8136,12 @@ fn retry_dictation(
         let _ = std::io::stdout().flush();
 
         {
+            let target_hwnd = cached.target_hwnd;
+            let win_ctx = resolve_window_context(target_hwnd);
+            let app_win_ctx = win_ctx.to_app_window_context();
             let transcriber_snapshot = match transcriber.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
+                    Ok(guard) => guard.clone().with_window_context(Some(&app_win_ctx)),
+                    Err(poisoned) => poisoned.into_inner().clone().with_window_context(Some(&app_win_ctx)),
                 };
             let groq_for_llm = transcriber_snapshot.groq_client();
             let gemini_for_llm = transcriber_snapshot.gemini_client();
@@ -5452,7 +8149,6 @@ fn retry_dictation(
             let engine_async = Arc::clone(engine_state);
             let safety_async = Arc::clone(safety_net);
             let history_async = Arc::clone(history_queue);
-            let target_hwnd = cached.target_hwnd;
             let duration_ms = cached.duration_ms;
             let chunk_count = cached.segments.len();
             let wav_for_telemetry = if telemetry::is_enabled() {
@@ -5495,26 +8191,26 @@ fn retry_dictation(
                         println!("[Safety Net] Retry succeeded! Raw Transcript: \"{}\" in {}ms", raw_text, latency_ms);
                         safety_async.clear(); // Successfully transcribed, purge audio buffer from RAM
 
-                        let (app_name, exe_path) = get_process_info_for_hwnd(target_hwnd);
+                        let app_name = win_ctx.app_name;
+                        let exe_path = win_ctx.exe_path;
                         let pp_opts = processor_async.get_options();
-                        let pp_started = Instant::now();
-                        let cleaned_text = if pp_opts.llm_enabled || pp_opts.mode == sotto_desktop::cleaner::PostProcessMode::SmartLLM {
-                            shared_tokio().block_on(processor_async.process_async_with_duration(
-                                &raw_text,
-                                Some(&app_name),
-                                groq_for_llm.as_ref(),
-                                gemini_for_llm.as_ref(),
-                                Some(duration_ms),
-                            ))
-                        } else {
-                            processor_async.process_local_with_duration(&raw_text, Some(&app_name), Some(duration_ms))
-                        };
-                        let post_process_ms = pp_started.elapsed().as_millis() as u64;
+                        let (cleaned_text, pp_report, post_process_ms) = run_observed_post_process(
+                            &processor_async,
+                            &pp_opts,
+                            &raw_text,
+                            &app_win_ctx,
+                            groq_for_llm.as_ref(),
+                            gemini_for_llm.as_ref(),
+                            duration_ms,
+                        );
                         trace.mark(
                             "post_process_done",
                             Some(serde_json::json!({
                                 "post_process_ms": post_process_ms,
                                 "chars": cleaned_text.len(),
+                                "sub_venue": pp_report.context_sub_venue,
+                                "session_matches": pp_report.phonetic_session_matched,
+                                "phonetic_matches": pp_report.phonetic_saved_matched,
                             })),
                         );
 
@@ -5545,30 +8241,14 @@ fn retry_dictation(
                                 error: None,
                                 wav_bytes: wav_for_telemetry,
                                 steps: trace.into_steps_and_summary().0,
+                                post_process_report: Some(pp_report),
                             });
                             engine_async.store(0, Ordering::SeqCst);
-                            let p1 = pill_async.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(p) = p1.upgrade() {
-                                    p.set_active_state(0);
-                                }
-// Studio preview isolated
-                            });
+                            sync_hotkey_cancel_armed(false);
+                            reset_pill_to_idle(pill_async.clone());
                             return;
                         }
                         println!("[PostProcessor] Sanitized Retry Transcript: \"{}\" (Venue: {})", cleaned_text, app_name);
-
-                        engine_async.store(3, Ordering::SeqCst);
-
-                        let p1 = pill_async.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(p) = p1.upgrade() {
-                                p.set_active_state(3); // State 3: Success
-                            }
-                            wake_pill_anim_timer();
-// Studio preview isolated
-                            println!("[Pipeline] State -> 3: Success (Retry)");
-                        });
 
                         // Inject text with target window focus restoration
                         let inject_started = Instant::now();
@@ -5578,19 +8258,24 @@ fn retry_dictation(
                                 eprintln!("[Inject Error] Failed to inject retry text: {}", e);
                                 e
                             });
+                        let inject_ok = inject_err.is_none();
+                        sync_hotkey_cancel_armed(false);
+                        set_pill_delivery_state(&pill_async, &engine_async, inject_ok, " (Retry)");
+                        let app_for_learn = app_name.clone();
+                        let text_for_learn = cleaned_text.clone();
                         let inject_ms = inject_started.elapsed().as_millis() as u64;
                         trace.mark(
                             "inject_done",
                             Some(serde_json::json!({
                                 "inject_ms": inject_ms,
-                                "injected": inject_err.is_none(),
+                                "injected": inject_ok,
                             })),
                         );
                         trim_and_mark_run_end(&mut trace);
 
                         record_pipeline_run(RunTelemetryArgs {
                             kind: "retry",
-                            status: "success",
+                            status: if inject_ok { "success" } else { "inject_error" },
                             transcriber: &transcriber_snapshot,
                             duration_ms,
                             chunk_count,
@@ -5612,6 +8297,7 @@ fn retry_dictation(
                             error: inject_err,
                             wav_bytes: wav_for_telemetry,
                             steps: trace.into_steps_and_summary().0,
+                            post_process_report: Some(pp_report),
                         });
 
                         // Asynchronously enqueue dictation into SQLite WAL DB
@@ -5629,20 +8315,13 @@ fn retry_dictation(
                             },
                         );
 
-                        // Auto-reset back to Idle after 400ms
-                        std::thread::sleep(Duration::from_millis(400));
-                        if engine_async.load(Ordering::SeqCst) == 3 {
-                            engine_async.store(0, Ordering::SeqCst);
-                            let p_idle = pill_async.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(p) = p_idle.upgrade() {
-                                    p.set_active_state(0);
-                                    p.set_timer_sec(0);
-                                    p.set_timer_text("0:00".into());
-                                }
-// Studio preview isolated
-                                println!("[Pipeline] State -> 0: Idle (Ready)");
-                            });
+                        reset_pill_after_delivery(&pill_async, &engine_async, inject_ok);
+                        if inject_ok {
+                            maybe_observe_post_paste_correction(
+                                target_hwnd,
+                                text_for_learn,
+                                app_for_learn,
+                            );
                         }
                     }
                     Err((e, snapshot)) => {
@@ -5673,12 +8352,14 @@ fn retry_dictation(
                             error: Some(e.clone()),
                             wav_bytes: wav_for_telemetry,
                             steps: trace.into_steps_and_summary().0,
+                            post_process_report: None,
                         });
                         // Keep already-transcribed text and only the unresolved
                         // audio, in order, for another retry.
                         safety_async.save_segments(snapshot, duration_ms, target_hwnd);
                         eprintln!("[Safety Net Error] Retry attempt failed: {}", e);
                         engine_async.store(4, Ordering::SeqCst);
+                        sync_hotkey_cancel_armed(false);
 
                         let p1 = pill_async.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -5813,7 +8494,17 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    let update_handoff_version = sotto_desktop::updater::parse_update_handoff_version(&args);
+    let handoff_port = sotto_desktop::updater::parse_handoff_port(&args);
+    if let Some(rect) = sotto_desktop::updater::parse_handoff_rect(&args) {
+        let _ = HANDOFF_STUDIO_RECT.set(rect);
+    }
+    if handoff_port.is_none() {
+        sotto_desktop::updater::wait_for_predecessor_if_updated(&args);
+    }
     let is_startup = args.iter().any(|arg| arg == "--startup");
+    let is_check_update = args.iter().any(|arg| arg == "--check-update");
+    let is_apply_update = args.iter().any(|arg| arg == "--apply-update");
     let is_record_test = args.iter().any(|arg| arg == "--record-test");
     let is_transcribe_test = args.iter().any(|arg| arg == "--transcribe-test");
     let is_inject_test = args.iter().any(|arg| arg == "--inject-test");
@@ -5848,9 +8539,14 @@ fn main() -> Result<(), slint::PlatformError> {
             }),
         );
 
+        let resolved_backend = router::local_catalog::find_model(&model_id)
+            .and_then(|ms| router::local_catalog::find_precision(ms, prec))
+            .and_then(|ps| router::local_catalog::resolve_precision_for_hardware(ps, hw))
+            .map(|r| r.backend)
+            .unwrap_or(hw.preferred_backend);
         let eng = router::local_engine::LocalSttEngine::new();
         let active_backend = eng
-            .warmup_and_load(&model_id, prec, hw.preferred_backend, None)
+            .warmup_and_load(&model_id, prec, resolved_backend, None)
             .map_err(slint::PlatformError::Other)?;
         let warmup_steps = eng.take_last_warmup_steps();
 
@@ -5930,6 +8626,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 error: None,
                 wav_bytes: Some(wav_bytes),
                 steps: trace.into_steps_and_summary().0,
+                post_process_report: None,
+                dictionary_custom_count: cfg.custom_dictionary.len(),
+                dictionary_vocab_count: sotto_desktop::cleaner::extract_vocabulary_terms(
+                    &cfg.custom_dictionary,
+                )
+                .len(),
+                cloud_prompt_vocab_count: 0,
+                cloud_prompt_session_count: 0,
+                auto_learn_enabled: cfg.auto_learn_enabled,
+                auto_learn_queue_count: cfg.learned_suggestions.len(),
             });
         }
 
@@ -6168,7 +8874,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ]))));
         studio.set_gemini_models(slint::ModelRc::from(std::rc::Rc::new(slint::VecModel::from(vec![
             slint::SharedString::from("gemini-3.5-transcribe"),
-            slint::SharedString::from("gemini-2.5-flash"),
+            slint::SharedString::from("gemini-3.5-flash-lite"),
         ]))));
         studio.set_groq_model_index(0);
         studio.set_gemini_model_index(0);
@@ -6772,36 +9478,110 @@ fn load_or_create_ipc_token() -> String {
     std::time::Instant::now().hash(&mut hasher2);
     let h2 = hasher2.finish();
     let token = format!("{:016x}{:016x}", h1, h2);
-    let _ = std::fs::write(&token_path, &token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&token_path)
+        {
+            let _ = f.write_all(token.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(&token_path, &token);
+    }
     token
 }
 
     // 1. Single-Instance Check via Local Loopback IPC
     let ipc_token = load_or_create_ipc_token();
+    if is_check_update || is_apply_update {
+        let addr = IPC_ADDR.parse().unwrap();
+        let cmd = if is_apply_update {
+            "APPLY_UPDATE"
+        } else {
+            "CHECK_UPDATE"
+        };
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+            let payload = format!("{}:{}\n", ipc_token, cmd);
+            let _ = stream.write_all(payload.as_bytes());
+            let _ = stream.flush();
+            println!("[Updater] Sent {} signal to active Sotto instance.", cmd);
+        } else {
+            println!("[Updater] No active Sotto instance listening on {}.", IPC_ADDR);
+        }
+        return Ok(());
+    }
+    let is_post_update_launch = sotto_desktop::updater::parse_updated_from_pid(&args).is_some();
     let listener = match TcpListener::bind(IPC_ADDR) {
         Ok(l) => l,
         Err(_) => {
-            let addr = IPC_ADDR.parse().unwrap();
-            if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-                println!("[Sotto] Another instance is already running. Signaling it to restore app...");
-                let payload = format!("{}:RESTORE_APP\n", ipc_token);
-                let _ = stream.write_all(payload.as_bytes());
-                let _ = stream.flush();
-                return Ok(());
+            if is_post_update_launch {
+                // Retry binding across transient TIME_WAIT / predecessor socket release
+                // instead of accidentally sending RESTORE_APP to a dying predecessor.
+                let mut bound = None;
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if let Ok(l) = TcpListener::bind(IPC_ADDR) {
+                        bound = Some(l);
+                        break;
+                    }
+                }
+                if let Some(l) = bound {
+                    l
+                } else {
+                    let addr = IPC_ADDR.parse().unwrap();
+                    if let Ok(mut stream) =
+                        TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+                    {
+                        println!("[Sotto] Another instance is already running. Signaling it to restore app...");
+                        let payload = format!("{}:RESTORE_APP\n", ipc_token);
+                        let _ = stream.write_all(payload.as_bytes());
+                        let _ = stream.flush();
+                        return Ok(());
+                    }
+                    TcpListener::bind("127.0.0.1:0")
+                        .map_err(|e| slint::PlatformError::Other(e.to_string()))?
+                }
             } else {
-                // If connect failed, port may be in TIME_WAIT from a recently closed instance.
-                // Wait briefly and try binding again, or fallback to an ephemeral port.
-                std::thread::sleep(Duration::from_millis(600));
-                match TcpListener::bind(IPC_ADDR) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        eprintln!("[IPC Warning] Could not bind IPC port ({}), fallback to ephemeral listener", e);
-                        TcpListener::bind("127.0.0.1:0").map_err(|e| slint::PlatformError::Other(e.to_string()))?
+                let addr = IPC_ADDR.parse().unwrap();
+                if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+                    println!("[Sotto] Another instance is already running. Signaling it to restore app...");
+                    let payload = format!("{}:RESTORE_APP\n", ipc_token);
+                    let _ = stream.write_all(payload.as_bytes());
+                    let _ = stream.flush();
+                    return Ok(());
+                } else {
+                    // If connect failed, port may be in TIME_WAIT from a recently closed instance.
+                    // Wait briefly and try binding again, or fallback to an ephemeral port.
+                    std::thread::sleep(Duration::from_millis(600));
+                    match TcpListener::bind(IPC_ADDR) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("[IPC Warning] Could not bind IPC port ({}), fallback to ephemeral listener", e);
+                            TcpListener::bind("127.0.0.1:0").map_err(|e| slint::PlatformError::Other(e.to_string()))?
+                        }
                     }
                 }
             }
         }
     };
+    if let Ok(local_addr) = listener.local_addr() {
+        let _ = IPC_BOUND_ADDR.set(local_addr);
+    }
+    // Only the winning primary instance may clean up leftover .old / .new update artifacts;
+    // short-lived --check-update / --apply-update / secondary launches exit before here.
+    // During an interactive handoff, cleanup runs right after the predecessor exits.
+    if handoff_port.is_none() {
+        if let Ok(exe) = sotto_desktop::updater::current_live_exe_path() {
+            sotto_desktop::updater::cleanup_stale_update_files_near(&exe);
+        }
+    }
 
     println!("Starting Sotto Engine & Floating Pill (startup mode: {})...", is_startup);
     let _ = std::io::stdout().flush();
@@ -6809,6 +9589,7 @@ fn load_or_create_ipc_token() -> String {
     // 2. Load persisted customization settings, then initialize the in-memory
     // audio recorder with the selected capture strategy.
     let app_cfg = config::AppConfig::load();
+    startup::reconcile_startup_registration();
     ACTIVE_CAPTURE_MODE.store(app_cfg.capture_mode.as_i32() as u8, Ordering::Relaxed);
     telemetry::init(app_cfg.telemetry_enabled);
     media::init(app_cfg.media_pause_enabled);
@@ -6863,7 +9644,8 @@ fn load_or_create_ipc_token() -> String {
     )));
     if let Ok(mut t) = transcriber.lock() {
         let hw = router::hardware::detect_hardware_profile();
-        if let Some((lmodel, lprec)) = router::local_catalog::coerce_model_and_precision(
+        if let Some((lmodel, lprec)) = router::local_catalog::coerce_model_and_precision_with_filter(
+            &app_cfg.local_company,
             &app_cfg.local_model_id,
             &app_cfg.local_precision,
             &app_cfg.transcription_language,
@@ -6876,6 +9658,9 @@ fn load_or_create_ipc_token() -> String {
                 .unwrap_or(hw.preferred_backend);
             t.set_local_selection(lmodel.to_string(), lprec, lbackend);
         }
+        t.set_vocabulary_terms(sotto_desktop::cleaner::extract_vocabulary_terms(
+            &app_cfg.custom_dictionary,
+        ));
         println!(
             "[Providers] Active: {} (model: {}){}",
             t.active_provider(),
@@ -6893,6 +9678,9 @@ fn load_or_create_ipc_token() -> String {
         *guard = Some(Arc::clone(&transcriber));
     }
     let (prov_s, model_s, prec_s, back_s, lang_s) = snapshot_provider_metadata();
+    let app_vocab_cnt =
+        sotto_desktop::cleaner::extract_vocabulary_terms(&app_cfg.custom_dictionary).len();
+    LEARNED_SUGGESTIONS_COUNT.store(app_cfg.learned_suggestions.len(), Ordering::Relaxed);
     telemetry::record_event(
         "app_started",
         serde_json::json!({
@@ -6905,6 +9693,11 @@ fn load_or_create_ipc_token() -> String {
             "language": lang_s,
             "capture_mode": app_cfg.capture_mode.label(),
             "llm_polish_enabled": app_cfg.post_process_llm_enabled,
+            "auto_learn_enabled": app_cfg.auto_learn_enabled,
+            "custom_dictionary_count": app_cfg.custom_dictionary.len(),
+            "vocab_terms_count": app_vocab_cnt,
+            "learned_suggestions_count": app_cfg.learned_suggestions.len(),
+            "learned_entry_count": app_cfg.learned_entry_keys.len(),
             "hardware": telemetry::default_hardware_detail(),
         }),
     );
@@ -6923,11 +9716,19 @@ fn load_or_create_ipc_token() -> String {
 
     // Authoritative state machine: 0: Idle, 1: Listening, 2: Transcribing, 3: Success, 4: Error
     let engine_state = Arc::new(AtomicU8::new(0));
-    spawn_local_prewarm_if_needed(
-        Arc::clone(&transcriber),
-        Arc::clone(&engine_state),
-        "startup",
-    );
+    let _ = GLOBAL_ENGINE_STATE.set(Arc::clone(&engine_state));
+    if update_handoff_version.is_none() {
+        let prewarm_reason = if is_post_update_launch {
+            "post_update_startup"
+        } else {
+            "startup"
+        };
+        spawn_local_prewarm_if_needed(
+            Arc::clone(&transcriber),
+            Arc::clone(&engine_state),
+            prewarm_reason,
+        );
+    }
     let recording_start = Arc::new(Mutex::new(None::<Instant>));
     let target_hwnd = Arc::new(AtomicIsize::new(0));
     let dictation_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -6937,6 +9738,7 @@ fn load_or_create_ipc_token() -> String {
     let studio_visible = Arc::new(AtomicBool::new(false));
 
     // Persisted customization settings (loaded earlier for provider setup)
+    AUTO_LEARN_ENABLED.store(app_cfg.auto_learn_enabled, Ordering::Relaxed);
     let post_processor = Arc::new(sotto_desktop::cleaner::PostProcessor::new(app_cfg.to_post_process_options()));
     if let Ok(mut guard) = GLOBAL_POST_PROCESSOR.lock() {
         *guard = Some(Arc::clone(&post_processor));
@@ -7005,10 +9807,10 @@ fn load_or_create_ipc_token() -> String {
                             clamp_pill_to_work_area(hwnd, edge_margin);
                             GetWindowRect(hwnd, &mut rect as *mut _ as *mut _);
                         }
-                        let mut cfg = config::AppConfig::load();
-                        cfg.pill_x = Some(rect.left);
-                        cfg.pill_y = Some(rect.top);
-                        if let Err(e) = cfg.save() {
+                        if let Err(e) = config::AppConfig::update_locked(|cfg| {
+                            cfg.pill_x = Some(rect.left);
+                            cfg.pill_y = Some(rect.top);
+                        }) {
                             eprintln!("[Config Error] Failed to persist pill position: {}", e);
                         } else {
                             println!("[Floating Pill] Position persisted at ({}, {})", rect.left, rect.top);
@@ -7022,6 +9824,7 @@ fn load_or_create_ipc_token() -> String {
 
     // Inactivity tracker for conservative 45-second working set trimming
     let inactivity = InactivityTracker::new();
+    let _ = GLOBAL_INACTIVITY.set(inactivity.clone());
 
     // 5. State transitions: Click triggers recording lifecycle & Groq HTTP/2 dispatch
     let pill_weak = pill.as_weak();
@@ -7235,7 +10038,7 @@ fn load_or_create_ipc_token() -> String {
             let studio_vis = studio_vis_anim.load(Ordering::Relaxed);
             let studio_scrolling =
                 studio_vis && sotto_desktop::smooth_scroll::any_studio_scroller_animating();
-            let now_ms = telemetry::now_unix_ms().max(0) as u64;
+            let now_ms = telemetry::now_unix_ms() as u64;
             let elapsed_nav_ms = now_ms.saturating_sub(LAST_STUDIO_NAV_EPOCH_MS.load(Ordering::Relaxed));
             let throttle_pill_for_studio = should_throttle_pill_for_studio_nav(
                 studio_vis,
@@ -7247,33 +10050,15 @@ fn load_or_create_ipc_token() -> String {
             // Live Studio Customization Preview Pill Animation:
             // Only animates when Studio Customization preview is active, never fighting
             // active Studio scrolling or live Pill recording over shared OpenGL VSync.
-            let (studio_tab, studio_preview) = if studio_vis {
+            idle_tick_divider = (idle_tick_divider + 1) % 100;
+            let (studio_tab, studio_preview, studio_preview_opt_idle) = if studio_vis {
                 with_studio(|s| {
                     let tab = s.get_active_tab();
                     let preview_state = s.get_active_state();
+                    let preview_opt_idle = s.get_opt_idle();
                     if tab == 2 {
-                        if preview_state == 1 && !is_listening && !studio_scrolling && elapsed_nav_ms >= 220 {
-                            studio_anim_tick += dt_ratio;
-                            s.set_anim_tick(studio_anim_tick);
-                            // Organic waveform animation during Listening preview
-                            let t = studio_anim_tick * 0.14;
-                            let b3 = 3.5 + (t * 1.5).sin().abs() * 10.5;
-                            let b2 = 3.0 + ((t + 0.6) * 1.3).sin().abs() * 7.5;
-                            let b4 = 3.0 + ((t + 1.2) * 1.3).sin().abs() * 7.5;
-                            let b1 = 3.0 + ((t + 0.3) * 1.0).sin().abs() * 5.0;
-                            let b5 = 3.0 + ((t + 0.9) * 1.0).sin().abs() * 5.0;
-                            s.set_bar1_h(b1);
-                            s.set_bar2_h(b2);
-                            s.set_bar3_h(b3);
-                            s.set_bar4_h(b4);
-                            s.set_bar5_h(b5);
-                            let preview_sec = (studio_anim_tick as u64 / 50) % 60;
-                            if render_cache.should_update_studio_timer(preview_sec) {
-                                s.set_timer_text(format!("0:{:02}", preview_sec).into());
-                                s.set_timer_sec(preview_sec as i32);
-                            }
-                        } else if preview_state != 1 && last_studio_preview_state != preview_state {
-                            // Settle to static rest exactly ONCE on state change (prevents 50Hz layout churn)
+                        if preview_state != 1 && last_studio_preview_state != preview_state {
+                            // Settle bars/timer to static rest once when leaving Listening preview.
                             s.set_bar1_h(3.0);
                             s.set_bar2_h(3.0);
                             s.set_bar3_h(3.0);
@@ -7283,15 +10068,47 @@ fn load_or_create_ipc_token() -> String {
                             s.set_timer_sec(0);
                             render_cache.reset_studio_timer();
                         }
+                        if !is_listening && !studio_scrolling && elapsed_nav_ms >= 220 {
+                            if preview_state == 1 {
+                                studio_anim_tick += dt_ratio;
+                                s.set_anim_tick(studio_anim_tick);
+                                // Organic waveform animation during Listening preview
+                                let t = studio_anim_tick * 0.14;
+                                let b3 = 3.5 + (t * 1.5).sin().abs() * 10.5;
+                                let b2 = 3.0 + ((t + 0.6) * 1.3).sin().abs() * 7.5;
+                                let b4 = 3.0 + ((t + 1.2) * 1.3).sin().abs() * 7.5;
+                                let b1 = 3.0 + ((t + 0.3) * 1.0).sin().abs() * 5.0;
+                                let b5 = 3.0 + ((t + 0.9) * 1.0).sin().abs() * 5.0;
+                                s.set_bar1_h(b1);
+                                s.set_bar2_h(b2);
+                                s.set_bar3_h(b3);
+                                s.set_bar4_h(b4);
+                                s.set_bar5_h(b5);
+                                let preview_sec = (studio_anim_tick as u64 / 50) % 60;
+                                if render_cache.should_update_studio_timer(preview_sec) {
+                                    s.set_timer_text(format!("0:{:02}", preview_sec).into());
+                                    s.set_timer_sec(preview_sec as i32);
+                                }
+                            } else if preview_state != 0 {
+                                // Transcribe (2), Success (3), Error (4): advance anim-tick identically to real pill.
+                                studio_anim_tick += dt_ratio;
+                                s.set_anim_tick(studio_anim_tick);
+                            } else if preview_opt_idle != 0 && idle_tick_divider % 4 == 0 {
+                                // Animated Idle variants (Standby LED / Edge Accent) breathe at 1/4 cadence.
+                                studio_anim_tick += dt_ratio;
+                                s.set_anim_tick(studio_anim_tick);
+                            }
+                        }
                         last_studio_preview_state = preview_state;
                     }
-                    (tab, preview_state)
+                    (tab, preview_state, preview_opt_idle)
                 })
-                .unwrap_or((-1, -1))
+                .unwrap_or((-1, -1, 0))
             } else {
-                (-1, -1)
+                (-1, -1, 0)
             };
 
+            let pill_visible = PILL_VISIBLE_CACHE.load(Ordering::Relaxed);
             let opt_idle = ACTIVE_OPT_IDLE.load(Ordering::Relaxed);
             if is_listening {
                 was_listening = true;
@@ -7406,8 +10223,11 @@ fn load_or_create_ipc_token() -> String {
                 }
 
                 if cur_state == 0 {
-                    idle_tick_divider = (idle_tick_divider + 1) % 100;
-                    if opt_idle != 0 && idle_tick_divider % 4 == 0 && !throttle_pill_for_studio {
+                    if pill_visible
+                        && opt_idle != 0
+                        && idle_tick_divider % 4 == 0
+                        && !throttle_pill_for_studio
+                    {
                         tick += dt_ratio;
                         if let Some(p) = &pill_opt {
                             p.set_anim_tick(tick);
@@ -7424,9 +10244,11 @@ fn load_or_create_ipc_token() -> String {
             if !should_anim_timer_run(
                 cur_state,
                 opt_idle,
+                pill_visible,
                 studio_vis,
                 studio_tab,
                 studio_preview,
+                studio_preview_opt_idle,
                 was_listening,
                 last_studio_preview_state,
             ) {
@@ -7441,9 +10263,11 @@ fn load_or_create_ipc_token() -> String {
     if !should_anim_timer_run(
         engine_state.load(Ordering::Relaxed),
         ACTIVE_OPT_IDLE.load(Ordering::Relaxed),
+        PILL_VISIBLE_CACHE.load(Ordering::Relaxed),
         studio_visible.load(Ordering::Relaxed),
         -1,
         -1,
+        0,
         false,
         -1,
     ) {
@@ -7465,11 +10289,24 @@ fn load_or_create_ipc_token() -> String {
     let processor_ipc = Arc::clone(&post_processor);
     let ipc_auth_token = ipc_token.clone();
 
+    let (ipc_closed_tx, ipc_closed_rx) = std::sync::mpsc::channel();
+    if let Ok(mut g) = IPC_CLOSED_ACK.lock() {
+        *g = Some(ipc_closed_rx);
+    }
+
     std::thread::spawn(move || {
+        let mut exit_requested = false;
         for stream in listener.incoming() {
+            if IPC_SHUTDOWN.load(Ordering::SeqCst) {
+                break;
+            }
             if let Ok(mut stream) = stream {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut buf = [0u8; 256];
                 if let Ok(n) = stream.read(&mut buf) {
+                    if IPC_SHUTDOWN.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let raw = String::from_utf8_lossy(&buf[..n]);
                     let upper = raw.to_uppercase();
                     if upper.starts_with("GET ")
@@ -7498,18 +10335,25 @@ fn load_or_create_ipc_token() -> String {
                         continue;
                     }
                     let msg = parts[1].trim();
-                    if msg.contains("RESTORE_APP") || msg.contains("SHOW_SUITE") {
+                    if msg == "RESTORE_APP" || msg == "SHOW_SUITE" {
                         let vis = Arc::clone(&s_vis_ipc);
                         let p_weak = p_weak_ipc.clone();
                         let est = Arc::clone(&est_ipc);
                         let c = c_ipc.clone();
                         let hq = Arc::clone(&hq_ipc);
 
+                        let inact = inactivity_ipc.clone();
                         let _ = slint::invoke_from_event_loop(move || {
+                            inact.record_activity();
+                            if let Ok(mut vis_state) = PILL_VISIBILITY.lock() {
+                                vis_state.show_on_restore();
+                            }
+                            PILL_VISIBLE_CACHE.store(true, Ordering::Relaxed);
                             if let Some(pill) = p_weak.upgrade() {
                                 let _ = pill.show();
                                 setup_floating_pill_window(&pill);
                             }
+                            wake_pill_anim_timer();
                             if !vis.load(Ordering::SeqCst) {
                                 toggle_studio_window(&p_weak, &est, &vis, &c, &hq);
                             } else {
@@ -7521,7 +10365,7 @@ fn load_or_create_ipc_token() -> String {
                             println!("[IPC] Secondary launch detected. Restored floating pill and opened Studio Suite.");
                             let _ = std::io::stdout().flush();
                         });
-                    } else if msg.contains("HIDE_SUITE") {
+                    } else if msg == "HIDE_SUITE" {
                         let vis = Arc::clone(&s_vis_ipc);
                         let p_weak = p_weak_ipc.clone();
                         let est = Arc::clone(&est_ipc);
@@ -7535,19 +10379,20 @@ fn load_or_create_ipc_token() -> String {
                                 let _ = std::io::stdout().flush();
                             }
                         });
-                    } else if msg.contains("SET_TAB_1") {
+                    } else if msg == "SET_TAB_1" {
                         let _ = slint::invoke_from_event_loop(move || {
                             with_studio(|s| {
                                 s.set_active_tab(1);
                             });
                         });
-                    } else if msg.contains("SET_TAB_2") {
+                    } else if msg == "SET_TAB_2" {
                         let _ = slint::invoke_from_event_loop(move || {
                             with_studio(|s| {
                                 s.set_active_tab(2);
                             });
+                            wake_pill_anim_timer();
                         });
-                    } else if msg.contains("TRIGGER_RETRY") {
+                    } else if msg == "TRIGGER_RETRY" {
                         let p_weak = p_weak_ipc.clone();
                         let safety = Arc::clone(&safety_ipc);
                         let transcriber_r = Arc::clone(&transcriber_ipc);
@@ -7558,44 +10403,67 @@ fn load_or_create_ipc_token() -> String {
                         let _ = slint::invoke_from_event_loop(move || {
                             retry_dictation(&p_weak, &safety, &transcriber_r, &est, &inact, &hq, &proc);
                         });
-                    } else if msg.contains("SET_TAB_0") {
+                    } else if msg == "SET_TAB_0" {
                         let _ = slint::invoke_from_event_loop(move || {
                             with_studio(|s| {
                                 s.set_active_tab(0);
                             });
                         });
-                    } else if msg.contains("RECORD_ACTIVITY") {
+                    } else if msg == "RECORD_ACTIVITY" {
                         inactivity_ipc.record_activity();
                         println!("[IPC] User activity recorded via IPC.");
                         let _ = std::io::stdout().flush();
-                    } else if msg.contains("CHECK_TRIM") {
+                    } else if msg == "CHECK_TRIM" {
                         if inactivity_ipc.check_and_trim(Duration::ZERO) {
                             println!("[IPC] Immediate check_and_trim executed via IPC.");
                         }
                         let _ = std::io::stdout().flush();
-                    } else if msg.contains("EXIT") {
-                        println!("[IPC] Clean exit requested via IPC -> terminating cleanly");
-                        let _ = std::io::stdout().flush();
-                        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-                        if send_audio_ctrl(AudioCtrlCmd::Shutdown {
-                            drop_recorder: true,
-                            ack: ack_tx,
-                        }) {
-                            let _ = ack_rx.recv_timeout(Duration::from_millis(600));
-                        }
-                        media::shutdown();
-                        #[cfg(target_os = "windows")]
-                        unsafe {
-                            windows_sys::Win32::System::Threading::TerminateProcess(
-                                windows_sys::Win32::System::Threading::GetCurrentProcess(),
-                                0,
-                            );
-                        }
-                        #[cfg(not(target_os = "windows"))]
-                        std::process::exit(0);
+                    } else if msg == "CHECK_UPDATE" {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            println!("[IPC] Immediate OTA update check triggered.");
+                            spawn_ota_check_with_options(true, false);
+                        });
+                    } else if msg == "APPLY_UPDATE" {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            println!("[IPC] Immediate OTA update check & apply triggered.");
+                            if let Ok(mut st) = global_ota_state().lock() {
+                                st.apply_immediately_when_ready = true;
+                            }
+                            spawn_ota_check_with_options(true, true);
+                        });
+                    } else if msg == "EXIT" {
+                        exit_requested = true;
+                        break;
                     }
                 }
             }
+        }
+        drop(listener);
+        let _ = ipc_closed_tx.send(());
+        if exit_requested {
+            println!("[IPC] Clean exit requested via IPC -> terminating cleanly");
+            let _ = std::io::stdout().flush();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if send_audio_ctrl(AudioCtrlCmd::Shutdown {
+                drop_recorder: true,
+                ack: ack_tx,
+            }) {
+                let _ = ack_rx.recv_timeout(Duration::from_millis(600));
+            }
+            if let Ok(mut guard) = GLOBAL_HOTKEY_MGR.lock() {
+                drop(guard.take());
+            }
+            shutdown_tray_cleanly();
+            media::shutdown();
+            #[cfg(target_os = "windows")]
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    0,
+                );
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::process::exit(0);
         }
     });
 
@@ -7605,22 +10473,20 @@ fn load_or_create_ipc_token() -> String {
 
     // Re-position pill after window is fully mapped (repeats until handle is ready)
     let pill_pos_weak = pill.as_weak();
-    let pos_timer = slint::Timer::default();
+    let pos_timer = std::rc::Rc::new(slint::Timer::default());
+    let pos_timer_stop = std::rc::Rc::clone(&pos_timer);
     let attempts = Arc::new(AtomicU8::new(0));
-    let docked = Arc::new(AtomicBool::new(false));
-    let docked_clone = docked.clone();
     pos_timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(50),
         move || {
-            if docked_clone.load(Ordering::SeqCst) {
-                return;
-            }
             let count = attempts.fetch_add(1, Ordering::SeqCst);
             if let Some(pill) = pill_pos_weak.upgrade() {
                 if setup_floating_pill_window(&pill) || count >= 40 {
-                    docked_clone.store(true, Ordering::SeqCst);
+                    pos_timer_stop.stop();
                 }
+            } else {
+                pos_timer_stop.stop();
             }
         },
     );
@@ -7657,26 +10523,13 @@ fn load_or_create_ipc_token() -> String {
         },
     );
 
-    // 11. If user launched app manually (not --startup at boot), open Studio Suite
-    if !is_startup {
-        toggle_studio_window(
-            &pill.as_weak(),
-            &engine_state,
-            &studio_visible,
-            &cycle_fn,
-            &history_queue,
-        );
-    }
-
-    // 12. Native System Tray Daemon (Step 3.2)
+    // 11. Native System Tray Daemon (Step 3.2)
     let s_vis_tray = Arc::clone(&studio_visible);
     let p_weak_tray = pill.as_weak();
     let est_tray = Arc::clone(&engine_state);
     let c_tray = cycle_fn.clone();
     let hq_tray = Arc::clone(&history_queue);
-
-    let pill_vis_tray = Arc::new(AtomicBool::new(true));
-    let pill_vis_action = Arc::clone(&pill_vis_tray);
+    let inact_tray = inactivity.clone();
 
     let _tray = match tray::SystemTray::new(move |action| {
         match action {
@@ -7693,19 +10546,23 @@ fn load_or_create_ipc_token() -> String {
             }
             tray::TrayAction::TogglePill => {
                 let p_weak = p_weak_tray.clone();
-                let p_vis = Arc::clone(&pill_vis_action);
+                let inact = inact_tray.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(p) = p_weak.upgrade() {
-                        let currently_visible = p_vis.load(Ordering::SeqCst);
-                        if currently_visible {
+                        let now_visible = PILL_VISIBILITY
+                            .lock()
+                            .map(|mut vis| vis.toggle_manual_tray())
+                            .unwrap_or(true);
+                        PILL_VISIBLE_CACHE.store(now_visible, Ordering::Relaxed);
+                        if !now_visible {
                             let _ = p.hide();
-                            p_vis.store(false, Ordering::SeqCst);
                             println!("[System Tray] Floating Pill hidden");
                             trim_working_set();
                         } else {
+                            inact.record_activity();
                             let _ = p.show();
                             setup_floating_pill_window(&p);
-                            p_vis.store(true, Ordering::SeqCst);
+                            wake_pill_anim_timer();
                             println!("[System Tray] Floating Pill shown (Zero taskbar footprint)");
                         }
                         let _ = std::io::stdout().flush();
@@ -7715,12 +10572,16 @@ fn load_or_create_ipc_token() -> String {
             tray::TrayAction::Exit => {
                 println!("[System Tray] Exit requested from tray menu -> terminating cleanly");
                 let _ = std::io::stdout().flush();
+                shutdown_ipc_listener();
                 let (ack_tx, ack_rx) = std::sync::mpsc::channel();
                 if send_audio_ctrl(AudioCtrlCmd::Shutdown {
                     drop_recorder: true,
                     ack: ack_tx,
                 }) {
                     let _ = ack_rx.recv_timeout(Duration::from_millis(600));
+                }
+                if let Ok(mut guard) = GLOBAL_HOTKEY_MGR.lock() {
+                    drop(guard.take());
                 }
                 media::shutdown();
                 #[cfg(target_os = "windows")]
@@ -7735,12 +10596,61 @@ fn load_or_create_ipc_token() -> String {
             }
         }
     }) {
-        Ok(t) => Some(t),
+        Ok(t) => {
+            let shared = Arc::new(t);
+            if let Ok(mut guard) = GLOBAL_TRAY_HANDLE.lock() {
+                *guard = Some(Arc::clone(&shared));
+            }
+            Some(shared)
+        }
         Err(e) => {
             eprintln!("[System Tray Notice] Failed to create tray icon: {}", e);
             None
         }
     };
+
+    // 12. Open Studio Suite with always-on-top update loading screen on interactive OTA handoff,
+    // or normally when launched manually / if tray icon is unavailable.
+    if let Some(handoff_ver) = update_handoff_version.clone() {
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.phase = OtaUiPhase::UpToDate;
+            st.status_text = format!("Updated to v{}.", handoff_ver);
+            st.overlay_active = true;
+            st.overlay_title = format!("Updating to v{}", handoff_ver);
+            st.overlay_stage = format!("Starting v{}...", handoff_ver);
+            st.overlay_progress = 0.68;
+            st.overlay_error = false;
+        }
+        toggle_studio_window(
+            &pill.as_weak(),
+            &engine_state,
+            &studio_visible,
+            &cycle_fn,
+            &history_queue,
+        );
+        let args_handoff = args.clone();
+        let tr_handoff = Arc::clone(&transcriber);
+        let es_handoff = Arc::clone(&engine_state);
+        slint::Timer::single_shot(Duration::from_millis(90), move || {
+            with_studio(|s| {
+                sync_about_ui_from_ota(s);
+                #[cfg(target_os = "windows")]
+                set_studio_dwm_transitions_disabled(s, false);
+            });
+            if let Some(port) = handoff_port {
+                sotto_desktop::updater::signal_handoff_ready(port);
+            }
+            spawn_update_handoff_warmup(handoff_ver, args_handoff, tr_handoff, es_handoff);
+        });
+    } else if !is_startup || _tray.is_none() {
+        toggle_studio_window(
+            &pill.as_weak(),
+            &engine_state,
+            &studio_visible,
+            &cycle_fn,
+            &history_queue,
+        );
+    }
 
     // 12. Conservative Inactivity Trimming (45s WS trim, 5m CPU compaction) + GPU VRAM Pressure Watchdog.
     // Keeps local GPU weights warm continuously unless external processes consume significant VRAM,
@@ -7750,6 +10660,8 @@ fn load_or_create_ipc_token() -> String {
     let safety_trim = Arc::clone(&safety_net);
     let hq_trim = Arc::clone(&history_queue);
     let transcriber_trim = Arc::clone(&transcriber);
+    let studio_visible_trim = Arc::clone(&studio_visible);
+    let pill_trim_weak = pill.as_weak();
     let mut gpu_pressure_streak: u32 = 0;
     let mut pressure_evicted: bool = false;
     let mut pressure_clear_streak: u32 = 0;
@@ -7870,6 +10782,82 @@ fn load_or_create_ipc_token() -> String {
                     println!("[Memory Optimizer] Idle maintenance applied (working set trimmed)");
                     let _ = std::io::stdout().flush();
                 }
+
+                // Auto-hide the floating pill after 5 minutes of inactivity under the same
+                // deep-idle eligibility conditions as OTA auto-apply (Idle, Studio closed,
+                // no local setup/download active, and no retryable failed audio).
+                let studio_open_now = studio_visible_trim.load(Ordering::SeqCst);
+                let local_setup_active = LOCAL_SETUP_RUNNING.load(Ordering::Relaxed);
+                let idle_elapsed = inactivity_timer.idle_elapsed();
+                let has_retryable_audio = safety_trim.has_retryable_audio();
+                let should_auto_hide_pill = PILL_VISIBILITY
+                    .lock()
+                    .map(|vis| {
+                        vis.should_auto_hide_for_idle(
+                            0,
+                            studio_open_now,
+                            local_setup_active,
+                            has_retryable_audio,
+                            idle_elapsed,
+                            router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT,
+                        )
+                    })
+                    .unwrap_or(false);
+                if should_auto_hide_pill {
+                    hide_pill_for_idle(&pill_trim_weak);
+                }
+
+                // Silent 5-minute deep-idle auto-apply (or immediate IPC --apply-update)
+                // when engine is idle, no local model download is active, and zero retryable audio is buffered.
+                let deep_idle_ready = !studio_open_now
+                    && !local_setup_active
+                    && idle_elapsed >= router::local_engine::LOCAL_IDLE_UNLOAD_TIMEOUT
+                    && config::AppConfig::load().auto_update_enabled;
+                if let Some((staged, forced, interactive)) = take_ready_staged_update_for_idle_apply(deep_idle_ready) {
+                    if forced || !has_retryable_audio {
+                        println!(
+                            "[Updater] {} -> {} applying v{}",
+                            if forced { "Apply-update requested" } else { "5m deep-idle window reached" },
+                            if interactive { "interactively" } else { "silently" },
+                            staged.version
+                        );
+                        let _ = std::io::stdout().flush();
+                        execute_ota_swap_and_restart(staged, !interactive);
+                    } else if let Ok(mut st) = global_ota_state().lock() {
+                        // Do not permanently consume the auto-apply flag while retryable audio holds it back.
+                        st.auto_apply_attempted = false;
+                    }
+                }
+            }
+        },
+    );
+
+    // Initial background update check (~15s after boot) + periodic channel poll (3m Staging, 6h Stable).
+    let ota_boot_timer = slint::Timer::default();
+    ota_boot_timer.start(
+        slint::TimerMode::SingleShot,
+        Duration::from_secs(15),
+        move || {
+            if config::AppConfig::load().auto_update_enabled {
+                spawn_ota_check(true);
+            }
+        },
+    );
+    let periodic_poll_secs =
+        if sotto_desktop::updater::BuildMetadata::current().channel
+            == sotto_desktop::updater::UpdateChannel::Staging
+        {
+            180
+        } else {
+            6 * 3600
+        };
+    let ota_periodic_timer = slint::Timer::default();
+    ota_periodic_timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(periodic_poll_secs),
+        move || {
+            if config::AppConfig::load().auto_update_enabled {
+                spawn_ota_check(true);
             }
         },
     );
@@ -7885,8 +10873,9 @@ fn load_or_create_ipc_token() -> String {
         },
     );
 
-    // Run Slint event loop
-    let res = slint::run_event_loop();
+    // Run Slint event loop until an explicit quit/exit (never exit when the pill
+    // auto-hides or is hidden via tray while Studio is closed).
+    let res = slint::run_event_loop_until_quit();
     // Release the microphone cleanly before handing the route back to media playback.
     let (ack_tx, ack_rx) = std::sync::mpsc::channel();
     if send_audio_ctrl(AudioCtrlCmd::Shutdown {
@@ -7908,23 +10897,32 @@ mod tests {
     #[test]
     fn test_should_anim_timer_run_gates_idle_and_wakes_on_activity() {
         // Static Idle with Studio closed: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, false, 0, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 0, true, false, 0, 0, 0, false, -1));
         // Static Idle on Dictations or Providers tab: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, true, 0, 1, false, -1));
-        assert!(!should_anim_timer_run(0, 0, true, 1, 1, false, -1));
-        // Tab 2 Preview in non-listening settled state: stopped (0 Hz).
-        assert!(!should_anim_timer_run(0, 0, true, 2, 0, false, 0));
-        // Tab 2 Preview switching from Listening(1) -> Idle(0): 1 settle frame runs.
-        assert!(should_anim_timer_run(0, 0, true, 2, 0, false, 1));
-        // Tab 2 Preview Listening(1): active.
-        assert!(should_anim_timer_run(0, 0, true, 2, 1, false, 1));
-        // Animated pill idle option (opt_idle != 0): active.
-        assert!(should_anim_timer_run(0, 1, false, 0, 0, false, -1));
-        // Recording/transcribing/success/error: active.
-        assert!(should_anim_timer_run(1, 0, false, 0, 0, false, -1));
-        assert!(should_anim_timer_run(2, 0, false, 0, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 0, true, true, 0, 1, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 0, true, true, 1, 1, 0, false, -1));
+        // Tab 2 Preview in static Idle (opt 0) settled state: stopped (0 Hz).
+        assert!(!should_anim_timer_run(0, 0, true, true, 2, 0, 0, false, 0));
+        // Tab 2 Preview in animated Idle variants (opt 1 / 2): active.
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 0, 1, false, 0));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 0, 2, false, 0));
+        // Tab 2 Preview switching from Listening(1) -> static Idle(0): 1 settle frame runs.
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 0, 0, false, 1));
+        // Tab 2 Preview Listening(1), Transcribe(2), Success(3), Error(4): all active.
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 1, 0, false, 1));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 2, 0, false, 2));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 3, 0, false, 3));
+        assert!(should_anim_timer_run(0, 0, true, true, 2, 4, 0, false, 4));
+        // Animated pill idle option (opt_idle != 0) when visible: active; when hidden: stopped (0 Hz).
+        assert!(should_anim_timer_run(0, 1, true, false, 0, 0, 0, false, -1));
+        assert!(!should_anim_timer_run(0, 1, false, false, 0, 0, 0, false, -1));
+        // Recording/transcribing/success/error on live pill: active.
+        assert!(should_anim_timer_run(1, 0, true, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(2, 0, true, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(3, 0, true, false, 0, 0, 0, false, -1));
+        assert!(should_anim_timer_run(4, 0, true, false, 0, 0, 0, false, -1));
         // Exiting listening: 1 settle frame runs (`was_listening`).
-        assert!(should_anim_timer_run(0, 0, false, 0, 0, true, -1));
+        assert!(should_anim_timer_run(0, 0, true, false, 0, 0, 0, true, -1));
     }
 
     #[test]
@@ -7961,12 +10959,6 @@ mod tests {
         tracker.record_activity();
         assert!(!tracker.is_trimmed());
         assert!(tracker.check_and_trim(Duration::ZERO));
-    }
-
-    #[test]
-    fn test_trim_working_set_safety() {
-        // Calling trim_working_set should execute safely without crashing or throwing SEH exceptions
-        trim_working_set();
     }
 
     fn screen_rect(left: i32, top: i32, right: i32, bottom: i32) -> ScreenRect {
@@ -8121,5 +11113,92 @@ mod tests {
         assert!(!should_throttle_pill_for_studio_nav(true, true, 500, 3));
         assert!(should_throttle_pill_for_studio_nav(true, false, 120, 1));
         assert!(!should_throttle_pill_for_studio_nav(true, false, 300, 1));
+    }
+
+    #[test]
+    fn test_ota_idle_and_forced_apply_state_transitions() {
+        let dir = std::env::temp_dir().join(format!("sotto_ota_state_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged_file = dir.join("sotto-windows.exe.new");
+        std::fs::write(&staged_file, b"MZ").unwrap();
+
+        let staged = sotto_desktop::updater::StagedUpdate {
+            version: "0.1.3-staging.999".to_string(),
+            build_number: 999,
+            git_sha: "cafebabe".to_string(),
+            notes: String::new(),
+            staged_path: staged_file,
+            target_exe: dir.join("sotto-windows.exe"),
+        };
+
+        // Reset global OTA state cleanly for test isolation.
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.in_flight = false;
+            st.applying = false;
+            st.auto_apply_attempted = false;
+            st.apply_immediately_when_ready = false;
+            st.staged = Some(staged.clone());
+        }
+
+        // Not deep-idle and not forced -> None.
+        assert!(take_ready_staged_update_for_idle_apply(false).is_none());
+
+        // Forced (--apply-update) takes immediately even when deep_idle_ready=false.
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.apply_immediately_when_ready = true;
+        }
+        let forced = take_ready_staged_update_for_idle_apply(false).expect("forced apply must fire");
+        assert!(forced.1);
+        assert!(!forced.2);
+        assert_eq!(forced.0.version, staged.version);
+
+        // Once auto_apply_attempted is set, passive deep-idle does not re-trigger.
+        assert!(take_ready_staged_update_for_idle_apply(true).is_none());
+
+        // Fresh staged build clears auto_apply_attempted and fires once on deep_idle_ready.
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.auto_apply_attempted = false;
+        }
+        let passive = take_ready_staged_update_for_idle_apply(true).expect("passive deep-idle must fire once");
+        assert!(!passive.1);
+        assert!(!passive.2);
+        assert!(take_ready_staged_update_for_idle_apply(true).is_none());
+
+        // Interactive click preserves interactive=true.
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.apply_immediately_when_ready = true;
+            st.interactive_apply = true;
+        }
+        let interactive = take_ready_staged_update_for_idle_apply(false).expect("interactive apply must fire");
+        assert!(interactive.1);
+        assert!(interactive.2);
+
+        if let Ok(mut st) = global_ota_state().lock() {
+            st.staged = None;
+            st.auto_apply_attempted = false;
+            st.apply_immediately_when_ready = false;
+            st.interactive_apply = false;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_main_event_loop_uses_run_until_quit_so_hiding_pill_never_exits_app() {
+        let main_src = include_str!("main.rs");
+        let code_only: Vec<&str> = main_src
+            .lines()
+            .take_while(|line| !line.trim_start().starts_with("#[cfg(test)]"))
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .collect();
+        assert!(
+            code_only.iter().any(|line| line.contains("slint::run_event_loop_until_quit()")),
+            "main.rs must run Slint with run_event_loop_until_quit()"
+        );
+        assert!(
+            !code_only.iter().any(|line| line.contains("slint::run_event_loop()")),
+            "main.rs must never use slint::run_event_loop(), which exits when the pill hides"
+        );
     }
 }

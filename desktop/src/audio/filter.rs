@@ -77,8 +77,167 @@ impl BiquadHighPass {
     }
 }
 
-/// Target active-speech RMS sweet spot for Whisper & NeMo acoustic encoders (~ -21.4 dBFS).
-pub const TARGET_VOCAL_ACTIVE_RMS: f32 = 0.085;
+/// Target active-speech RMS sweet spot for NeMo/Parakeet acoustic encoders (~ -23.7 dBFS),
+/// preserving healthy plosive headroom while avoiding soft-knee saturation and flat-top clipping.
+pub const TARGET_VOCAL_ACTIVE_RMS: f32 = 0.065;
+
+/// Strips deterministic leading exact-zero init blocks (e.g. ~350 ms WASAPI/driver resume zeros)
+/// while retaining `keep_pad_ms` of leading silence so the first consonant never starts abruptly.
+pub fn strip_leading_exact_zeros_f32(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    min_zero_ms: u32,
+    keep_pad_ms: u32,
+) -> usize {
+    if samples.is_empty() || sample_rate == 0 {
+        return 0;
+    }
+    let min_zero_samples = (sample_rate as usize * min_zero_ms as usize) / 1000;
+    let keep_pad_samples = (sample_rate as usize * keep_pad_ms as usize) / 1000;
+    let first_nonzero = samples.iter().position(|&s| s.abs() > 0.0).unwrap_or(samples.len());
+    if first_nonzero < min_zero_samples || first_nonzero <= keep_pad_samples {
+        return 0;
+    }
+    let drop_len = first_nonzero - keep_pad_samples;
+    samples.drain(0..drop_len);
+    drop_len
+}
+
+/// Noise-relative trailing silence trim for Parakeet/Cohere/NeMo/Whisper encoders.
+/// Computes a 15th-percentile noise floor and 80th-percentile active-speech level so
+/// it strips:
+/// 1. Steady post-speech room hum / trailing decay
+/// 2. Isolated trailing clicks (<= 40 ms)
+/// 3. Isolated low-energy breath/noise bursts (<= 560 ms) separated from speech by >= 360 ms of quiet
+/// while keeping loud final spoken words and `pad_ms` of natural decay untouched.
+pub fn trim_trailing_silence_adaptive_f32(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    pad_ms: u32,
+) -> usize {
+    let frame_len = (sample_rate as usize * 20) / 1000;
+    if frame_len == 0 || samples.len() < frame_len * 4 {
+        return 0;
+    }
+    let energies: Vec<f32> = samples
+        .chunks_exact(frame_len)
+        .map(compute_rms_f32)
+        .collect();
+    let mut sorted = energies.clone();
+    let nf = percentile_f32(&mut sorted, 15);
+    let p80 = percentile_f32(&mut sorted, 80);
+    let threshold = (nf * 2.5).max((p80 * 0.22).min(0.025)).max(0.0020);
+    let active: Vec<bool> = energies.iter().map(|&e| e >= threshold).collect();
+
+    let mut end_f = active.len();
+    while end_f > 0 && !active[end_f - 1] {
+        end_f -= 1;
+    }
+    if end_f == 0 {
+        return 0;
+    }
+
+    // Peel off isolated trailing clicks (<= 40ms) or weak breath/noise bursts (<= 560ms)
+    // preceded by >= 360ms of quiet room tone. Preserve real loud final words (>= 0.72 * p80).
+    if energies.len() >= 10 {
+        while end_f > 0 {
+            let mut run_start = end_f;
+            let mut bridged_gap = false;
+            while run_start > 0 {
+                if active[run_start - 1] {
+                    run_start -= 1;
+                    bridged_gap = false;
+                } else if !bridged_gap && run_start >= 2 && active[run_start - 2] {
+                    run_start -= 1;
+                    bridged_gap = true;
+                } else {
+                    break;
+                }
+            }
+            let run_len = end_f - run_start;
+            let mut q_start = run_start;
+            while q_start > 0 && !active[q_start - 1] {
+                q_start -= 1;
+            }
+            let quiet_before = run_start - q_start;
+            if q_start > 0 && run_len <= 2 {
+                end_f = q_start;
+                continue;
+            }
+            if q_start > 0 && quiet_before >= 18 && run_len <= 28 {
+                let burst_peak = energies[run_start..end_f]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max);
+                if burst_peak < p80 * 0.72 {
+                    end_f = q_start;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    let pad_samples = (sample_rate as usize * pad_ms as usize) / 1000;
+    let safe_end = (end_f * frame_len + pad_samples).min(samples.len());
+    if safe_end < samples.len() {
+        let trimmed = samples.len() - safe_end;
+        samples.truncate(safe_end);
+        trimmed
+    } else {
+        0
+    }
+}
+
+/// Checks whether an unpadded clip contains sustained speech-level energy above room noise,
+/// blocking residual room tone / chime-only ghost takes from being amplified by AGC and decoded.
+pub fn has_speech_above_noise_f32(samples: &[f32], sample_rate: u32) -> bool {
+    let frame_len = (sample_rate as usize * 20) / 1000;
+    if frame_len == 0 || samples.len() < frame_len * 10 {
+        return true;
+    }
+    let mut energies: Vec<f32> = samples
+        .chunks_exact(frame_len)
+        .map(compute_rms_f32)
+        .filter(|&e| e > 1e-6)
+        .collect();
+    if energies.len() < 10 {
+        return false;
+    }
+    let nf = percentile_f32(&mut energies, 15);
+    let max_frame = energies.iter().copied().fold(0.0f32, f32::max);
+    if max_frame < 0.0025 {
+        return false;
+    }
+    let gate = (nf * 2.5).max(0.0020);
+    let active_frames = energies.iter().filter(|&&e| e >= gate).count();
+    active_frames >= 3
+}
+
+/// Ensures at least `pad_ms` of quiet edge margin at both start and end when audio begins/ends
+/// abruptly, avoiding consonant truncation on 80 ms Conformer encoder frames.
+pub fn ensure_edge_silence_pad_f32(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    pad_ms: u32,
+) {
+    let edge_samples = (sample_rate as usize * 20) / 1000;
+    let pad_samples = (sample_rate as usize * pad_ms as usize) / 1000;
+    if edge_samples == 0 || pad_samples == 0 || samples.len() < edge_samples * 2 {
+        return;
+    }
+    let active_est = compute_rms_f32(samples);
+    let abrupt_gate = (active_est * 0.4).max(0.006);
+    if compute_rms_f32(&samples[..edge_samples]) >= abrupt_gate {
+        let mut padded = Vec::with_capacity(pad_samples + samples.len());
+        padded.resize(pad_samples, 0.0);
+        padded.extend_from_slice(samples);
+        *samples = padded;
+    }
+    if compute_rms_f32(&samples[samples.len() - edge_samples..]) >= abrupt_gate {
+        samples.resize(samples.len() + pad_samples, 0.0);
+    }
+}
 
 /// Computes the normalized Root Mean Square (RMS) energy in `[0.0, 1.0]` for `f32` samples.
 pub fn compute_rms_f32(samples: &[f32]) -> f32 {
@@ -355,16 +514,18 @@ pub fn apply_digital_gain_f32(samples: &mut [f32], target_peak: f32, max_gain: f
         peak_gain
     };
 
-    // Allow vocal-body boosting up to 1.6x of sustained peak headroom so the tanh
-    // soft-knee limiter absorbs occasional spikes without starving quiet speech.
-    let mut desired_gain = if target_peak > 0.80 || active_rms < 0.04 {
-        rms_gain.min(peak_gain * 1.6).max(peak_gain)
+    // Cap live speech (`target_peak <= 0.80`) strictly at `peak_gain` (never `* 1.6` overdrive
+    // into soft-knee flat-top clipping) while keeping quiet speech well-normalized for NeMo's
+    // per-feature mel normalization. Callers requesting explicit high-peak limiting (> 0.80)
+    // still engage the soft-knee limiter above 0.85.
+    let mut desired_gain = if target_peak > 0.80 {
+        rms_gain.max(peak_gain)
     } else {
-        rms_gain.min(peak_gain * 1.6)
+        rms_gain.min(peak_gain)
     };
-    // Avoid over-amplifying room hiss / breath noise into phantom words.
+    // Avoid over-amplifying room hiss / breath noise into phantom words ("Mm.", "Uh.").
     if noise_floor > 0.0005 && active_rms > noise_floor * 1.5 {
-        let noise_cap = (0.032 / noise_floor).max(1.0);
+        let noise_cap = (0.012 / noise_floor).max(1.0);
         desired_gain = desired_gain.min(noise_cap);
     }
     let applied_gain = desired_gain.min(max_gain).max(1.0);
@@ -386,7 +547,7 @@ pub fn apply_digital_gain_f32(samples: &mut [f32], target_peak: f32, max_gain: f
             let compressed = knee_threshold + (1.0 - knee_threshold) * (over * inv_knee).tanh();
             if x >= 0.0 { compressed } else { -compressed }
         };
-        *s = y.clamp(-1.0, 1.0);
+        *s = y.clamp(-0.98, 0.98);
     }
 
     applied_gain
@@ -547,6 +708,65 @@ mod tests {
         let boosted_speech_rms = compute_rms_f32(&samples[16000..32000]);
         assert!(boosted_speech_rms > 0.05, "Speech RMS remained too low: {}", boosted_speech_rms);
         assert!(compute_peak_f32(&samples) <= 1.0);
+    }
+
+    #[test]
+    fn test_adaptive_trim_removes_isolated_click_and_weak_breath_tail() {
+        let sr = 16_000u32;
+        let mut audio = Vec::new();
+        // 2.0s of active speech
+        for i in 0..(sr * 2) {
+            let t = i as f32 / sr as f32;
+            audio.push((t * 250.0 * std::f32::consts::TAU).sin() * 0.12);
+        }
+        // 0.8s room tone
+        audio.extend(vec![0.001f32; (sr as f32 * 0.8) as usize]);
+        // 0.3s weak breath/noise burst (~0.03 RMS << 0.72 * p80)
+        for i in 0..(sr as f32 * 0.3) as usize {
+            let t = i as f32 / sr as f32;
+            audio.push((t * 310.0 * std::f32::consts::TAU).sin() * 0.04);
+        }
+        let orig_len = audio.len();
+        let trimmed = trim_trailing_silence_adaptive_f32(&mut audio, sr, 150);
+        assert!(trimmed > (sr as usize * 800) / 1000, "expected breath tail trimmed, got {trimmed}");
+        assert!(audio.len() < orig_len);
+        assert!(audio.len() >= (sr * 2) as usize);
+    }
+
+    #[test]
+    fn test_adaptive_trim_preserves_loud_final_word_after_pause() {
+        let sr = 16_000u32;
+        let mut audio = Vec::new();
+        for i in 0..(sr * 2) {
+            let t = i as f32 / sr as f32;
+            audio.push((t * 250.0 * std::f32::consts::TAU).sin() * 0.12);
+        }
+        audio.extend(vec![0.001f32; (sr as f32 * 0.6) as usize]);
+        // Loud real final word (300ms @ 0.11 amp)
+        for i in 0..(sr as f32 * 0.3) as usize {
+            let t = i as f32 / sr as f32;
+            audio.push((t * 260.0 * std::f32::consts::TAU).sin() * 0.11);
+        }
+        let orig_len = audio.len();
+        let trimmed = trim_trailing_silence_adaptive_f32(&mut audio, sr, 150);
+        assert_eq!(trimmed, 0, "loud final word after pause must not be trimmed");
+        assert_eq!(audio.len(), orig_len);
+    }
+
+    #[test]
+    fn test_has_speech_above_noise_rejects_room_noise_and_accepts_speech() {
+        let sr = 16_000u32;
+        let room_noise: Vec<f32> = (0..6400)
+            .map(|i| if i % 2 == 0 { 0.0015 } else { -0.0014 })
+            .collect();
+        assert!(!has_speech_above_noise_f32(&room_noise, sr));
+
+        let mut quiet_speech = room_noise.clone();
+        for i in 2000..4400 {
+            let t = i as f32 / sr as f32;
+            quiet_speech[i] = (t * 240.0 * std::f32::consts::TAU).sin() * 0.008;
+        }
+        assert!(has_speech_above_noise_f32(&quiet_speech, sr));
     }
 }
 

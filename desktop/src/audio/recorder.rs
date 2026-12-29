@@ -22,11 +22,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, SupportedStreamConfig};
+use cpal::{Sample, SampleFormat, Stream, SupportedStreamConfig};
 
 use crate::audio::chunker::{self, SplitReason};
 use crate::audio::filter::{
-    apply_digital_gain_f32, compute_peak_f32, compute_rms_f32, trim_trailing_silence_f32,
+    apply_digital_gain_f32, compute_peak_f32, compute_rms_f32,
     validate_audio_f32, AudioValidation, BiquadHighPass, MIN_RECORDING_MS, SILENCE_RMS_THRESHOLD,
 };
 use crate::audio::resample::{
@@ -408,14 +408,27 @@ fn onboard_device_score(name: &str) -> i32 {
     if score == 0 && n.contains("usb") {
         score += 1;
     }
+    // On Linux (ALSA/PulseAudio/PipeWire) and macOS, default CPAL inputs such as
+    // "default", "pipewire", "pulse", or vendor-branded internal mics lack Windows
+    // naming conventions ("Microphone Array", "Realtek"). Give any non-Bluetooth,
+    // non-virtual input device a baseline score of 1 so OnboardOnly / DualMicSplice
+    // remain usable cross-platform while preferring explicit array/built-in matches.
+    #[cfg(not(target_os = "windows"))]
+    if score == 0 && !n.trim().is_empty() {
+        score = 1;
+    }
     score
+}
+
+fn cpal_device_name(device: &cpal::Device) -> Result<String, cpal::Error> {
+    device.description().map(|desc| desc.name().to_string())
 }
 
 fn find_onboard_device(host: &cpal::Host) -> Option<cpal::Device> {
     let devices = host.input_devices().ok()?;
     let mut best: Option<(i32, cpal::Device)> = None;
     for device in devices {
-        let Ok(name) = device.name() else {
+        let Ok(name) = cpal_device_name(&device) else {
             continue;
         };
         let score = onboard_device_score(&name);
@@ -438,7 +451,7 @@ fn find_onboard_device(host: &cpal::Host) -> Option<cpal::Device> {
 fn find_dual_primary(host: &cpal::Host, onboard_name: Option<&str>) -> Option<cpal::Device> {
     if let Some(default) = host.default_input_device() {
         let same = onboard_name
-            .and_then(|n| default.name().ok().map(|dn| dn == n))
+            .and_then(|n| cpal_device_name(&default).ok().map(|dn| dn == n))
             .unwrap_or(false);
         if !same {
             return Some(default);
@@ -448,7 +461,7 @@ fn find_dual_primary(host: &cpal::Host, onboard_name: Option<&str>) -> Option<cp
     let devices = host.input_devices().ok()?;
     let mut best: Option<(i32, cpal::Device)> = None;
     for device in devices {
-        let Ok(name) = device.name() else {
+        let Ok(name) = cpal_device_name(&device) else {
             continue;
         };
         if onboard_name.map(|n| n == name).unwrap_or(false) || is_virtual_endpoint_name(&name) {
@@ -543,6 +556,36 @@ fn handle_frames(sink: &StreamSink, interleaved: &[f32], mono: &[f32]) {
     }
 }
 
+fn build_converted_input_stream<T, E, F>(
+    device: &cpal::Device,
+    stream_config: cpal::StreamConfig,
+    sink: StreamSink,
+    err_fn: E,
+    mut to_f32: F,
+) -> Result<Stream, cpal::Error>
+where
+    T: cpal::SizedSample,
+    E: FnMut(cpal::Error) + Send + 'static,
+    F: FnMut(T) -> f32 + Send + 'static,
+{
+    let mut conv_scratch = Vec::with_capacity(8192);
+    let mut mono_scratch = Vec::with_capacity(4096);
+    device.build_input_stream(
+        stream_config,
+        move |data: &[T], _| {
+            if data.is_empty() {
+                return;
+            }
+            conv_scratch.clear();
+            conv_scratch.extend(data.iter().copied().map(&mut to_f32));
+            downmix_interleaved_into(&conv_scratch, sink.channels, &mut mono_scratch);
+            handle_frames(&sink, &conv_scratch, &mono_scratch);
+        },
+        err_fn,
+        None,
+    )
+}
+
 fn build_stream(
     device: &cpal::Device,
     config: &SupportedStreamConfig,
@@ -550,7 +593,7 @@ fn build_stream(
     err_flag: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     let sample_format = config.sample_format();
-    let stream_config = config.clone().into();
+    let stream_config: cpal::StreamConfig = config.clone().into();
 
     let err_fn = move |err| {
         eprintln!(
@@ -564,7 +607,7 @@ fn build_stream(
         SampleFormat::F32 => {
             let mut mono_scratch = Vec::with_capacity(4096);
             device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[f32], _| {
                     if data.is_empty() {
                         return;
@@ -576,45 +619,41 @@ fn build_stream(
                 None,
             )
         }
-        SampleFormat::I16 => {
-            let mut conv_scratch = Vec::with_capacity(8192);
-            let mut mono_scratch = Vec::with_capacity(4096);
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[i16], _| {
-                    if data.is_empty() {
-                        return;
-                    }
-                    conv_scratch.clear();
-                    conv_scratch.extend(data.iter().map(|&sample| sample as f32 / 32768.0));
-                    downmix_interleaved_into(&conv_scratch, sink.channels, &mut mono_scratch);
-                    handle_frames(&sink, &conv_scratch, &mono_scratch);
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let mut conv_scratch = Vec::with_capacity(8192);
-            let mut mono_scratch = Vec::with_capacity(4096);
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[u16], _| {
-                    if data.is_empty() {
-                        return;
-                    }
-                    conv_scratch.clear();
-                    conv_scratch.extend(
-                        data.iter()
-                            .map(|&sample| (sample as f32 - 32768.0) / 32768.0),
-                    );
-                    downmix_interleaved_into(&conv_scratch, sink.channels, &mut mono_scratch);
-                    handle_frames(&sink, &conv_scratch, &mono_scratch);
-                },
-                err_fn,
-                None,
-            )
-        }
+        SampleFormat::F64 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: f64| sample as f32,
+        ),
+        SampleFormat::I32 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: i32| (sample as f64 / 2147483648.0) as f32,
+        ),
+        SampleFormat::I24 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: cpal::I24| sample.to_sample::<f32>(),
+        ),
+        SampleFormat::I16 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: i16| sample as f32 / 32768.0,
+        ),
+        SampleFormat::U16 => build_converted_input_stream(
+            device,
+            stream_config,
+            sink,
+            err_fn,
+            |sample: u16| (sample as f32 - 32768.0) / 32768.0,
+        ),
         _ => {
             return Err(format!(
                 "Unsupported audio sample format: {:?}",
@@ -638,13 +677,12 @@ fn open_stream(
     first_chunk_ms: Arc<AtomicU32>,
     err_flag: Arc<AtomicBool>,
 ) -> Result<OpenedStream, String> {
-    let name = device
-        .name()
+    let name = cpal_device_name(device)
         .unwrap_or_else(|_| "Default Audio Device".to_string());
     let config = device
         .default_input_config()
         .map_err(|e| format!("Failed to query default input config for '{}': {}", name, e))?;
-    let sample_rate = config.sample_rate().0;
+    let sample_rate = config.sample_rate();
     let channels = config.channels();
     let ring_capacity = if ring.is_some() {
         (sample_rate as u64 * ring_ms as u64 / 1000) as usize
@@ -894,7 +932,7 @@ impl AudioRecorder {
         let cur_device = host.default_input_device();
 
         let need_reconnect = is_inv || self.active_stream.is_none() || match &cur_device {
-            Some(dev) => dev.name().map(|n| n != self.device_name).unwrap_or(false),
+            Some(dev) => cpal_device_name(dev).map(|n| n != self.device_name).unwrap_or(false),
             None => true,
         };
 
@@ -1683,6 +1721,21 @@ impl AudioRecorder {
             return Ok(None);
         }
 
+        // Strip deterministic leading exact-zero init blocks (e.g. ~350 ms driver resume zeros)
+        // before measuring noise floor so `noise_floor` reflects actual room tone.
+        let stripped_lead = crate::audio::filter::strip_leading_exact_zeros_f32(
+            &mut mono16,
+            TARGET_SAMPLE_RATE,
+            50,
+            20,
+        );
+        if stripped_lead > 0 {
+            println!(
+                "[Audio Filter] Stripped {}ms leading exact-zero block",
+                stripped_lead * 1000 / TARGET_SAMPLE_RATE as usize
+            );
+        }
+
         // Use the pre-trigger part of the take as the noise floor when we have
         // one, so steady room noise is not reported as "speech at 0 ms". This
         // keeps the first-syllable metric honest in a non-silent room.
@@ -1702,17 +1755,36 @@ impl AudioRecorder {
         )
         .map(|idx| idx as u64 * 1000 / TARGET_SAMPLE_RATE as u64);
 
-        // 80 Hz Butterworth high-pass + trailing silence trim + AGC all in full f32 precision
-        // before quantizing once to 16-bit PCM WAV.
+        // 80 Hz Butterworth high-pass -> chime bleed removal -> noise-relative trailing
+        // silence/burst trim -> validation/speech gate -> AGC -> edge pad, all in f32.
         let mut hp = BiquadHighPass::new(80.0, TARGET_SAMPLE_RATE as f32);
         hp.process_slice(&mut mono16);
 
-        let trimmed_samples = trim_trailing_silence_f32(&mut mono16, TARGET_SAMPLE_RATE, 0.003, 100);
+        let sealed_ms = self.long.sealed_ms;
+        if crate::audio::chime::recent_chime_window(10_000) {
+            let res = crate::audio::chime::suppress_chime_bleed_f32(
+                &mut mono16,
+                TARGET_SAMPLE_RATE,
+                sealed_ms == 0,
+                true,
+            );
+            if res.notched_spans > 0 {
+                println!(
+                    "[Audio Filter] Suppressed chime bleed (head={}, tail={}, spans={}, muted_frames={})",
+                    res.head_suppressed, res.tail_suppressed, res.notched_spans, res.muted_frames
+                );
+            }
+        }
+
+        let trimmed_samples = crate::audio::filter::trim_trailing_silence_adaptive_f32(
+            &mut mono16,
+            TARGET_SAMPLE_RATE,
+            150,
+        );
         if trimmed_samples > 0 {
             let ms = trimmed_samples * 1000 / TARGET_SAMPLE_RATE as usize;
             println!("[Audio Filter] Trimmed {}ms trailing silence to prevent hallucination", ms);
         }
-        let sealed_ms = self.long.sealed_ms;
         let tail_ms = mono16.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64;
         timing.output_duration_ms = sealed_ms + tail_ms;
 
@@ -1728,12 +1800,23 @@ impl AudioRecorder {
                 }
             }
         } else {
-            validate_audio_f32(
+            let v = validate_audio_f32(
                 &mono16,
                 TARGET_SAMPLE_RATE,
                 MIN_RECORDING_MS,
                 SILENCE_RMS_THRESHOLD,
-            )
+            );
+            match v {
+                AudioValidation::Valid { rms, .. }
+                    if !crate::audio::filter::has_speech_above_noise_f32(
+                        &mono16,
+                        TARGET_SAMPLE_RATE,
+                    ) =>
+                {
+                    AudioValidation::DiscardSilence { rms }
+                }
+                other => other,
+            }
         };
 
         match validation {
@@ -1759,6 +1842,9 @@ impl AudioRecorder {
                 peak,
             } => {
                 let digital_gain = apply_digital_gain_f32(&mut mono16, 0.72, 24.0);
+                // Pad abrupt edges after validation & AGC so zero-padding never defeats
+                // ghost-tap rejection or pulls the 15th-percentile noise floor down to 0.
+                crate::audio::filter::ensure_edge_silence_pad_f32(&mut mono16, TARGET_SAMPLE_RATE, 120);
                 let pcm16 = float_to_pcm16(&mono16);
                 let wav_bytes = encode_pcm16_to_wav(&pcm16, TARGET_SAMPLE_RATE);
 
@@ -1957,7 +2043,7 @@ fn seal_long_chunk(
         (onboard, headset, plan, split, source.len() - split)
     };
 
-    let chunk_samples = if source_is_onboard {
+    let mut chunk_samples = if source_is_onboard {
         // No usable headset splice before the budget. Commit this take to
         // the onboard mic so later chunks keep appending to `samples16k`.
         let chunk: Vec<f32> = long.onboard16k.drain(..split).collect();
@@ -1989,8 +2075,23 @@ fn seal_long_chunk(
         long.samples16k.drain(..split).collect()
     };
 
+    let is_first_chunk = long.sealed_ms == 0;
     let duration_ms = (chunk_samples.len() as u64 * 1000 / TARGET_SAMPLE_RATE as u64) as u32;
     long.sealed_ms += duration_ms as u64;
+    if is_first_chunk && crate::audio::chime::recent_chime_window(10_000) {
+        let res = crate::audio::chime::suppress_chime_bleed_f32(
+            &mut chunk_samples,
+            TARGET_SAMPLE_RATE,
+            true,
+            false,
+        );
+        if res.notched_spans > 0 {
+            println!(
+                "[Audio Filter] Suppressed start chime on chunk 1 (spans={}, muted_frames={})",
+                res.notched_spans, res.muted_frames
+            );
+        }
+    }
     match plan.reason {
         SplitReason::Pause => println!(
             "[Chunker] Sealed {} ms chunk at a {} ms pause ({} ms still buffered)",
@@ -2041,6 +2142,12 @@ mod tests {
         assert!(usb > 0);
         assert!(onboard_device_score("Headset (WH-1000XM4 Hands-Free AG Audio)") < 0);
         assert!(onboard_device_score("Stereo Mix (Realtek(R) Audio)") < 0);
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(onboard_device_score("default"), 1);
+            assert_eq!(onboard_device_score("pipewire"), 1);
+            assert!(array > onboard_device_score("pipewire"));
+        }
     }
 
     #[test]

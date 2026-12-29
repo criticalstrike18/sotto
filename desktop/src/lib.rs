@@ -49,6 +49,7 @@ pub mod cleaner;
 pub mod eval_fixtures;
 pub mod smooth_scroll;
 pub mod startup;
+pub mod updater;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -133,6 +134,13 @@ impl InactivityTracker {
 
     pub fn is_trimmed(&self) -> bool {
         self.last_trim.lock().map(|l| l.is_some()).unwrap_or(false)
+    }
+
+    pub fn idle_elapsed(&self) -> Duration {
+        self.last_activity
+            .lock()
+            .map(|l| l.elapsed())
+            .unwrap_or(Duration::ZERO)
     }
 }
 

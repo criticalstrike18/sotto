@@ -2,7 +2,11 @@
 // Desktop Floating Pill & Studio Suite Slint UI
 
 import { Button, ScrollView, ListView, LineEdit } from "std-widgets.slint";
-import { HistoryItem, LanguageItem, ApiKeyItem, LocalModelItem } from "components/types.slint";
+import {
+    HistoryItem, LanguageItem, ApiKeyItem, LocalModelItem,
+    LocalDownloadQueueItem, InstalledLocalModelItem,
+    DictionaryEntryItem, LearnedSuggestionItem
+} from "components/types.slint";
 import { KeyPoolManager } from "components/key_pool_manager.slint";
 import { StatChip } from "components/stat_chip.slint";
 import { SectionHeader } from "components/section_header.slint";
@@ -392,7 +396,7 @@ component VoicePill inherits Rectangle {
 
     // ==================== SUCCESS OPTIONS ====================\
     if root.active-state == 3 : Rectangle {
-        // Option A: Minimal Check (Centered 20px SVG)
+        // Option A: Minimal Check (Centered 20px SVG with gentle confirm pulse)
         if root.current-opt() == 0 : Image {
             source: @image-url("../assets/icons/check.svg");
             width: 20px;
@@ -400,16 +404,17 @@ component VoicePill inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             image-fit: contain;
+            opacity: 0.65 + 0.35 * abs(sin(root.anim-tick * 6.0deg));
         }
 
-        // Option B: Ring Check (Check enclosed in 22px Emerald Circle)
+        // Option B: Ring Check (Check enclosed in 22px Emerald Halo Pulse)
         if root.current-opt() == 1 : Rectangle {
             width: 22px;
             height: 22px;
             border-radius: 11px;
-            background: Theme.success-deep.with-alpha(0.18);
+            background: Theme.success-deep.with-alpha(0.12 + 0.16 * abs(sin(root.anim-tick * 6.0deg)));
             border-width: 1px;
-            border-color: Theme.success-deep.with-alpha(0.6);
+            border-color: Theme.success-deep.with-alpha(0.45 + 0.45 * abs(sin(root.anim-tick * 6.0deg)));
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
 
@@ -423,7 +428,7 @@ component VoicePill inherits Rectangle {
             }
         }
 
-        // Option C: Double Pip Confirmed
+        // Option C: Double Pip Confirmed (Sequential confirmation pulse)
         if root.current-opt() == 2 : HorizontalLayout {
             spacing: Theme.space-4;
             alignment: center;
@@ -431,8 +436,22 @@ component VoicePill inherits Rectangle {
             y: (parent.height - self.height) / 2;
             height: 20px;
 
-            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Theme.success-deep; y: 7.5px; }
-            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Theme.success-deep; y: 7.5px; }
+            Rectangle {
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.success-deep;
+                y: 7.5px;
+                opacity: 0.4 + 0.6 * abs(sin(root.anim-tick * 7.0deg));
+            }
+            Rectangle {
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.success-deep;
+                y: 7.5px;
+                opacity: 0.4 + 0.6 * abs(sin((root.anim-tick * 7.0 + 60.0) * 1deg));
+            }
         }
     }
 
@@ -449,14 +468,14 @@ component VoicePill inherits Rectangle {
             opacity: 0.6 + 0.4 * abs(sin(root.anim-tick * 8.0deg));
         }
 
-        // Option B: Retry Pulse (Red Aura Halo)
+        // Option B: Breath Loop (Red Aura Halo)
         if root.current-opt() == 1 : Rectangle {
             width: 22px;
             height: 22px;
             border-radius: 11px;
-            background: Theme.danger.with-alpha(0.2);
+            background: Theme.danger.with-alpha(0.12 + 0.18 * abs(sin(root.anim-tick * 5.0deg)));
             border-width: 1px;
-            border-color: Theme.danger.with-alpha(0.7);
+            border-color: Theme.danger.with-alpha(0.4 + 0.5 * abs(sin(root.anim-tick * 5.0deg)));
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
 
@@ -467,6 +486,7 @@ component VoicePill inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 image-fit: contain;
+                opacity: 0.65 + 0.35 * abs(sin(root.anim-tick * 5.0deg));
             }
         }
 
@@ -668,9 +688,10 @@ export component StudioWindow inherits Window {
     in-out property <float> history-scroll-progress: 0.0;
     in-out property <bool> history-is-scrolling: false;
     in-out property <bool> history-can-scroll: false;
-    out property <length> history-viewport-height: Math.max(100px, self.height - 156px);
+    out property <length> history-viewport-height: Math.max(100px, self.height - 156px - (root.learned-suggestions.length > 0 ? 56px : 0px));
     out property <length> providers-viewport-height: Math.max(100px, self.height - 100px);
     out property <length> custom-viewport-height: Math.max(100px, self.height - 100px);
+    out property <length> about-viewport-height: Math.max(100px, self.height - 100px);
 
     callback select-tab(int);
     callback copy-history-item(int, string);
@@ -686,6 +707,10 @@ export component StudioWindow inherits Window {
     in-out property <[string]> cancel-secondary-keys: [];
     in-out property <bool> launch-on-startup: false;
     callback toggle-launch-on-startup();
+    in-out property <bool> platform-hotkeys-supported: true;
+    in-out property <bool> platform-startup-supported: true;
+    in-out property <bool> platform-chimes-supported: true;
+    in-out property <bool> platform-media-pause-supported: true;
     in-out property <string> trigger-status: "";
     in-out property <bool> mouse-hook-ready: false;
     callback poll-mouse-hook();
@@ -739,25 +764,36 @@ export component StudioWindow inherits Window {
     callback open-provider-site(string);
     callback toggle-key-visible(string);
 
-    // Local Model state
+    // Local Model state & Download Manager
     in-out property <string> local-company: "nvidia";
     in-out property <string> local-hardware-summary: "Detecting CPU / GPU...";
-    in-out property <string> local-section-title: "NVIDIA MODELS (RANKED BY ACCURACY)";
+    in-out property <string> local-section-title: "MODELS · ENGLISH";
     in-out property <[LocalModelItem]> local-models: [];
     in-out property <string> local-selected-model-id: "";
     in-out property <string> local-selected-precision: "int8";
     in-out property <bool> local-selected-ready: false;
-    in-out property <string> local-action-label: "Download & Warm Up Engine";
+    in-out property <bool> local-selected-queued: false;
+    in-out property <string> local-action-label: "Download & Use";
     in-out property <bool> local-downloading: false;
     in-out property <float> local-progress-pct: 0.0;
     in-out property <string> local-progress-pct-label: "0%";
     in-out property <string> local-progress-text: "";
     in-out property <string> local-engine-badge: "";
+    in-out property <[LocalDownloadQueueItem]> local-queue-items: [];
+    in-out property <string> local-queue-summary: "";
+    in-out property <bool> local-queue-has-finished: false;
+    in-out property <[InstalledLocalModelItem]> local-installed-models: [];
+    in-out property <string> local-storage-summary: "";
     callback select-local-company(string);
     callback select-local-variant(string, string);
     callback start-local-setup();
+    callback enqueue-local-download(string, string, bool);
     callback cancel-local-setup();
+    callback cancel-local-queue-item(int);
+    callback clear-local-finished();
+    callback use-local-installed(string, string);
     callback delete-local-model();
+    callback delete-local-variant(string, string);
 
     // Language selection state
     in-out property <string> transcription-language: "en";
@@ -779,6 +815,28 @@ export component StudioWindow inherits Window {
     callback set-post-process-model(string);
     callback set-post-process-style(int);
 
+    // Inline History Edit & Auto-Learn Dictionary State
+    in-out property <int> editing-history-id: -1;
+    in-out property <string> editing-history-text: "";
+    callback start-edit-history(int, string);
+    callback save-edit-history(int, string);
+    callback cancel-edit-history();
+
+    in-out property <bool> auto-learn-enabled: true;
+    in-out property <bool> auto-learn-auto-add: false;
+    in-out property <[DictionaryEntryItem]> dictionary-entries: [];
+    in-out property <[LearnedSuggestionItem]> learned-suggestions: [];
+    in-out property <string> dict-new-from: "";
+    in-out property <string> dict-new-to: "";
+    in-out property <string> dict-status: "";
+    in-out property <bool> dict-status-ok: true;
+    callback toggle-auto-learn();
+    callback toggle-auto-add-learned();
+    callback add-dictionary-entry(string, string);
+    callback remove-dictionary-entry(string, string);
+    callback accept-learned-suggestion(string);
+    callback dismiss-learned-suggestion(string);
+
     // Tab 1 smooth scrolling
     in-out property <length> providers-viewport-y: 0px;
     in-out property <length> providers-content-height: providers_content_layout.preferred-height;
@@ -786,6 +844,38 @@ export component StudioWindow inherits Window {
     in-out property <bool> providers-is-scrolling: false;
     in-out property <bool> providers-can-scroll: false;
     callback providers-drag-scroll(float);
+
+    // Tab 3: About & OTA Updates
+    in-out property <string> about-version: "0.1.3";
+    in-out property <string> about-channel-badge: "Local Build";
+    in-out property <bool> about-is-staging: false;
+    in-out property <string> about-git-sha: "local";
+    in-out property <string> about-build-utc: "dev";
+    in-out property <string> about-backend: "CPU";
+    in-out property <bool> about-auto-update: true;
+    in-out property <string> about-update-state: "idle"; // "idle" | "checking" | "up_to_date" | "available" | "downloading" | "ready" | "error"
+    in-out property <string> about-update-status-text: "Updates follow your current release channel.";
+    in-out property <string> about-latest-version: "";
+    in-out property <string> about-release-notes: "";
+    in-out property <float> about-download-progress: 0.0;
+    in-out property <string> about-release-url: "";
+    in-out property <bool> update-overlay-active: false;
+    in-out property <string> update-overlay-title: "";
+    in-out property <string> update-overlay-stage: "";
+    in-out property <float> update-overlay-progress: 0.0;
+    in-out property <bool> update-overlay-error: false;
+    callback check-for-updates();
+    callback install-or-restart-update();
+    callback toggle-auto-update();
+    callback open-release-page();
+
+    // Tab 3 smooth scrolling
+    in-out property <length> about-viewport-y: 0px;
+    in-out property <length> about-content-height: about_content_layout.preferred-height;
+    in-out property <float> about-scroll-progress: 0.0;
+    in-out property <bool> about-is-scrolling: false;
+    in-out property <bool> about-can-scroll: false;
+    callback about-drag-scroll(float);
 
     in-out property <int> active-state: 0;
     in-out property <int> opt-idle: 0;
@@ -1054,6 +1144,119 @@ export component StudioWindow inherits Window {
                 }
             }
 
+            // Conditional Auto-Learn Suggestion Bar (0px when empty -> zero layout shift)
+            if root.learned-suggestions.length > 0 : suggestion-banner := Rectangle {
+                background: Theme.selected-bg;
+                border-radius: Theme.radius-lg;
+                border-width: 1px;
+                border-color: Theme.accent;
+                height: 44px;
+
+                HorizontalLayout {
+                    padding-left: Theme.space-16;
+                    padding-right: Theme.space-16;
+                    spacing: Theme.space-12;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        alignment: start;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 22px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.chrome-bg;
+                                border-width: 1px;
+                                border-color: Theme.accent-deep;
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-8;
+                                    padding-right: Theme.space-8;
+                                    alignment: center;
+                                    Text {
+                                        text: root.learned-suggestions[0].is-vocab ? "LEARN VOCAB" : "LEARN RULE";
+                                        font-size: Theme.type-eyebrow.size;
+                                        font-weight: 700;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.accent;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.learned-suggestions[0].is-vocab
+                                ? ("\"" + root.learned-suggestions[0].to + "\"" + (root.learned-suggestions[0].sample-misheard != "" ? ("  (fixed \"" + root.learned-suggestions[0].sample-misheard + "\")") : ""))
+                                : ("\"" + root.learned-suggestions[0].from + "\" → \"" + root.learned-suggestions[0].to + "\"");
+                            font-size: Theme.type-label.size;
+                            font-weight: 600;
+                            color: Theme.ink-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        alignment: end;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 132px;
+                                height: 26px;
+                                border-radius: Theme.radius-md;
+                                background: banner-accept-touch.pressed ? Theme.action-pressed : (banner-accept-touch.has-hover ? Theme.accent-deep : Theme.action-bg);
+
+                                Text {
+                                    text: "+ Add to Dictionary";
+                                    font-size: Theme.type-label.size;
+                                    font-weight: 600;
+                                    color: Theme.white;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                banner-accept-touch := TouchArea {
+                                    clicked => {
+                                        root.accept-learned-suggestion(root.learned-suggestions[0].id);
+                                    }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 64px;
+                                height: 26px;
+                                border-radius: Theme.radius-md;
+                                background: banner-dismiss-touch.has-hover ? Theme.line : Theme.chrome-bg;
+                                border-width: 1px;
+                                border-color: Theme.line;
+
+                                Text {
+                                    text: "Dismiss";
+                                    font-size: Theme.type-label.size;
+                                    font-weight: 500;
+                                    color: Theme.ink-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                banner-dismiss-touch := TouchArea {
+                                    clicked => {
+                                        root.dismiss-learned-suggestion(root.learned-suggestions[0].id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // =================================================================
             // HISTORY VAULT CONTAINER (Always alive to prevent DOM reconstruction - R14)
             // =================================================================
@@ -1094,8 +1297,19 @@ export component StudioWindow inherits Window {
                             rec-app-icon: entry.app-icon;
                             rec-has-icon: entry.has-icon;
                             copied-id: root.copied-item-id;
+                            editing-id: root.editing-history-id;
+                            editing-text <=> root.editing-history-text;
                             copy-item(id, text) => {
                                 root.copy-history-item(id, text);
+                            }
+                            start-edit(id, text) => {
+                                root.start-edit-history(id, text);
+                            }
+                            save-edit(id, text) => {
+                                root.save-edit-history(id, text);
+                            }
+                            cancel-edit => {
+                                root.cancel-edit-history();
                             }
                         }
 
@@ -1508,6 +1722,35 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     height: 36px;
                                     border-radius: Theme.radius-md;
+                                    background: root.local-company == "all" ? Theme.selected-bg : Theme.sunken-bg;
+                                    border-width: 1px;
+                                    border-color: root.local-company == "all" ? Theme.accent : Theme.line;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-12;
+                                        padding-right: Theme.space-12;
+                                        spacing: Theme.space-6;
+                                        alignment: center;
+
+                                        Text {
+                                            text: "All Engines";
+                                            font-size: Theme.type-label.size;
+                                            font-weight: 600;
+                                            color: root.local-company == "all" ? Theme.ink-primary : Theme.ink-alt;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-local-company("all");
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
                                     background: root.local-company == "nvidia" ? Theme.selected-bg : Theme.sunken-bg;
                                     border-width: 1px;
                                     border-color: root.local-company == "nvidia" ? Theme.accent : Theme.line;
@@ -1543,17 +1786,70 @@ export component StudioWindow inherits Window {
                                         }
                                     }
                                 }
+
+                                Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: root.local-company == "cohere" ? Theme.selected-bg : Theme.sunken-bg;
+                                    border-width: 1px;
+                                    border-color: root.local-company == "cohere" ? Theme.accent : Theme.line;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-12;
+                                        padding-right: Theme.space-12;
+                                        spacing: Theme.space-8;
+                                        alignment: center;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Image {
+                                                source: @image-url("../assets/icons/cohere.svg");
+                                                width: 16px;
+                                                height: 16px;
+                                                image-fit: contain;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "Cohere";
+                                            font-size: Theme.type-label.size;
+                                            font-weight: 600;
+                                            color: Theme.ink-primary;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        clicked => {
+                                            root.select-local-company("cohere");
+                                        }
+                                    }
+                                }
                             }
                         }
 
-                        // Ranked Model List Header
-                        Text {
-                            text: root.local-section-title;
-                            font-size: Theme.type-eyebrow.size;
-                            font-weight: Theme.type-eyebrow.weight;
-                            color: Theme.ink-secondary;
-                            font-family: Theme.font-mono;
-                            letter-spacing: 0.5px;
+                        // Ranked Model List Header + inline disk usage
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: Theme.space-8;
+
+                            Text {
+                                text: root.local-section-title;
+                                font-size: Theme.type-eyebrow.size;
+                                font-weight: Theme.type-eyebrow.weight;
+                                color: Theme.ink-secondary;
+                                font-family: Theme.font-mono;
+                                letter-spacing: 0.5px;
+                                vertical-alignment: center;
+                            }
+
+                            if root.local-storage-summary != "" : Text {
+                                text: root.local-storage-summary;
+                                font-size: Theme.type-caption.size;
+                                font-family: Theme.font-mono;
+                                color: Theme.ink-muted;
+                                vertical-alignment: center;
+                            }
                         }
 
                         if root.local-models.length == 0 : Rectangle {
@@ -1567,7 +1863,7 @@ export component StudioWindow inherits Window {
                                 spacing: Theme.space-4;
 
                                 Text {
-                                    text: "Selected language is not supported by NVIDIA local models yet.";
+                                    text: "Selected language is not supported by this local engine yet.";
                                     font-size: Theme.type-title.size;
                                     font-weight: 600;
                                     color: Theme.ink-primary;
@@ -1647,16 +1943,68 @@ export component StudioWindow inherits Window {
                                             }
                                         }
 
-                                        Text {
-                                            text: lm.wer-label;
-                                            font-size: Theme.type-caption.size;
-                                            font-family: Theme.font-mono;
-                                            color: Theme.success;
-                                            vertical-alignment: center;
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+                                            alignment: end;
+
+                                            if lm.is-active : VerticalLayout {
+                                                alignment: center;
+                                                Text {
+                                                    text: "Active";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 600;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Text {
+                                                text: lm.wer-label;
+                                                font-size: Theme.type-caption.size;
+                                                font-family: Theme.font-mono;
+                                                color: Theme.success;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if lm.has-deletable-variant : VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 22px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: lm-del-touch.pressed ? Theme.danger-pressed : (lm-del-touch.has-hover ? Theme.danger-hover : transparent);
+
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-8;
+                                                        padding-right: Theme.space-8;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: "Delete";
+                                                            font-size: Theme.type-caption.size;
+                                                            color: Theme.error-soft;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+
+                                                    lm-del-touch := TouchArea {
+                                                        clicked => {
+                                                            root.delete-local-variant(lm.id, lm.delete-prec-id);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
-                                    // Hardware-compatible weight options (INT8 / FP16 / FP32)
+                                    // Model parameter & capability summary
+                                    if lm.param-summary != "" : Text {
+                                        text: lm.param-summary;
+                                        font-size: Theme.type-caption.size;
+                                        color: Theme.ink-secondary;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Hardware-compatible weight options (always interactive so users can browse & queue multiple models)
                                     HorizontalLayout {
                                         spacing: Theme.space-8;
                                         alignment: start;
@@ -1667,7 +2015,6 @@ export component StudioWindow inherits Window {
                                             background: lm.int8-selected ? Theme.chrome-bg : Theme.sunken-bg;
                                             border-width: 1px;
                                             border-color: lm.int8-selected ? Theme.accent : (lm.int8-downloaded ? Theme.success-deep : Theme.line);
-                                            opacity: root.local-downloading && !lm.int8-selected ? 0.5 : 1.0;
 
                                             HorizontalLayout {
                                                 padding-left: Theme.space-12;
@@ -1694,7 +2041,6 @@ export component StudioWindow inherits Window {
                                             }
 
                                             int8-touch := TouchArea {
-                                                enabled: !root.local-downloading;
                                                 clicked => {
                                                     root.select-local-variant(lm.id, "int8");
                                                 }
@@ -1707,7 +2053,6 @@ export component StudioWindow inherits Window {
                                             background: lm.fp16-selected ? Theme.chrome-bg : Theme.sunken-bg;
                                             border-width: 1px;
                                             border-color: lm.fp16-selected ? Theme.accent : (lm.fp16-downloaded ? Theme.success-deep : Theme.line);
-                                            opacity: root.local-downloading && !lm.fp16-selected ? 0.5 : 1.0;
 
                                             HorizontalLayout {
                                                 padding-left: Theme.space-12;
@@ -1734,7 +2079,6 @@ export component StudioWindow inherits Window {
                                             }
 
                                             fp16-touch := TouchArea {
-                                                enabled: !root.local-downloading;
                                                 clicked => {
                                                     root.select-local-variant(lm.id, "fp16");
                                                 }
@@ -1747,7 +2091,6 @@ export component StudioWindow inherits Window {
                                             background: lm.fp32-selected ? Theme.chrome-bg : Theme.sunken-bg;
                                             border-width: 1px;
                                             border-color: lm.fp32-selected ? Theme.accent : (lm.fp32-downloaded ? Theme.success-deep : Theme.line);
-                                            opacity: root.local-downloading && !lm.fp32-selected ? 0.5 : 1.0;
 
                                             HorizontalLayout {
                                                 padding-left: Theme.space-12;
@@ -1774,9 +2117,84 @@ export component StudioWindow inherits Window {
                                             }
 
                                             fp32-touch := TouchArea {
-                                                enabled: !root.local-downloading;
                                                 clicked => {
                                                     root.select-local-variant(lm.id, "fp32");
+                                                }
+                                            }
+                                        }
+
+                                        if lm.has-q4f16 : Rectangle {
+                                            height: 30px;
+                                            border-radius: Theme.radius-sm;
+                                            background: lm.q4f16-selected ? Theme.chrome-bg : Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: lm.q4f16-selected ? Theme.accent : (lm.q4f16-downloaded ? Theme.success-deep : Theme.line);
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                spacing: Theme.space-6;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: "Q4F16 · " + lm.q4f16-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: lm.q4f16-selected ? 600 : 500;
+                                                    color: lm.q4f16-selected ? Theme.ink-primary : Theme.ink-alt;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if lm.q4f16-downloaded : Text {
+                                                    text: "✓";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 700;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            q4f16-touch := TouchArea {
+                                                clicked => {
+                                                    root.select-local-variant(lm.id, "q4f16");
+                                                }
+                                            }
+                                        }
+
+                                        if lm.has-q4 : Rectangle {
+                                            height: 30px;
+                                            border-radius: Theme.radius-sm;
+                                            background: lm.q4-selected ? Theme.chrome-bg : Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: lm.q4-selected ? Theme.accent : (lm.q4-downloaded ? Theme.success-deep : Theme.line);
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                spacing: Theme.space-6;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: "Q4 · " + lm.q4-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: lm.q4-selected ? 600 : 500;
+                                                    color: lm.q4-selected ? Theme.ink-primary : Theme.ink-alt;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if lm.q4-downloaded : Text {
+                                                    text: "✓";
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 700;
+                                                    color: Theme.success;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            q4-touch := TouchArea {
+                                                clicked => {
+                                                    root.select-local-variant(lm.id, "q4");
                                                 }
                                             }
                                         }
@@ -1785,19 +2203,170 @@ export component StudioWindow inherits Window {
                             }
                         }
 
-                        // Download (0-90%) & Warmup Initialization (90-100%) Card
+                        // Selected Variant Action Bar (Always accessible — supports multi-model queueing)
                         if root.local-models.length > 0 : Rectangle {
+                            border-radius: Theme.radius-lg;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: root.local-selected-ready ? Theme.line : Theme.line-strong;
+
+                            HorizontalLayout {
+                                padding: Theme.space-12;
+                                alignment: space-between;
+                                spacing: Theme.space-8;
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-8;
+                                    alignment: start;
+
+                                    Rectangle {
+                                        height: 36px;
+                                        border-radius: Theme.radius-md;
+                                        background: root.local-selected-queued
+                                            ? Theme.chrome-bg
+                                            : (dl-btn-touch.pressed
+                                                ? Theme.action-pressed
+                                                : (dl-btn-touch.has-hover
+                                                    ? (root.local-selected-ready ? Theme.line : Theme.accent-deep)
+                                                    : (root.local-selected-ready ? Theme.chrome-bg : Theme.action-bg)));
+                                        border-width: (root.local-selected-ready || root.local-selected-queued) ? 1px : 0px;
+                                        border-color: root.local-selected-queued ? Theme.accent : Theme.line-strong;
+
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-16;
+                                            padding-right: Theme.space-16;
+                                            alignment: center;
+
+                                            Text {
+                                                text: root.local-action-label;
+                                                font-size: Theme.type-label.size;
+                                                font-weight: 600;
+                                                color: (root.local-selected-ready || root.local-selected-queued) ? Theme.ink-primary : Theme.white;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        dl-btn-touch := TouchArea {
+                                            enabled: !root.local-selected-queued;
+                                            clicked => {
+                                                root.start-local-setup();
+                                            }
+                                        }
+                                    }
+
+                                    if !root.local-selected-ready && !root.local-selected-queued : Text {
+                                        text: "Auto-queues if another model is downloading";
+                                        font-size: Theme.type-caption.size;
+                                        color: Theme.ink-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                if root.local-selected-ready : HorizontalLayout {
+                                    spacing: Theme.space-8;
+                                    alignment: end;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Text {
+                                            text: root.local-engine-badge;
+                                            font-size: Theme.type-caption.size;
+                                            font-family: Theme.font-mono;
+                                            color: Theme.success;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 32px;
+                                            border-radius: Theme.radius-sm;
+                                            background: del-touch.pressed ? Theme.danger-pressed : (del-touch.has-hover ? Theme.danger-hover : Theme.sunken-bg);
+                                            border-width: 1px;
+                                            border-color: Theme.line;
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                alignment: center;
+                                                Text {
+                                                    text: "Delete";
+                                                    font-size: Theme.type-caption.size;
+                                                    color: Theme.error-soft;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            del-touch := TouchArea {
+                                                clicked => {
+                                                    root.delete-local-model();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Compact Activity Strip (downloads & queue — flat hairline rows, no nested boxes)
+                        if root.local-queue-items.length > 0 || root.local-downloading : Rectangle {
                             border-radius: Theme.radius-lg;
                             background: Theme.card-bg;
                             border-width: 1px;
                             border-color: root.local-downloading ? Theme.accent : Theme.line;
 
                             VerticalLayout {
-                                padding: Theme.space-12;
-                                spacing: Theme.space-8;
+                                padding-left: Theme.space-12;
+                                padding-right: Theme.space-12;
+                                padding-top: Theme.space-8;
+                                padding-bottom: Theme.space-8;
+                                spacing: Theme.space-6;
 
-                                if root.local-downloading : VerticalLayout {
+                                HorizontalLayout {
+                                    alignment: space-between;
                                     spacing: Theme.space-8;
+
+                                    Text {
+                                        text: root.local-queue-summary != "" ? ("DOWNLOADS · " + root.local-queue-summary) : "DOWNLOADS";
+                                        font-size: Theme.type-eyebrow.size;
+                                        font-weight: 700;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.ink-secondary;
+                                        letter-spacing: 0.5px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if root.local-queue-has-finished : Rectangle {
+                                        height: 22px;
+                                        border-radius: Theme.radius-sm;
+                                        background: clr-q-touch.has-hover ? Theme.chrome-bg : transparent;
+
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-8;
+                                            padding-right: Theme.space-8;
+                                            alignment: center;
+                                            Text {
+                                                text: "Clear";
+                                                font-size: Theme.type-caption.size;
+                                                color: Theme.ink-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        clr-q-touch := TouchArea {
+                                            clicked => {
+                                                root.clear-local-finished();
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Legacy single progress fallback (preserves StudioWindow::cancel-dl-touch for tests)
+                                if root.local-queue-items.length == 0 && root.local-downloading : VerticalLayout {
+                                    spacing: Theme.space-6;
 
                                     HorizontalLayout {
                                         alignment: space-between;
@@ -1805,7 +2374,7 @@ export component StudioWindow inherits Window {
 
                                         Text {
                                             text: root.local-progress-text;
-                                            font-size: Theme.type-label.size;
+                                            font-size: Theme.type-caption.size;
                                             color: Theme.ink-primary;
                                             wrap: word-wrap;
                                             horizontal-stretch: 1;
@@ -1814,7 +2383,7 @@ export component StudioWindow inherits Window {
 
                                         Text {
                                             text: root.local-progress-pct-label;
-                                            font-size: Theme.type-meta.size;
+                                            font-size: Theme.type-caption.size;
                                             font-weight: 600;
                                             font-family: Theme.font-mono;
                                             color: root.local-progress-pct >= 0.9 ? Theme.success : Theme.accent;
@@ -1822,9 +2391,8 @@ export component StudioWindow inherits Window {
                                         }
                                     }
 
-                                    // Two-stage progress track (0-90% Download, 90-100% Engine Init & Warmup)
                                     Rectangle {
-                                        height: 8px;
+                                        height: 4px;
                                         border-radius: Theme.radius-pill;
                                         background: Theme.sunken-bg;
                                         clip: true;
@@ -1871,81 +2439,102 @@ export component StudioWindow inherits Window {
                                     }
                                 }
 
-                                if !root.local-downloading : HorizontalLayout {
-                                    alignment: space-between;
-                                    spacing: Theme.space-8;
+                                for qi[q-idx] in root.local-queue-items : VerticalLayout {
+                                    spacing: Theme.space-4;
 
-                                    Rectangle {
-                                        height: 36px;
-                                        border-radius: Theme.radius-md;
-                                        background: dl-btn-touch.pressed
-                                            ? Theme.action-pressed
-                                            : (dl-btn-touch.has-hover
-                                                ? (root.local-selected-ready ? Theme.line : Theme.accent-deep)
-                                                : (root.local-selected-ready ? Theme.chrome-bg : Theme.action-bg));
-                                        border-width: root.local-selected-ready ? 1px : 0px;
-                                        border-color: Theme.line-strong;
+                                    if q-idx > 0 : Rectangle {
+                                        height: 1px;
+                                        background: Theme.line;
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: Theme.space-8;
+                                        padding-top: Theme.space-4;
+                                        padding-bottom: Theme.space-2;
 
                                         HorizontalLayout {
-                                            padding-left: Theme.space-16;
-                                            padding-right: Theme.space-16;
-                                            alignment: center;
+                                            spacing: Theme.space-6;
+                                            alignment: start;
 
                                             Text {
-                                                text: root.local-action-label;
+                                                text: qi.display-name;
                                                 font-size: Theme.type-label.size;
                                                 font-weight: 600;
-                                                color: root.local-selected-ready ? Theme.ink-primary : Theme.white;
-                                                horizontal-alignment: center;
+                                                color: Theme.ink-primary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: qi.precision-label;
+                                                font-size: Theme.type-caption.size;
+                                                font-family: Theme.font-mono;
+                                                color: Theme.ink-muted;
                                                 vertical-alignment: center;
                                             }
                                         }
 
-                                        dl-btn-touch := TouchArea {
-                                            clicked => {
-                                                root.start-local-setup();
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+                                            alignment: end;
+
+                                            Text {
+                                                text: qi.is-active ? qi.progress-label : qi.status-label;
+                                                font-size: Theme.type-caption.size;
+                                                font-family: Theme.font-mono;
+                                                font-weight: 600;
+                                                color: qi.is-error ? Theme.error-soft : (qi.is-done ? Theme.success : (qi.is-active ? (qi.progress-pct >= 0.9 ? Theme.success : Theme.accent) : Theme.ink-secondary));
+                                                vertical-alignment: center;
+                                            }
+
+                                            if qi.is-active || qi.is-queued : Rectangle {
+                                                height: 22px;
+                                                border-radius: Theme.radius-sm;
+                                                background: rm-q-touch.has-hover ? Theme.danger-hover : transparent;
+
+                                                HorizontalLayout {
+                                                    padding-left: Theme.space-6;
+                                                    padding-right: Theme.space-6;
+                                                    alignment: center;
+                                                    Text {
+                                                        text: qi.is-active ? "Cancel" : "Remove";
+                                                        font-size: Theme.type-caption.size;
+                                                        color: Theme.ink-muted;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                rm-q-touch := TouchArea {
+                                                    clicked => {
+                                                        root.cancel-local-queue-item(qi.job-id);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
 
-                                    if root.local-selected-ready : HorizontalLayout {
-                                        spacing: Theme.space-8;
-                                        alignment: end;
-
-                                        Text {
-                                            text: root.local-engine-badge;
-                                            font-size: Theme.type-caption.size;
-                                            font-family: Theme.font-mono;
-                                            color: Theme.success;
-                                            vertical-alignment: center;
-                                        }
+                                    if qi.is-active : Rectangle {
+                                        height: 4px;
+                                        border-radius: Theme.radius-pill;
+                                        background: Theme.sunken-bg;
+                                        clip: true;
 
                                         Rectangle {
-                                            height: 32px;
-                                            border-radius: Theme.radius-sm;
-                                            background: del-touch.pressed ? Theme.danger-pressed : (del-touch.has-hover ? Theme.danger-hover : Theme.sunken-bg);
-                                            border-width: 1px;
-                                            border-color: Theme.line;
-
-                                            HorizontalLayout {
-                                                padding-left: Theme.space-12;
-                                                padding-right: Theme.space-12;
-                                                alignment: center;
-                                                Text {
-                                                    text: "Delete";
-                                                    font-size: Theme.type-caption.size;
-                                                    color: Theme.error-soft;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-
-                                            del-touch := TouchArea {
-                                                clicked => {
-                                                    root.delete-local-model();
-                                                }
-                                            }
+                                            x: 0px;
+                                            y: 0px;
+                                            height: parent.height;
+                                            width: parent.width * Math.min(1.0, Math.max(0.0, qi.progress-pct));
+                                            border-radius: Theme.radius-pill;
+                                            background: qi.progress-pct >= 0.9 ? Theme.success : Theme.action-bg;
                                         }
+                                    }
+
+                                    if qi.detail != "" : Text {
+                                        text: qi.detail;
+                                        font-size: Theme.type-caption.size;
+                                        font-family: qi.is-active ? Theme.font-mono : Theme.font-sans;
+                                        color: qi.is-error ? Theme.error-soft : Theme.ink-muted;
+                                        wrap: word-wrap;
                                     }
                                 }
                             }
@@ -2396,11 +2985,11 @@ export component StudioWindow inherits Window {
                                     }
                                 }
 
-                                // Model selector row
+                                // Model selector (ranked highest accuracy first)
                                 VerticalLayout {
                                     spacing: Theme.space-8;
                                     Text {
-                                        text: "TARGET MODEL";
+                                        text: "TARGET MODEL (RANKED BY ACCURACY)";
                                         font-size: Theme.type-eyebrow.size;
                                         font-weight: 700;
                                         font-family: Theme.font-mono;
@@ -2408,124 +2997,106 @@ export component StudioWindow inherits Window {
                                         letter-spacing: 0.5px;
                                     }
 
-                                    if root.post-process-llm-provider == "groq" : HorizontalLayout {
-                                        spacing: Theme.space-8;
-                                        // Qwen 3.8 27B
-                                        Rectangle {
-                                            height: 32px;
+                                    if root.post-process-llm-provider == "groq" : VerticalLayout {
+                                        spacing: Theme.space-6;
+                                        for gm in [
+                                            { id: "openai/gpt-oss-120b", rank: "#1", note: "Highest accuracy · ~500 tok/s · $0.33/$0.71" },
+                                            { id: "qwen/qwen3.8-27b", rank: "#2", note: "Multimodal · ~450 tok/s · $0.80/$4.00" },
+                                            { id: "openai/gpt-oss-20b", rank: "#3", note: "Fastest · ~1,000 tok/s · $0.17/$0.36" },
+                                        ] : Rectangle {
+                                            height: 34px;
                                             border-radius: Theme.radius-sm;
-                                            background: root.post-process-llm-model == "qwen/qwen3.8-27b" ? Theme.selected-bg : Theme.chrome-bg;
+                                            background: root.post-process-llm-model == gm.id ? Theme.selected-bg : Theme.chrome-bg;
                                             border-width: 1px;
-                                            border-color: root.post-process-llm-model == "qwen/qwen3.8-27b" ? Theme.accent : Theme.line;
-                                            horizontal-stretch: 1;
-                                            Text {
-                                                text: "qwen/qwen3.8-27b (Recommended)";
-                                                font-size: Theme.type-body.size;
-                                                font-family: Theme.font-mono;
-                                                font-weight: root.post-process-llm-model == "qwen/qwen3.8-27b" ? 600 : 400;
-                                                color: root.post-process-llm-model == "qwen/qwen3.8-27b" ? Theme.accent : Theme.ink-primary;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                            TouchArea {
-                                                clicked => {
-                                                    root.set-post-process-model("qwen/qwen3.8-27b");
+                                            border-color: root.post-process-llm-model == gm.id ? Theme.accent : Theme.line;
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                alignment: space-between;
+                                                spacing: Theme.space-8;
+                                                HorizontalLayout {
+                                                    spacing: Theme.space-8;
+                                                    alignment: start;
+                                                    Text {
+                                                        text: gm.rank;
+                                                        font-size: Theme.type-caption.size;
+                                                        font-family: Theme.font-mono;
+                                                        font-weight: 700;
+                                                        color: root.post-process-llm-model == gm.id ? Theme.accent : Theme.ink-muted;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Text {
+                                                        text: gm.id;
+                                                        font-size: Theme.type-label.size;
+                                                        font-family: Theme.font-mono;
+                                                        font-weight: root.post-process-llm-model == gm.id ? 600 : 400;
+                                                        color: root.post-process-llm-model == gm.id ? Theme.accent : Theme.ink-primary;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: gm.note;
+                                                    font-size: Theme.type-caption.size;
+                                                    color: Theme.ink-secondary;
+                                                    vertical-alignment: center;
                                                 }
                                             }
-                                        }
-                                        // GPT-OSS 120B
-                                        Rectangle {
-                                            height: 32px;
-                                            border-radius: Theme.radius-sm;
-                                            background: root.post-process-llm-model == "openai/gpt-oss-120b" ? Theme.selected-bg : Theme.chrome-bg;
-                                            border-width: 1px;
-                                            border-color: root.post-process-llm-model == "openai/gpt-oss-120b" ? Theme.accent : Theme.line;
-                                            horizontal-stretch: 1;
-                                            Text {
-                                                text: "openai/gpt-oss-120b";
-                                                font-size: Theme.type-body.size;
-                                                font-family: Theme.font-mono;
-                                                font-weight: root.post-process-llm-model == "openai/gpt-oss-120b" ? 600 : 400;
-                                                color: root.post-process-llm-model == "openai/gpt-oss-120b" ? Theme.accent : Theme.ink-primary;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
                                             TouchArea {
                                                 clicked => {
-                                                    root.set-post-process-model("openai/gpt-oss-120b");
+                                                    root.set-post-process-model(gm.id);
                                                 }
                                             }
                                         }
                                     }
 
-                                    if root.post-process-llm-provider == "gemini" : HorizontalLayout {
-                                        spacing: Theme.space-8;
-                                        // Gemini 2.5 Flash
-                                        Rectangle {
-                                            height: 32px;
+                                    if root.post-process-llm-provider == "gemini" : VerticalLayout {
+                                        spacing: Theme.space-6;
+                                        for gm in [
+                                            { id: "gemini-4-neon", rank: "#1", note: "Highest accuracy · $3.00/$15.00" },
+                                            { id: "gemini-helium", rank: "#2", note: "Latest fast · $1.50/$7.50" },
+                                            { id: "gemini-3.8-flash", rank: "#3", note: "GA balanced · Low latency" },
+                                            { id: "gemini-3.5-flash-lite", rank: "#4", note: "Fastest & cheapest · $0.30/$2.50" },
+                                        ] : Rectangle {
+                                            height: 34px;
                                             border-radius: Theme.radius-sm;
-                                            background: root.post-process-llm-model == "gemini-2.5-flash" ? Theme.selected-bg : Theme.chrome-bg;
+                                            background: root.post-process-llm-model == gm.id ? Theme.selected-bg : Theme.chrome-bg;
                                             border-width: 1px;
-                                            border-color: root.post-process-llm-model == "gemini-2.5-flash" ? Theme.accent : Theme.line;
-                                            horizontal-stretch: 1;
-                                            Text {
-                                                text: "gemini-2.5-flash (Fastest)";
-                                                font-size: Theme.type-body.size;
-                                                font-family: Theme.font-mono;
-                                                font-weight: root.post-process-llm-model == "gemini-2.5-flash" ? 600 : 400;
-                                                color: root.post-process-llm-model == "gemini-2.5-flash" ? Theme.accent : Theme.ink-primary;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                            TouchArea {
-                                                clicked => {
-                                                    root.set-post-process-model("gemini-2.5-flash");
+                                            border-color: root.post-process-llm-model == gm.id ? Theme.accent : Theme.line;
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                alignment: space-between;
+                                                spacing: Theme.space-8;
+                                                HorizontalLayout {
+                                                    spacing: Theme.space-8;
+                                                    alignment: start;
+                                                    Text {
+                                                        text: gm.rank;
+                                                        font-size: Theme.type-caption.size;
+                                                        font-family: Theme.font-mono;
+                                                        font-weight: 700;
+                                                        color: root.post-process-llm-model == gm.id ? Theme.accent : Theme.ink-muted;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Text {
+                                                        text: gm.id;
+                                                        font-size: Theme.type-label.size;
+                                                        font-family: Theme.font-mono;
+                                                        font-weight: root.post-process-llm-model == gm.id ? 600 : 400;
+                                                        color: root.post-process-llm-model == gm.id ? Theme.accent : Theme.ink-primary;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: gm.note;
+                                                    font-size: Theme.type-caption.size;
+                                                    color: Theme.ink-secondary;
+                                                    vertical-alignment: center;
                                                 }
                                             }
-                                        }
-                                        // Gemini 2.5 Pro
-                                        Rectangle {
-                                            height: 32px;
-                                            border-radius: Theme.radius-sm;
-                                            background: root.post-process-llm-model == "gemini-2.5-pro" ? Theme.selected-bg : Theme.chrome-bg;
-                                            border-width: 1px;
-                                            border-color: root.post-process-llm-model == "gemini-2.5-pro" ? Theme.accent : Theme.line;
-                                            horizontal-stretch: 1;
-                                            Text {
-                                                text: "gemini-2.5-pro (High Limits)";
-                                                font-size: Theme.type-body.size;
-                                                font-family: Theme.font-mono;
-                                                font-weight: root.post-process-llm-model == "gemini-2.5-pro" ? 600 : 400;
-                                                color: root.post-process-llm-model == "gemini-2.5-pro" ? Theme.accent : Theme.ink-primary;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
                                             TouchArea {
                                                 clicked => {
-                                                    root.set-post-process-model("gemini-2.5-pro");
-                                                }
-                                            }
-                                        }
-                                        // Gemini 2.0 Flash
-                                        Rectangle {
-                                            height: 32px;
-                                            border-radius: Theme.radius-sm;
-                                            background: root.post-process-llm-model == "gemini-2.0-flash" ? Theme.selected-bg : Theme.chrome-bg;
-                                            border-width: 1px;
-                                            border-color: root.post-process-llm-model == "gemini-2.0-flash" ? Theme.accent : Theme.line;
-                                            horizontal-stretch: 1;
-                                            Text {
-                                                text: "gemini-2.0-flash";
-                                                font-size: Theme.type-body.size;
-                                                font-family: Theme.font-mono;
-                                                font-weight: root.post-process-llm-model == "gemini-2.0-flash" ? 600 : 400;
-                                                color: root.post-process-llm-model == "gemini-2.0-flash" ? Theme.accent : Theme.ink-primary;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                            TouchArea {
-                                                clicked => {
-                                                    root.set-post-process-model("gemini-2.0-flash");
+                                                    root.set-post-process-model(gm.id);
                                                 }
                                             }
                                         }
@@ -2647,6 +3218,433 @@ export component StudioWindow inherits Window {
                         font-size: Theme.type-label.size;
                         color: root.provider-status-ok ? Theme.success : Theme.error-soft;
                         wrap: word-wrap;
+                    }
+
+                    // =================================================================
+                    // CUSTOM DICTIONARY & ON-DEMAND AUTO-LEARN (Below fold -> zero golden shift)
+                    // =================================================================
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            SectionHeader {
+                                title: "CUSTOM DICTIONARY & AUTO-LEARN";
+                                subtitle: "Bias ASR prompts & local phonetic repair, and capture corrections made after paste or in Dictations.";
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            InfoTooltip {
+                                align-right: true;
+                                tip: "Leave Misheard blank to add a Vocabulary term (used for both cloud ASR prompts and guarded phonetic repair). Auto-learn observes edits inside Dictations or classic Win32 fields without idle polling.";
+                            }
+                        }
+                    }
+
+                    dictionary_card := Rectangle {
+                        background: Theme.card-bg;
+                        border-radius: Theme.radius-lg;
+                        border-width: 1px;
+                        border-color: Theme.line;
+
+                        VerticalLayout {
+                            padding: Theme.space-24;
+                            spacing: Theme.space-16;
+
+                            // Auto-Learn toggle row
+                            StudioPreferenceRow {
+                                title: "Auto-Learn from Corrections";
+                                description: "Suggests vocabulary or rules when you fix a transcript in Dictations or editable Win32 fields";
+                                row-hovered: auto_learn_touch.has-hover;
+
+                                auto_learn_switch := SottoSwitch {
+                                    checked: root.auto-learn-enabled;
+                                    external-touch: true;
+                                    controlled: true;
+                                    hovered: auto_learn_touch.has-hover;
+                                    toggled => {
+                                        root.toggle-auto-learn();
+                                    }
+
+                                    auto_learn_touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.toggle-auto-learn();
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Pending suggestions queue
+                            if root.learned-suggestions.length > 0 : VerticalLayout {
+                                spacing: Theme.space-8;
+
+                                Rectangle { height: 1px; background: Theme.line; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: "PENDING AUTO-LEARN SUGGESTIONS";
+                                        font-size: Theme.type-eyebrow.size;
+                                        font-weight: 700;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.ink-secondary;
+                                        letter-spacing: 0.5px;
+                                    }
+                                    Text {
+                                        text: root.learned-suggestions.length + " pending";
+                                        font-size: Theme.type-caption.size;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.accent;
+                                    }
+                                }
+
+                                for sug in root.learned-suggestions : Rectangle {
+                                    height: 38px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.selected-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-deep;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-12;
+                                        padding-right: Theme.space-8;
+                                        spacing: Theme.space-8;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+                                            alignment: start;
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: Theme.chrome-bg;
+                                                    border-width: 1px;
+                                                    border-color: Theme.accent;
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-6;
+                                                        padding-right: Theme.space-6;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: sug.is-vocab ? "VOCAB" : "RULE";
+                                                            font-size: Theme.type-meta.size;
+                                                            font-weight: 700;
+                                                            font-family: Theme.font-mono;
+                                                            color: Theme.accent;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: sug.is-vocab ? sug.to : (sug.from + " → " + sug.to);
+                                                font-size: Theme.type-body.size;
+                                                font-weight: 600;
+                                                color: Theme.ink-primary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if sug.sample-misheard != "" && sug.is-vocab : Text {
+                                                text: "(from \"" + sug.sample-misheard + "\")";
+                                                font-size: Theme.type-caption.size;
+                                                color: Theme.ink-muted;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: sug.hits + "x";
+                                                font-size: Theme.type-meta.size;
+                                                font-family: Theme.font-mono;
+                                                color: Theme.ink-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-6;
+                                            alignment: end;
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 64px;
+                                                    height: 26px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: accept_sug_touch.pressed ? Theme.action-pressed : (accept_sug_touch.has-hover ? Theme.accent-deep : Theme.action-bg);
+                                                    Text {
+                                                        text: "Keep";
+                                                        font-size: Theme.type-label.size;
+                                                        font-weight: 600;
+                                                        color: Theme.white;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    accept_sug_touch := TouchArea {
+                                                        clicked => {
+                                                            root.accept-learned-suggestion(sug.id);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 28px;
+                                                    height: 26px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: dismiss_sug_touch.has-hover ? Theme.danger-hover : Theme.chrome-bg;
+                                                    border-width: 1px;
+                                                    border-color: dismiss_sug_touch.has-hover ? Theme.danger : Theme.line;
+                                                    Text {
+                                                        text: "✕";
+                                                        font-size: Theme.type-label.size;
+                                                        color: dismiss_sug_touch.has-hover ? Theme.danger : Theme.ink-muted;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    dismiss_sug_touch := TouchArea {
+                                                        clicked => {
+                                                            root.dismiss-learned-suggestion(sug.id);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.line; }
+
+                            // Manual Add Form Row
+                            HorizontalLayout {
+                                spacing: Theme.space-8;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.input-bg;
+                                    border-width: 1px;
+                                    border-color: dict_from_in.has-focus ? Theme.accent : Theme.line;
+
+                                    if root.dict-new-from == "" : Text {
+                                        x: Theme.space-12;
+                                        width: parent.width - Theme.space-24;
+                                        height: 100%;
+                                        text: "Misheard (optional)";
+                                        font-size: Theme.type-body.size;
+                                        color: Theme.ink-muted;
+                                        vertical-alignment: center;
+                                    }
+
+                                    dict_from_in := TextInput {
+                                        x: Theme.space-12;
+                                        width: parent.width - Theme.space-24;
+                                        height: 100%;
+                                        text <=> root.dict-new-from;
+                                        font-size: Theme.type-body.size;
+                                        color: Theme.ink-primary;
+                                        selection-background-color: Theme.accent;
+                                        selection-foreground-color: Theme.white;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                    }
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 2;
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.input-bg;
+                                    border-width: 1px;
+                                    border-color: dict_to_in.has-focus ? Theme.accent : Theme.line;
+
+                                    if root.dict-new-to == "" : Text {
+                                        x: Theme.space-12;
+                                        width: parent.width - Theme.space-24;
+                                        height: 100%;
+                                        text: "Correct word / term (e.g. Sotto, TensorRT)";
+                                        font-size: Theme.type-body.size;
+                                        color: Theme.ink-muted;
+                                        vertical-alignment: center;
+                                    }
+
+                                    dict_to_in := TextInput {
+                                        x: Theme.space-12;
+                                        width: parent.width - Theme.space-24;
+                                        height: 100%;
+                                        text <=> root.dict-new-to;
+                                        font-size: Theme.type-body.size;
+                                        color: Theme.ink-primary;
+                                        selection-background-color: Theme.accent;
+                                        selection-foreground-color: Theme.white;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        accepted => {
+                                            if (root.dict-new-to != "") {
+                                                root.add-dictionary-entry(root.dict-new-from, root.dict-new-to);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 96px;
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: root.dict-new-to != ""
+                                        ? (dict_add_touch.pressed ? Theme.action-pressed : (dict_add_touch.has-hover ? Theme.accent-deep : Theme.action-bg))
+                                        : Theme.chrome-bg;
+                                    border-width: 1px;
+                                    border-color: root.dict-new-to != "" ? Theme.accent : Theme.line;
+
+                                    Text {
+                                        text: "+ Add";
+                                        font-size: Theme.type-label.size;
+                                        font-weight: 600;
+                                        color: root.dict-new-to != "" ? Theme.white : Theme.ink-muted;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    dict_add_touch := TouchArea {
+                                        enabled: root.dict-new-to != "";
+                                        clicked => {
+                                            root.add-dictionary-entry(root.dict-new-from, root.dict-new-to);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.dict-status != "" : Text {
+                                text: root.dict-status;
+                                font-size: Theme.type-caption.size;
+                                color: root.dict-status-ok ? Theme.success : Theme.error-soft;
+                                wrap: word-wrap;
+                            }
+
+                            // Saved entries list
+                            if root.dictionary-entries.length > 0 : VerticalLayout {
+                                spacing: Theme.space-8;
+
+                                Text {
+                                    text: "SAVED TERMS & RULES (" + root.dictionary-entries.length + ")";
+                                    font-size: Theme.type-eyebrow.size;
+                                    font-weight: 700;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.ink-secondary;
+                                    letter-spacing: 0.5px;
+                                }
+
+                                for entry in root.dictionary-entries : Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.chrome-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-12;
+                                        padding-right: Theme.space-8;
+                                        spacing: Theme.space-8;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+                                            alignment: start;
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: entry.is-vocab ? Theme.selected-bg : Theme.sunken-bg;
+                                                    border-width: 1px;
+                                                    border-color: entry.is-vocab ? Theme.accent-deep : Theme.line;
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-6;
+                                                        padding-right: Theme.space-6;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: entry.is-vocab ? "VOCAB" : "RULE";
+                                                            font-size: Theme.type-meta.size;
+                                                            font-weight: 600;
+                                                            font-family: Theme.font-mono;
+                                                            color: entry.is-vocab ? Theme.accent : Theme.ink-secondary;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if entry.is-auto : VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: Theme.radius-sm;
+                                                    background: Theme.rec-idle-bg;
+                                                    border-width: 1px;
+                                                    border-color: Theme.success-dim;
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.space-6;
+                                                        padding-right: Theme.space-6;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: "AUTO";
+                                                            font-size: Theme.type-meta.size;
+                                                            font-weight: 600;
+                                                            font-family: Theme.font-mono;
+                                                            color: Theme.success;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: entry.is-vocab ? entry.to : (entry.from + " → " + entry.to);
+                                                font-size: Theme.type-body.size;
+                                                color: Theme.ink-primary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 28px;
+                                                height: 28px;
+                                                border-radius: Theme.radius-sm;
+                                                background: dict_del_touch.has-hover ? Theme.danger-hover : transparent;
+                                                border-width: dict_del_touch.has-hover ? 1px : 0px;
+                                                border-color: Theme.danger;
+
+                                                Image {
+                                                    source: @image-url("../assets/icons/trash.svg");
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    colorize: dict_del_touch.has-hover ? Theme.danger : Theme.ink-muted;
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
+                                                }
+
+                                                dict_del_touch := TouchArea {
+                                                    clicked => {
+                                                        root.remove-dictionary-entry(entry.from, entry.to);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3657,6 +4655,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 84px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: root.is-recording-key && root.recording-slot == 0 ? Theme.rec-arm-bg : (rec_p_touch.has-hover ? Theme.line : Theme.chrome-bg);
                                     border-width: 1px;
@@ -3676,7 +4675,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     rec_p_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             if (root.is-recording-key && root.recording-slot == 0) {
                                                 root.stop-recording-key();
@@ -3690,6 +4690,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 98px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: reset_p_touch.has-hover ? Theme.line : Theme.chrome-bg;
                                     border-width: 1px;
@@ -3709,7 +4710,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     reset_p_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             root.reset-trigger(0);
                                         }
@@ -3728,6 +4730,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 84px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: root.is-recording-key && root.recording-slot == 1 ? Theme.rec-arm-bg : (rec_s_touch.has-hover ? Theme.line : Theme.chrome-bg);
                                     border-width: 1px;
@@ -3747,7 +4750,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     rec_s_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             if (root.is-recording-key && root.recording-slot == 1) {
                                                 root.stop-recording-key();
@@ -3761,6 +4765,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 98px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: clear_s_touch.has-hover ? Theme.line : Theme.chrome-bg;
                                     border-width: 1px;
@@ -3780,7 +4785,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     clear_s_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             root.reset-trigger(1);
                                         }
@@ -3799,18 +4805,18 @@ export component StudioWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 Text {
-                                    text: "Mouse hook: " + (root.mouse-hook-ready ? "ready" : "unavailable");
+                                    text: root.platform-hotkeys-supported ? ("Mouse hook: " + (root.mouse-hook-ready ? "ready" : "unavailable")) : "Global hotkeys: Windows only (use pill click)";
                                     font-size: Theme.type-caption.size;
                                     font-weight: Theme.type-caption.weight;
                                     font-family: Theme.font-mono;
-                                    color: root.mouse-hook-ready ? Theme.ink-secondary : Theme.warning-soft;
+                                    color: root.platform-hotkeys-supported ? (root.mouse-hook-ready ? Theme.ink-secondary : Theme.warning-soft) : Theme.ink-secondary;
                                     vertical-alignment: center;
                                 }
                             }
 
                             mouse-poll-timer := Timer {
                                 interval: 1500ms;
-                                running: true;
+                                running: root.platform-hotkeys-supported && root.active-tab == 2;
                                 triggered => {
                                     root.poll-mouse-hook();
                                 }
@@ -3891,6 +4897,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 84px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: root.is-recording-key && root.recording-slot == 2 ? Theme.rec-arm-bg : (rec_cp_touch.has-hover ? Theme.line : Theme.chrome-bg);
                                     border-width: 1px;
@@ -3910,7 +4917,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     rec_cp_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             if (root.is-recording-key && root.recording-slot == 2) {
                                                 root.stop-recording-key();
@@ -3924,6 +4932,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 98px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: reset_cp_touch.has-hover ? Theme.line : Theme.chrome-bg;
                                     border-width: 1px;
@@ -3943,7 +4952,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     reset_cp_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             root.reset-trigger(2);
                                         }
@@ -3962,6 +4972,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 84px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: root.is-recording-key && root.recording-slot == 3 ? Theme.rec-arm-bg : (rec_cs_touch.has-hover ? Theme.line : Theme.chrome-bg);
                                     border-width: 1px;
@@ -3981,7 +4992,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     rec_cs_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             if (root.is-recording-key && root.recording-slot == 3) {
                                                 root.stop-recording-key();
@@ -3995,6 +5007,7 @@ export component StudioWindow inherits Window {
                                 Rectangle {
                                     width: 98px;
                                     height: 34px;
+                                    opacity: root.platform-hotkeys-supported ? 1.0 : 0.45;
                                     border-radius: Theme.radius-md;
                                     background: clear_cs_touch.has-hover ? Theme.line : Theme.chrome-bg;
                                     border-width: 1px;
@@ -4014,7 +5027,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     clear_cs_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-hotkeys-supported;
+                                        mouse-cursor: root.platform-hotkeys-supported ? pointer : default;
                                         clicked => {
                                             root.reset-trigger(3);
                                         }
@@ -4082,11 +5096,12 @@ export component StudioWindow inherits Window {
                             // Launch on Startup Toggle Row (slintcn StudioPreferenceRow + SottoSwitch)
                             StudioPreferenceRow {
                                 title: "Launch on System Startup";
-                                description: "Automatically start Sotto in the system tray when signing in";
-                                row-hovered: startup_touch.has-hover;
+                                description: root.platform-startup-supported ? "Automatically start Sotto in the system tray when signing in" : "Windows only (not yet implemented on this OS)";
+                                row-hovered: root.platform-startup-supported && startup_touch.has-hover;
 
                                 startup_switch := SottoSwitch {
                                     checked: root.launch-on-startup;
+                                    disabled: !root.platform-startup-supported;
                                     external-touch: true;
                                     controlled: true;
                                     hovered: startup_touch.has-hover;
@@ -4095,7 +5110,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     startup_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-startup-supported;
+                                        mouse-cursor: root.platform-startup-supported ? pointer : default;
                                         clicked => {
                                             root.toggle-launch-on-startup();
                                         }
@@ -4106,7 +5122,82 @@ export component StudioWindow inherits Window {
                     }
 
                     // =================================================================
-                    // BOX 5: FEEDBACK & MEDIA CARD
+                    // BOX 5: AUTO-LEARN & DICTIONARY PERMISSIONS CARD
+                    // =================================================================
+                    auto_learn_card := Rectangle {
+                        background: Theme.card-bg;
+                        border-radius: Theme.radius-lg;
+                        border-width: 1px;
+                        border-color: Theme.line;
+
+                        // Specular Top Sheen
+                        Rectangle {
+                            y: 1px; x: 12px; width: parent.width - 24px; height: 1px;
+                            background: Theme.white; opacity: 0.08;
+                        }
+
+                        VerticalLayout {
+                            padding: Theme.space-24;
+                            spacing: Theme.space-12;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: Theme.space-4;
+                                    Text {
+                                        text: "AUTO-LEARN & DICTIONARY";
+                                        font-size: Theme.type-label.size;
+                                        font-weight: 600;
+                                        color: Theme.ink-primary;
+                                        font-family: Theme.font-mono;
+                                        letter-spacing: 0.5px;
+                                    }
+                                    Text {
+                                        text: "Automatic dictionary persistence for captured corrections";
+                                        font-size: Theme.type-label.size;
+                                        font-weight: Theme.type-label.weight;
+                                        color: Theme.ink-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    InfoTooltip {
+                                        align-right: true;
+                                        tip: "When off, fixes queue for Keep/Dismiss review. When on, newly captured fixes (excluding deletions, common prose edits, and URLs) are added immediately with an AUTO badge.";
+                                    }
+                                }
+                            }
+
+                            StudioPreferenceRow {
+                                title: "Auto-Add to Dictionary";
+                                description: root.auto-learn-enabled
+                                    ? "Automatically save newly learned corrections instead of asking Keep or Dismiss"
+                                    : "Auto-Learn from Corrections is paused in Providers — enable it there to auto-add edits";
+                                row-hovered: auto_add_learned_touch.has-hover;
+
+                                auto_add_learned_switch := SottoSwitch {
+                                    checked: root.auto-learn-auto-add;
+                                    external-touch: true;
+                                    controlled: true;
+                                    hovered: auto_add_learned_touch.has-hover;
+                                    toggled => {
+                                        root.toggle-auto-add-learned();
+                                    }
+
+                                    auto_add_learned_touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.toggle-auto-add-learned();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // =================================================================
+                    // BOX 6: FEEDBACK & MEDIA CARD
                     // =================================================================
                     feedback_card := Rectangle {
                         background: Theme.card-bg;
@@ -4155,11 +5246,12 @@ export component StudioWindow inherits Window {
                             // Start / stop chimes
                             StudioPreferenceRow {
                                 title: "Start & Stop Chimes";
-                                description: "Soft harmonic rising fifth (G4 → C5) on start, falling when stopped";
-                                row-hovered: chimes_touch.has-hover;
+                                description: root.platform-chimes-supported ? "Soft harmonic rising fifth (G4 → C5) on start, falling when stopped" : "Windows only (not yet implemented on this OS)";
+                                row-hovered: root.platform-chimes-supported && chimes_touch.has-hover;
 
                                 chimes_switch := SottoSwitch {
                                     checked: root.chimes-enabled;
+                                    disabled: !root.platform-chimes-supported;
                                     external-touch: true;
                                     controlled: true;
                                     hovered: chimes_touch.has-hover;
@@ -4168,7 +5260,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     chimes_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-chimes-supported;
+                                        mouse-cursor: root.platform-chimes-supported ? pointer : default;
                                         clicked => {
                                             root.toggle-chimes();
                                         }
@@ -4179,11 +5272,12 @@ export component StudioWindow inherits Window {
                             // Media pause / resume
                             StudioPreferenceRow {
                                 title: "Pause Media While Dictating";
-                                description: "Pauses non-call playback for the take and resumes after text is injected";
-                                row-hovered: media_pause_touch.has-hover;
+                                description: root.platform-media-pause-supported ? "Pauses non-call playback for the take and resumes after text is injected" : "Windows only (not yet implemented on this OS)";
+                                row-hovered: root.platform-media-pause-supported && media_pause_touch.has-hover;
 
                                 media_pause_switch := SottoSwitch {
                                     checked: root.media-pause-enabled;
+                                    disabled: !root.platform-media-pause-supported;
                                     external-touch: true;
                                     controlled: true;
                                     hovered: media_pause_touch.has-hover;
@@ -4192,7 +5286,8 @@ export component StudioWindow inherits Window {
                                     }
 
                                     media_pause_touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.platform-media-pause-supported;
+                                        mouse-cursor: root.platform-media-pause-supported ? pointer : default;
                                         clicked => {
                                             root.toggle-media-pause();
                                         }
@@ -4276,6 +5371,546 @@ export component StudioWindow inherits Window {
                 }
             }
         }
+
+            // =====================================================================
+            // TAB 3: ABOUT, RELEASE CHANNEL & OTA UPDATES
+            // =====================================================================
+            about_container := Rectangle {
+                visible: root.active-tab == 3;
+                width: parent.width;
+                height: parent.height;
+                clip: true;
+
+                about_flick := Flickable {
+                    width: root.about-can-scroll ? (parent.width - Theme.space-16) : parent.width;
+                    height: parent.height;
+                    content-height: root.about-content-height;
+                    content-y: root.about-viewport-y;
+                    interactive: false;
+
+                    about_content_layout := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        spacing: Theme.space-24;
+                        padding-right: Theme.space-0;
+                        padding-bottom: Theme.space-32;
+
+                        // Section header
+                        SectionHeader {
+                            title: "ABOUT SOTTO";
+                            subtitle: "Version identity, release channel isolation, and background updates.";
+                        }
+
+                        // CARD 1: VERSION & CHANNEL IDENTITY
+                        about_version_card := Rectangle {
+                            background: Theme.card-bg;
+                            border-radius: Theme.radius-lg;
+                            border-width: 1px;
+                            border-color: Theme.line;
+
+                            // Specular Top Sheen
+                            Rectangle {
+                                y: 1px; x: 12px; width: parent.width - 24px; height: 1px;
+                                background: Theme.white; opacity: 0.08;
+                            }
+
+                            VerticalLayout {
+                                padding: Theme.space-24;
+                                spacing: Theme.space-16;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: Theme.space-16;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: Theme.space-4;
+
+                                        Text {
+                                            text: "Sotto Desktop";
+                                            font-size: Theme.type-label.size;
+                                            font-weight: Theme.type-label.weight;
+                                            color: Theme.ink-muted;
+                                        }
+
+                                        Text {
+                                            text: "v" + root.about-version;
+                                            font-size: Theme.type-hero.size;
+                                            font-weight: 700;
+                                            color: Theme.ink-primary;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: Theme.radius-pill;
+                                            background: Theme.sunken-bg;
+                                            border-width: 1px;
+                                            border-color: root.about-is-staging ? Theme.amber-dot : Theme.accent;
+
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-12;
+                                                padding-right: Theme.space-12;
+                                                alignment: center;
+
+                                                Text {
+                                                    text: root.about-channel-badge;
+                                                    font-size: Theme.type-caption.size;
+                                                    font-weight: 600;
+                                                    color: root.about-is-staging ? Theme.amber-dot : Theme.accent;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Compact Build Metadata Strip
+                                Rectangle {
+                                    background: Theme.sunken-bg;
+                                    border-radius: Theme.radius-md;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    HorizontalLayout {
+                                        padding: Theme.space-16;
+                                        spacing: Theme.space-16;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Theme.space-4;
+                                            Text {
+                                                text: "UPDATE STREAM";
+                                                font-size: Theme.type-eyebrow.size;
+                                                font-weight: Theme.type-eyebrow.weight;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.ink-muted;
+                                            }
+                                            Text {
+                                                text: root.about-is-staging ? "Staging CI (staging-latest)" : "Stable Releases (latest)";
+                                                font-size: Theme.type-meta.size;
+                                                font-weight: 600;
+                                                color: Theme.ink-primary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Theme.space-4;
+                                            Text {
+                                                text: "COMMIT";
+                                                font-size: Theme.type-eyebrow.size;
+                                                font-weight: Theme.type-eyebrow.weight;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.ink-muted;
+                                            }
+                                            Text {
+                                                text: root.about-git-sha;
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.type-meta.size;
+                                                font-weight: 600;
+                                                color: Theme.ink-primary;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Theme.space-4;
+                                            Text {
+                                                text: "BUILT / BACKEND";
+                                                font-size: Theme.type-eyebrow.size;
+                                                font-weight: Theme.type-eyebrow.weight;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.ink-muted;
+                                            }
+                                            Text {
+                                                text: root.about-build-utc + " • " + root.about-backend;
+                                                font-size: Theme.type-meta.size;
+                                                font-weight: 500;
+                                                color: Theme.ink-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // CARD 2: OTA UPDATES & BACKGROUND AUTO-UPDATES
+                        about_updates_card := Rectangle {
+                            background: Theme.card-bg;
+                            border-radius: Theme.radius-lg;
+                            border-width: 1px;
+                            border-color: Theme.line;
+
+                            // Specular Top Sheen
+                            Rectangle {
+                                y: 1px; x: 12px; width: parent.width - 24px; height: 1px;
+                                background: Theme.white; opacity: 0.08;
+                            }
+
+                            VerticalLayout {
+                                padding: Theme.space-24;
+                                spacing: Theme.space-16;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: Theme.space-16;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: Theme.space-4;
+
+                                        Text {
+                                            text: "Software Updates";
+                                            font-size: Theme.type-title.size;
+                                            font-weight: Theme.type-title.weight;
+                                            color: Theme.ink-primary;
+                                        }
+
+                                        Text {
+                                            text: root.about-update-status-text;
+                                            font-size: Theme.type-label.size;
+                                            font-weight: Theme.type-label.weight;
+                                            color: (root.about-update-state == "up_to_date" || root.about-update-state == "ready") ? Theme.success : (root.about-update-state == "error" ? Theme.danger : Theme.ink-secondary);
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-8;
+
+                                            // Primary action when an update is available, downloading, or staged
+                                            if (root.about-update-state == "available" || root.about-update-state == "downloading" || root.about-update-state == "ready") : about_install_btn := Rectangle {
+                                                height: 34px;
+                                                min-width: 152px;
+                                                border-radius: Theme.radius-md;
+                                                background: root.about-update-state == "downloading" ? Theme.sunken-bg : (install_touch.pressed ? Theme.ink-alt : (install_touch.has-hover ? Theme.save-hover : Theme.ink-primary));
+                                                border-width: 1px;
+                                                border-color: root.about-update-state == "downloading" ? Theme.line : Theme.ink-alt;
+                                                animate background { duration: 120ms; }
+
+                                                HorizontalLayout {
+                                                    padding-left: Theme.space-16;
+                                                    padding-right: Theme.space-16;
+                                                    alignment: center;
+
+                                                    Text {
+                                                        text: root.about-update-state == "ready" ? "Update Now" : (root.about-update-state == "downloading" ? "Downloading..." : "Download & Update");
+                                                        font-size: Theme.type-label.size;
+                                                        font-weight: 600;
+                                                        color: root.about-update-state == "downloading" ? Theme.ink-muted : Theme.input-bg;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                install_touch := TouchArea {
+                                                    enabled: root.about-update-state != "downloading";
+                                                    mouse-cursor: root.about-update-state != "downloading" ? pointer : default;
+                                                    clicked => {
+                                                        root.install-or-restart-update();
+                                                    }
+                                                }
+                                            }
+
+                                            // Manual Check Button
+                                            about_check_btn := Rectangle {
+                                                height: 34px;
+                                                min-width: 136px;
+                                                border-radius: Theme.radius-md;
+                                                background: check_touch.pressed ? Theme.chrome-bg : (check_touch.has-hover ? Theme.row-hover-bg : Theme.sunken-bg);
+                                                border-width: 1px;
+                                                border-color: Theme.line-strong;
+                                                animate background { duration: 120ms; }
+
+                                                HorizontalLayout {
+                                                    padding-left: Theme.space-16;
+                                                    padding-right: Theme.space-16;
+                                                    alignment: center;
+
+                                                    Text {
+                                                        text: root.about-update-state == "checking" ? "Checking..." : "Check for Updates";
+                                                        font-size: Theme.type-label.size;
+                                                        font-weight: 600;
+                                                        color: root.about-update-state == "checking" || root.about-update-state == "downloading" ? Theme.ink-muted : Theme.ink-primary;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                check_touch := TouchArea {
+                                                    enabled: root.about-update-state != "checking" && root.about-update-state != "downloading";
+                                                    mouse-cursor: (root.about-update-state != "checking" && root.about-update-state != "downloading") ? pointer : default;
+                                                    clicked => {
+                                                        root.check-for-updates();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Download Progress Track
+                                if (root.about-update-state == "downloading") : Rectangle {
+                                    height: 6px;
+                                    border-radius: Theme.radius-pill;
+                                    background: Theme.sunken-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        height: parent.height;
+                                        width: parent.width * Math.max(0.02, Math.min(1.0, root.about-download-progress));
+                                        border-radius: Theme.radius-pill;
+                                        background: Theme.accent;
+                                        animate width { duration: 140ms; }
+                                    }
+                                }
+
+                                // Release Notes / Changelog Panel
+                                if (root.about-release-notes != "") : Rectangle {
+                                    background: Theme.sunken-bg;
+                                    border-radius: Theme.radius-md;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    VerticalLayout {
+                                        padding: Theme.space-16;
+                                        spacing: Theme.space-8;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text {
+                                                text: root.about-latest-version != "" ? ("WHAT'S NEW IN v" + root.about-latest-version) : "RELEASE NOTES";
+                                                font-size: Theme.type-eyebrow.size;
+                                                font-weight: Theme.type-eyebrow.weight;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.ink-muted;
+                                            }
+
+                                            if (root.about-release-url != "") : Text {
+                                                text: "View on GitHub";
+                                                font-size: Theme.type-caption.size;
+                                                font-weight: 600;
+                                                color: release_link_touch.has-hover ? Theme.ink-primary : Theme.accent;
+
+                                                release_link_touch := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.open-release-page();
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: root.about-release-notes;
+                                            font-size: Theme.type-meta.size;
+                                            font-weight: Theme.type-meta.weight;
+                                            color: Theme.ink-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Subtle Divider
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.line;
+                                }
+
+                                // Background Auto-Updates Switch
+                                StudioPreferenceRow {
+                                    title: "Background Auto-Updates";
+                                    description: "Download and apply channel updates automatically in the background after 5 minutes of idle, keeping your model warm.";
+                                    row-hovered: auto_update_touch.has-hover;
+
+                                    auto_update_switch := SottoSwitch {
+                                        checked: root.about-auto-update;
+                                        external-touch: true;
+                                        controlled: true;
+                                        hovered: auto_update_touch.has-hover;
+                                        toggled => {
+                                            root.toggle-auto-update();
+                                        }
+
+                                        auto_update_touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.toggle-auto-update();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Top Vignette Edge Shadow
+                Rectangle {
+                    y: 0px;
+                    x: 0px;
+                    width: parent.width;
+                    height: 18px;
+                    background: @linear-gradient(180deg, Theme.vignette 0%, transparent 100%);
+                    opacity: (root.about-scroll-progress > 0.01) ? 1.0 : 0.0;
+                    animate opacity { duration: 180ms; easing: ease-out; }
+                }
+
+                // Bottom Vignette Edge Shadow
+                Rectangle {
+                    y: parent.height - 18px;
+                    x: 0px;
+                    width: parent.width;
+                    height: 18px;
+                    background: @linear-gradient(0deg, Theme.vignette 0%, transparent 100%);
+                    opacity: (root.about-can-scroll && root.about-scroll-progress < 0.99) ? 1.0 : 0.0;
+                    animate opacity { duration: 180ms; easing: ease-out; }
+                }
+
+                // Scrollbar Indicator (Syncs with ABOUT_SCROLLER)
+                if (root.about-can-scroll) : Rectangle {
+                    x: parent.width - 6px;
+                    y: 4px;
+                    width: 4px;
+                    height: parent.height - 8px;
+                    background: transparent;
+
+                    about_thumb := Rectangle {
+                        width: 4px;
+                        height: Math.max(28px, (parent.height) * (parent.height / Math.max(1px, root.about-content-height)));
+                        y: root.about-scroll-progress * (parent.height - self.height);
+                        border-radius: Theme.radius-pill;
+                        background: root.about-is-scrolling ? Theme.ink-muted : Theme.line-strong;
+                        opacity: root.about-is-scrolling ? 0.9 : 0.4;
+                        animate opacity { duration: 200ms; }
+                        animate background { duration: 200ms; }
+                    }
+
+                    TouchArea {
+                        width: 24px;
+                        x: -10px;
+                        height: parent.height;
+
+                        moved => {
+                            if (self.pressed) {
+                                let thumb-h = about_thumb.height;
+                                let avail = parent.height - thumb-h;
+                                let norm_y = avail > 0px ? Math.min(1.0, Math.max(0.0, (self.mouse-y - thumb-h * 0.5) / avail)) : 0.0;
+                                root.about-drag-scroll(norm_y);
+                            }
+                        }
+                        clicked => {
+                            let thumb-h = about_thumb.height;
+                            let avail = parent.height - thumb-h;
+                            let norm_y = avail > 0px ? Math.min(1.0, Math.max(0.0, (self.mouse-y - thumb-h * 0.5) / avail)) : 0.0;
+                            root.about-drag-scroll(norm_y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Full-window always-on-top loading screen for on-click updates and post-update model warmup
+    if (root.update-overlay-active) : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.input-bg;
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: Theme.space-24;
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: Theme.space-8;
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 32px;
+                        height: 32px;
+                        source: @image-url("../assets/icons/sotto-tray-dark.svg");
+                        colorize: Theme.ink-primary;
+                        image-fit: contain;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 100px;
+                        height: 32px;
+                        source: @image-url("../assets/icons/sotto-wordmark.svg");
+                        colorize: Theme.ink-primary;
+                        image-fit: contain;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: Theme.space-8;
+                padding-left: Theme.space-24;
+                padding-right: Theme.space-24;
+
+                Text {
+                    text: root.update-overlay-title;
+                    font-size: Theme.type-hero.size;
+                    font-weight: Theme.type-hero.weight;
+                    color: Theme.ink-primary;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.update-overlay-stage;
+                    font-size: Theme.type-label.size;
+                    font-weight: Theme.type-label.weight;
+                    color: root.update-overlay-error ? Theme.danger : Theme.ink-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: Math.min(360px, root.width - 120px);
+                    height: 6px;
+                    border-radius: Theme.radius-pill;
+                    background: Theme.sunken-bg;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: parent.height;
+                        width: parent.width * Math.max(0.03, Math.min(1.0, root.update-overlay-progress));
+                        border-radius: Theme.radius-pill;
+                        background: root.update-overlay-error ? Theme.danger : Theme.accent;
+                        animate width { duration: 160ms; }
+                    }
+                }
+            }
         }
     }
 }

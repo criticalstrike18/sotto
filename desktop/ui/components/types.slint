@@ -34,6 +34,9 @@ export struct LocalModelItem {
     language-scope: string,
     param-summary: string,
     selected: bool,
+    is-active: bool,
+    has-deletable-variant: bool,
+    delete-prec-id: string,
     has-int8: bool,
     int8-badge: string,
     int8-downloaded: bool,
@@ -46,4 +49,56 @@ export struct LocalModelItem {
     fp32-badge: string,
     fp32-downloaded: bool,
     fp32-selected: bool,
+    has-q4f16: bool,
+    q4f16-badge: string,
+    q4f16-downloaded: bool,
+    q4f16-selected: bool,
+    has-q4: bool,
+    q4-badge: string,
+    q4-downloaded: bool,
+    q4-selected: bool,
+}
+
+export struct LocalDownloadQueueItem {
+    job-id: int,
+    model-id: string,
+    display-name: string,
+    precision-label: string,
+    backend-label: string,
+    status-label: string,
+    detail: string,
+    progress-pct: float,
+    progress-label: string,
+    is-active: bool,
+    is-queued: bool,
+    is-error: bool,
+    is-done: bool,
+}
+
+export struct InstalledLocalModelItem {
+    model-id: string,
+    display-name: string,
+    precision-id: string,
+    precision-label: string,
+    backend-label: string,
+    size-label: string,
+    is-active: bool,
+    has-trt-cache: bool,
+}
+
+export struct DictionaryEntryItem {
+    from: string,
+    to: string,
+    is-vocab: bool,
+    is-auto: bool,
+}
+
+export struct LearnedSuggestionItem {
+    id: string,
+    from: string,
+    to: string,
+    sample-misheard: string,
+    is-vocab: bool,
+    hits: int,
+    source-app: string,
 }

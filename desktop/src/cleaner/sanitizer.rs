@@ -57,20 +57,37 @@ static RE_FILLERS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(um+|uh+|uhm+|ah+|er+m*|hmm+)\b[,;.]?\s*").unwrap()
 });
 
+/// Returns true when a regex match starts directly after a hyphen (e.g., `"Mm-hmm."` / `"uh-huh"`),
+/// so hyphenated backchannels are never sliced into dangling `"Mm-"` fragments.
+#[inline]
+fn is_hyphen_joined(text: &str, byte_idx: usize) -> bool {
+    byte_idx > 0 && text.as_bytes()[byte_idx - 1] == b'-'
+}
 /// Precompiled regex to collapse consecutive whitespaces into a single space.
 static RE_SPACES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[ \t]{2,}").unwrap()
 });
 
-/// Precompiled regex for detecting and stripping trailing Whisper noise hallucinations
-/// (e.g. "thanks", "thank you", "thanks for watching", "please subscribe") appended
-/// at the end of a sentence during trailing microphone silence or room noise.
+/// Precompiled regex for detecting and stripping trailing noise/backchannel hallucinations
+/// (e.g. "thanks", "thanks for watching", "Mm-hmm.", "Mm.") appended at the end of a
+/// sentence during trailing microphone silence, breath, or room noise.
 static RE_TRAILING_HALLUCINATIONS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:,\s*|\.\s+|\s+)\b(?:thanks for watching(?: the video)?|thank you for watching(?: the video)?|please subscribe|subscribe to (?:the|my) channel|like and subscribe|see you (?:in the next video|next time|guys next time)|thank you so much|thank you|thanks|bye bye|bye|goodbye)\s*[\.!]?$").unwrap()
+    Regex::new(r"(?i)(?:,\s*|\.\s+|\?\s+|\!\s+|\s+)\b(?:thanks for watching(?: the video)?|thank you for watching(?: the video)?|please subscribe|subscribe to (?:the|my) channel|like and subscribe|see you (?:in the next video|next time|guys next time)|thank you so much|thank you|thanks|bye bye|bye|goodbye)\s*[\.!]?$").unwrap()
 });
 
-/// Strips trailing Whisper hallucinations from the end of a sentence (e.g. ". Thanks." or ", thank you.")
-/// while preserving the preceding sentence and its proper terminal punctuation.
+/// Strips isolated trailing non-lexical backchannel hallucinations emitted by Parakeet TDT
+/// on brief trailing breath/silence frames after a completed sentence (`". Mm."`, `". Mm-hmm."`).
+static RE_TRAILING_BACKCHANNEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:[.?!]\s+|,\s+)\b(?:mm-?hmm+|mhm+|mm+|uh-?huh)\s*[.!?]?$").unwrap()
+});
+
+/// Normalizes standalone lowercase English pronoun `"i"` to `"I"` (e.g., `"can i run"` -> `"can I run"`).
+static RE_STANDALONE_I: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bi\b").unwrap()
+});
+
+/// Strips trailing Whisper/Parakeet hallucinations from the end of a sentence (e.g. ". Thanks."
+/// or ". Mm-hmm.") while preserving the preceding sentence and its proper terminal punctuation.
 pub fn strip_trailing_hallucinations(text: &str) -> Cow<'_, str> {
     let trimmed = text.trim();
     if let Some(m) = RE_TRAILING_HALLUCINATIONS.find(trimmed) {
@@ -87,7 +104,51 @@ pub fn strip_trailing_hallucinations(text: &str) -> Cow<'_, str> {
         let cleaned_prefix = prefix.trim_end_matches(|c: char| c == ',' || c == ';');
         return Cow::Owned(cleaned_prefix.to_string());
     }
+    if let Some(m) = RE_TRAILING_BACKCHANNEL.find(trimmed) {
+        let prefix = trimmed[..m.start()].trim_end();
+        if !prefix.is_empty() && prefix.split_whitespace().count() >= 2 {
+            let lead = m.as_str().chars().next().unwrap_or(' ');
+            if matches!(lead, '.' | '?' | '!') && !prefix.ends_with(['.', '?', '!']) {
+                let mut s = prefix.to_string();
+                s.push(lead);
+                return Cow::Owned(s);
+            }
+            return Cow::Owned(prefix.trim_end_matches([',', ';']).to_string());
+        }
+    }
     Cow::Borrowed(trimmed)
+}
+
+fn should_capitalize_raw_start(text: &str) -> bool {
+    let Some(first_word) = text.split_whitespace().next() else {
+        return false;
+    };
+    let Some(first_ch) = first_word.chars().next() else {
+        return false;
+    };
+    if !first_ch.is_ascii_lowercase() {
+        return false;
+    }
+    // Leave dotfiles, CLI commands/flags, URLs, paths, and CamelCase identifiers untouched.
+    if first_word.contains('/')
+        || first_word.contains('\\')
+        || first_word.contains('.')
+        || first_word.contains('_')
+        || first_word.contains('@')
+        || first_word.chars().skip(1).any(|c| c.is_ascii_uppercase())
+    {
+        return false;
+    }
+    if matches!(
+        first_word,
+        "git" | "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "docker" | "kubectl" | "cd" | "ls"
+            | "dir" | "grep" | "rg" | "python" | "pip" | "node" | "code" | "ssh" | "curl" | "wget"
+            | "cat" | "echo" | "sudo" | "chmod"
+    ) {
+        return false;
+    }
+    // Only auto-capitalize prose utterances (>= 3 words) so single lowercase tokens stay exact.
+    text.split_whitespace().count() >= 3
 }
 
 /// Evaluates if a given transcript matches known Whisper noise hallucinations.
@@ -320,8 +381,12 @@ impl SottoSanitizer {
             .find(target)
             .map(|m| m.start() == 0)
             .unwrap_or(false);
-        let capitalize_start = starts_with_edge_punct || starts_with_filler;
-        let has_trigger_word = starts_with_filler || RE_FILLERS.is_match(target);
+        let capitalize_start = starts_with_edge_punct || starts_with_filler || should_capitalize_raw_start(target);
+        let has_trigger_word = starts_with_filler
+            || RE_FILLERS
+                .find_iter(target)
+                .any(|m| !is_hyphen_joined(target, m.start()));
+        let has_lowercase_i = RE_STANDALONE_I.is_match(target);
 
         let mut has_stutter = false;
         let mut prev_word: Option<&str> = None;
@@ -336,14 +401,27 @@ impl SottoSanitizer {
         }
         let needs_caps = needs_sentence_capitalization(target, capitalize_start);
 
-        if !has_double_spaces && !has_edge_punct && !has_trigger_word && !has_stutter && !needs_caps {
+        if !has_double_spaces
+            && !has_edge_punct
+            && !has_trigger_word
+            && !has_stutter
+            && !needs_caps
+            && !has_lowercase_i
+        {
             // ZERO ALLOCATIONS FAST PATH: Text is already clean!
             return pre_cleaned;
         }
 
         // Transformation Pipeline:
-        // 1. Remove verbal fillers
-        let step1 = RE_FILLERS.replace_all(target, "");
+        // 1. Remove standalone verbal fillers while preserving hyphenated compounds like "Mm-hmm."
+        let step1 = RE_FILLERS.replace_all(target, |caps: &regex::Captures<'_>| {
+            let m = caps.get(0).unwrap();
+            if is_hyphen_joined(target, m.start()) {
+                &target[m.start()..m.end()]
+            } else {
+                ""
+            }
+        });
 
         // 2. Deduplicate consecutive stutters in O(N) token pass
         let tokens: Vec<&str> = step1.split_whitespace().collect();
@@ -376,8 +454,12 @@ impl SottoSanitizer {
             return Cow::Borrowed("");
         }
 
-        // 5. Restore sentence capitalization when leading filler/edge-punct was stripped and after terminators
-        Cow::Owned(capitalize_sentence_starts(cleaned, capitalize_start))
+        // 5. Restore sentence capitalization and standalone pronoun "I"
+        let capped = capitalize_sentence_starts(cleaned, capitalize_start);
+        match RE_STANDALONE_I.replace_all(&capped, "I") {
+            Cow::Borrowed(_) => Cow::Owned(capped),
+            Cow::Owned(fixed) => Cow::Owned(fixed),
+        }
     }
 }
 
@@ -433,6 +515,25 @@ mod tests {
         let input2 = "ah, this is hmm quite good.";
         let output2 = sanitize_transcript(input2);
         assert_eq!(output2, "This is quite good.");
+
+        let backchannel = "I don't understand that Mm-hmm.";
+        assert_eq!(sanitize_transcript(backchannel), backchannel);
+        assert_eq!(
+            sanitize_transcript("Uh it seems fine, Mm-hmm."),
+            "It seems fine"
+        );
+        assert_eq!(
+            sanitize_transcript("So fix that. Mm."),
+            "So fix that."
+        );
+        assert_eq!(
+            sanitize_transcript("Flexible license. Mm-hmm."),
+            "Flexible license."
+        );
+        assert_eq!(
+            sanitize_transcript("can i run a check"),
+            "Can I run a check"
+        );
     }
 
     #[test]

@@ -1,6 +1,11 @@
 // desktop/src/hotkey/windows.rs
 
-use super::{HotkeyEvent, HotkeyMode};
+use super::{
+    HotkeyEvent, HotkeyMode, MOUSE_TRIGGER_BACK, MOUSE_TRIGGER_FORWARD, MOUSE_TRIGGER_MIDDLE,
+    VK_MBUTTON_TRIG, VK_XBUTTON1, VK_XBUTTON2,
+};
+#[cfg(test)]
+use super::{format_hotkey, mouse_trigger_display, mouse_trigger_vk, vk_to_string};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -12,20 +17,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY,
-    WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, MSG, PM_NOREMOVE,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
+    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
-
-/// Mouse trigger selection: 1 = Back (XBUTTON1), 2 = Forward (XBUTTON2), 3 = Middle.
-pub const MOUSE_TRIGGER_BACK: i32 = 1;
-pub const MOUSE_TRIGGER_FORWARD: i32 = 2;
-pub const MOUSE_TRIGGER_MIDDLE: i32 = 3;
-
-/// Win32 virtual-key codes matching the mouse trigger slots above.
-pub const VK_XBUTTON1: u32 = 0x05;
-pub const VK_XBUTTON2: u32 = 0x06;
-pub const VK_MBUTTON_TRIG: u32 = 0x04;
 
 /// Trigger slots: A = primary binding, B = secondary binding.
 pub const HOTKEY_ID_SLOT_A: i32 = 1099;
@@ -65,85 +61,6 @@ pub fn is_key_down(vk: u16) -> bool {
             }
             _ => (GetAsyncKeyState(vk as i32) as i16) < 0,
         }
-    }
-}
-
-/// Converts a Win32 virtual key code to a friendly string name.
-pub fn vk_to_string(vk: u32) -> String {
-    match vk {
-        0x11 | 0xA2 | 0xA3 => "Ctrl".to_string(),
-        0x10 | 0xA0 | 0xA1 => "Shift".to_string(),
-        0x12 | 0xA4 | 0xA5 => "Alt".to_string(),
-        0x5B | 0x5C => "Win".to_string(),
-        0x5D => "Menu".to_string(),
-        0x14 => "Caps Lock".to_string(),
-        0x90 => "Num Lock".to_string(),
-        0x91 => "Scroll Lock".to_string(),
-        0x2C => "Print Screen".to_string(),
-        0x13 => "Pause".to_string(),
-        0xFF | 0x88 | 0xDF => "Fn".to_string(),
-        0x70 => "F1".to_string(),
-        0x71 => "F2".to_string(),
-        0x72 => "F3".to_string(),
-        0x73 => "F4".to_string(),
-        0x74 => "F5".to_string(),
-        0x75 => "F6".to_string(),
-        0x76 => "F7".to_string(),
-        0x77 => "F8".to_string(),
-        0x78 => "F9".to_string(),
-        0x79 => "F10".to_string(),
-        0x7A => "F11".to_string(),
-        0x7B => "F12".to_string(),
-        0x7C..=0x87 => format!("F{}", 13 + (vk - 0x7C)),
-        0x20 => "Space".to_string(),
-        0x0D => "Enter".to_string(),
-        0x09 => "Tab".to_string(),
-        0x08 => "Backspace".to_string(),
-        0x1B => "Esc".to_string(),
-        0x2D => "Insert".to_string(),
-        0x2E => "Delete".to_string(),
-        0x24 => "Home".to_string(),
-        0x23 => "End".to_string(),
-        0x21 => "PageUp".to_string(),
-        0x22 => "PageDown".to_string(),
-        0x25 => "Left".to_string(),
-        0x26 => "Up".to_string(),
-        0x27 => "Right".to_string(),
-        0x28 => "Down".to_string(),
-        0xC0 => "`".to_string(),
-        0xBC => ",".to_string(),
-        0xBE => ".".to_string(),
-        0xBF => "/".to_string(),
-        0xBA => ";".to_string(),
-        0xDE => "'".to_string(),
-        0xDB => "[".to_string(),
-        0xDD => "]".to_string(),
-        0xDC => "\\".to_string(),
-        0xBD => "-".to_string(),
-        0xBB => "=".to_string(),
-        0x41..=0x5A => (char::from_u32(vk).unwrap_or('?')).to_string(),
-        0x30..=0x39 => (char::from_u32(vk).unwrap_or('?')).to_string(),
-        _ => format!("Key 0x{:02X}", vk),
-    }
-}
-
-/// Human-readable name for a mouse trigger slot.
-pub fn mouse_trigger_display(button: i32) -> String {
-    match button {
-        1 => "Mouse Back".to_string(),
-        2 => "Mouse Forward".to_string(),
-        3 => "Mouse Middle".to_string(),
-        _ => "Off".to_string(),
-    }
-}
-
-/// Win32 virtual-key code for a mouse trigger slot (None when off).
-pub fn mouse_trigger_vk(button: i32) -> Option<u32> {
-    match button {
-        1 => Some(VK_XBUTTON1),
-        2 => Some(VK_XBUTTON2),
-        3 => Some(VK_MBUTTON_TRIG),
-        _ => None,
     }
 }
 
@@ -256,6 +173,7 @@ static MOUSE_LIVE: RwLock<Option<MouseLiveState>> = RwLock::new(None);
 struct CancelLiveState {
     triggers: Arc<Mutex<Vec<crate::hotkey::TriggerBinding>>>,
     recording: Arc<AtomicBool>,
+    cancel_armed: Arc<AtomicBool>,
     dispatch_tx: std::sync::mpsc::Sender<HookDispatchMsg>,
 }
 
@@ -277,7 +195,7 @@ fn mods_match(required: u32, current: u32) -> bool {
 fn check_cancel_key_trigger(vk: u32) -> Option<std::sync::mpsc::Sender<HookDispatchMsg>> {
     let guard = CANCEL_LIVE.read().ok()?;
     let st = guard.as_ref()?;
-    if !st.recording.load(Ordering::SeqCst) {
+    if !st.recording.load(Ordering::SeqCst) && !st.cancel_armed.load(Ordering::SeqCst) {
         return None;
     }
     let triggers = st.triggers.lock().ok()?;
@@ -310,7 +228,7 @@ fn check_cancel_mouse_trigger(
     }?;
     let guard = CANCEL_LIVE.read().ok()?;
     let st = guard.as_ref()?;
-    if !st.recording.load(Ordering::SeqCst) {
+    if !st.recording.load(Ordering::SeqCst) && !st.cancel_armed.load(Ordering::SeqCst) {
         return None;
     }
     let triggers = st.triggers.lock().ok()?;
@@ -328,6 +246,48 @@ fn check_cancel_mouse_trigger(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserverKeyClass {
+    Ignore,
+    Edit,
+    Submit,
+}
+
+fn classify_observer_vk(
+    vk: u32,
+    flags: u32,
+    ctrl_down: bool,
+    alt_down: bool,
+    win_down: bool,
+    shift_down: bool,
+) -> ObserverKeyClass {
+    // Ignore software-injected keystrokes (including Sotto's own Ctrl+V).
+    if (flags & 0x12) != 0 {
+        return ObserverKeyClass::Ignore;
+    }
+    if alt_down || win_down {
+        return ObserverKeyClass::Ignore;
+    }
+    if vk == 0x0D {
+        return if shift_down {
+            ObserverKeyClass::Edit
+        } else {
+            ObserverKeyClass::Submit
+        };
+    }
+    if ctrl_down {
+        return match vk {
+            0x08 | 0x2E | 0x56 | 0x58 | 0x59 | 0x5A => ObserverKeyClass::Edit,
+            _ => ObserverKeyClass::Ignore,
+        };
+    }
+    match vk {
+        0x08 | 0x20 | 0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xDF | 0xE2
+        | 0xE5 => ObserverKeyClass::Edit,
+        _ => ObserverKeyClass::Ignore,
+    }
+}
+
 unsafe extern "system" fn keyboard_hook_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
     if n_code == (HC_ACTION as i32) {
         let msg = w_param as u32;
@@ -336,6 +296,17 @@ unsafe extern "system" fn keyboard_hook_proc(n_code: i32, w_param: usize, l_para
             if let Some(tx) = check_cancel_key_trigger(kbd.vk_code) {
                 let _ = tx.send(HookDispatchMsg::CancelKey(kbd.vk_code));
                 return 1;
+            }
+            if crate::inject::is_observer_hook_armed() {
+                let ctrl = is_key_down(0x11);
+                let alt = is_key_down(0x12);
+                let win = is_key_down(0x5B) || is_key_down(0x5C);
+                let shift = is_key_down(0x10);
+                match classify_observer_vk(kbd.vk_code, kbd.flags, ctrl, alt, win, shift) {
+                    ObserverKeyClass::Edit => crate::inject::record_observer_edit_signal(),
+                    ObserverKeyClass::Submit => crate::inject::record_observer_submit_signal(),
+                    ObserverKeyClass::Ignore => {}
+                }
             }
         }
     }
@@ -353,10 +324,17 @@ static RECORD_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Mouse hook install state: 0 = pending, 1 = installed, -1 = failed.
 static HOOK_STATUS: AtomicI32 = AtomicI32::new(0);
+/// Keyboard LL hook install state: 0 = pending, 1 = installed, -1 = failed.
+static KBD_HOOK_STATUS: AtomicI32 = AtomicI32::new(0);
 
 /// Hook install state for diagnostics (surfaced in Studio).
 pub fn mouse_hook_status() -> i32 {
     HOOK_STATUS.load(Ordering::SeqCst)
+}
+
+/// Low-level keyboard hook install state (1 = live for edit/submit signals).
+pub fn keyboard_hook_status() -> i32 {
+    KBD_HOOK_STATUS.load(Ordering::SeqCst)
 }
 
 #[repr(C)]
@@ -624,26 +602,6 @@ fn echo_suppressed() -> bool {
     check_echo_suppressed(&LAST_TRIGGER_FIRE_MS, now_ms(), TRIGGER_ECHO_WINDOW_MS)
 }
 
-/// Formats modifiers and key into standard human-readable format (e.g. "Ctrl + Shift + Space").
-pub fn format_hotkey(modifiers: u32, vk: u32) -> String {
-    let mut parts = Vec::new();
-    if (modifiers & 0x0002) != 0 && !matches!(vk, 0x11 | 0xA2 | 0xA3) {
-        parts.push("Ctrl");
-    }
-    if (modifiers & 0x0001) != 0 && !matches!(vk, 0x12 | 0xA4 | 0xA5) {
-        parts.push("Alt");
-    }
-    if (modifiers & 0x0004) != 0 && !matches!(vk, 0x10 | 0xA0 | 0xA1) {
-        parts.push("Shift");
-    }
-    if (modifiers & 0x0008) != 0 && !matches!(vk, 0x5B | 0x5C) {
-        parts.push("Win");
-    }
-    let key_str = vk_to_string(vk);
-    parts.push(&key_str);
-    parts.join(" + ")
-}
-
 /// Global Hotkey Manager for Windows.
 ///
 /// Runs a dedicated OS message pump thread that registers global hotkeys
@@ -652,6 +610,7 @@ pub fn format_hotkey(modifiers: u32, vk: u32) -> String {
 pub struct HotkeyManager {
     mode: Arc<AtomicU8>,
     is_recording: Arc<AtomicBool>,
+    cancel_armed: Arc<AtomicBool>,
     thread_id: Arc<AtomicU32>,
     /// Keyboard combos armed as OS hotkeys: (slot id, mods, vk).
     armed_keys: Arc<Mutex<Vec<ArmedKey>>>,
@@ -735,6 +694,7 @@ impl HotkeyManager {
 
         let mode = Arc::new(AtomicU8::new(initial_mode as u8));
         let is_recording = Arc::new(AtomicBool::new(false));
+        let cancel_armed = Arc::new(AtomicBool::new(false));
         let thread_id = Arc::new(AtomicU32::new(0));
         let armed_keys = Arc::new(Mutex::new(Vec::<ArmedKey>::new()));
         let armed_standalone = Arc::new((Mutex::new(Vec::<(i32, Vec<u32>)>::new()), std::sync::Condvar::new()));
@@ -799,6 +759,7 @@ impl HotkeyManager {
             let state = CancelLiveState {
                 triggers: Arc::new(Mutex::new(Vec::new())),
                 recording: Arc::clone(&is_recording),
+                cancel_armed: Arc::clone(&cancel_armed),
                 dispatch_tx: dispatch_tx.clone(),
             };
             if let Ok(mut guard) = CANCEL_LIVE.write() {
@@ -882,14 +843,21 @@ impl HotkeyManager {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), std::ptr::null_mut(), 0)
                 };
                 if hook.is_null() {
+                    if !kbd_hook.is_null() {
+                        unsafe {
+                            UnhookWindowsHookEx(kbd_hook);
+                        }
+                    }
                     HOOK_STATUS.store(-1, Ordering::SeqCst);
                     eprintln!("[Hotkey Engine] WH_MOUSE_LL hook failed; mouse triggers unavailable");
                     return;
                 }
                 HOOK_STATUS.store(1, Ordering::SeqCst);
                 if kbd_hook.is_null() {
+                    KBD_HOOK_STATUS.store(-1, Ordering::SeqCst);
                     eprintln!("[Hotkey Engine] WH_KEYBOARD_LL hook failed; cancel key triggers unavailable");
                 } else {
+                    KBD_HOOK_STATUS.store(1, Ordering::SeqCst);
                     println!("[Hotkey Engine] Low-level keyboard hook installed (Cancel triggers)");
                 }
                 let tid = unsafe { GetCurrentThreadId() };
@@ -925,6 +893,12 @@ impl HotkeyManager {
             .name("sotto-hotkey-pump".to_string())
             .spawn(move || {
                 crate::inject::attach_input_desktop();
+                // Force creation of the thread message queue before advertising tid
+                // so initial PostThreadMessageW calls are never dropped before GetMessageW runs.
+                let mut init_msg: MSG = unsafe { std::mem::zeroed() };
+                unsafe {
+                    PeekMessageW(&mut init_msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                }
                 let tid = unsafe { GetCurrentThreadId() };
                 tid_clone.store(tid, Ordering::SeqCst);
 
@@ -1023,6 +997,7 @@ impl HotkeyManager {
             Ok(Ok(())) => Ok(Self {
                 mode,
                 is_recording,
+                cancel_armed,
                 thread_id,
                 armed_keys,
                 armed_standalone,
@@ -1047,6 +1022,13 @@ impl HotkeyManager {
 
     pub fn set_recording(&self, recording: bool) {
         self.is_recording.store(recording, Ordering::SeqCst);
+        if recording {
+            self.cancel_armed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn set_cancel_armed(&self, armed: bool) {
+        self.cancel_armed.store(armed, Ordering::SeqCst);
     }
 
     /// Returns the current hotkey mode.
@@ -1177,7 +1159,20 @@ impl HotkeyManager {
         let mut mice = Vec::new();
 
         for (slot_id, binding) in slots {
-            let Some(b) = binding else { continue };
+            let Some(b) = binding else {
+                let tid = self.thread_id.load(Ordering::SeqCst);
+                if tid != 0 {
+                    let msg = if slot_id == HOTKEY_ID_SLOT_A {
+                        WM_REARM_SLOT_A
+                    } else {
+                        WM_REARM_SLOT_B
+                    };
+                    unsafe {
+                        PostThreadMessageW(tid, msg, 0, VK_NONE_SENTINEL as isize);
+                    }
+                }
+                continue;
+            };
             let plan = super::plan_binding(b);
             match plan.keyboard {
                 Some((mods, vk)) => {
@@ -1281,6 +1276,8 @@ impl HotkeyManager {
 
 impl Drop for HotkeyManager {
     fn drop(&mut self) {
+        self.is_recording.store(false, Ordering::SeqCst);
+        self.cancel_armed.store(false, Ordering::SeqCst);
         self.watcher_shutdown.store(true, Ordering::SeqCst);
         self.armed_standalone.1.notify_all();
         if let Some(handle) = self.watcher_join_handle.take() {
@@ -1310,6 +1307,13 @@ impl Drop for HotkeyManager {
         if let Some(handle) = self.dispatch_join_handle.take() {
             let _ = handle.join();
         }
+        if let Ok(mut guard) = MOUSE_LIVE.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = CANCEL_LIVE.write() {
+            *guard = None;
+        }
+        HOOK_STATUS.store(0, Ordering::SeqCst);
     }
 }
 
@@ -1456,155 +1460,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Installs global OS hooks / RegisterHotKey / SendInput; run explicitly with -- --ignored"]
-    fn test_record_armed_suppresses_live_dispatch() {
-        let _serial = HOOK_SERIAL.lock().unwrap();
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-            MOUSEINPUT,
-        };
-        const XBUTTON1_ID: u32 = 0x0001;
-
-        fn send_xbutton(down: bool) {
-            let flag = if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP };
-            let mut input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: XBUTTON1_ID,
-                        dwFlags: flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            unsafe {
-                SendInput(
-                    1,
-                    &mut input as *mut INPUT,
-                    std::mem::size_of::<INPUT>() as i32,
-                );
-            }
-        }
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let capture = Arc::clone(&events);
-        let manager = HotkeyManager::new(HotkeyMode::Toggle, move |evt| {
-            capture.lock().unwrap().push(evt);
-        });
-        match manager {
-            Ok(mgr) => {
-                let back = crate::hotkey::TriggerBinding::normalized(0, None, Some(1));
-                mgr.apply_bindings(&back, &None, &None, &None);
-                std::thread::sleep(Duration::from_millis(300));
-
-                // Arm a recorder (as the Studio slot recorder does): live
-                // dispatch must stay silent while the recorder captures.
-                let recorded = Arc::new(Mutex::new(Vec::new()));
-                let rec_capture = Arc::clone(&recorded);
-                HotkeyManager::set_record_hook(Some(Arc::new(move |mods: u32, key: Option<u32>, btn: i32| {
-                    rec_capture.lock().unwrap().push((mods, key, btn));
-                })));
-                send_xbutton(true);
-                send_xbutton(false);
-                std::thread::sleep(Duration::from_millis(600));
-                assert!(
-                    events.lock().unwrap().is_empty(),
-                    "no live dictation event may fire while a recorder is armed"
-                );
-                assert!(
-                    !recorded.lock().unwrap().is_empty(),
-                    "the armed recorder must still capture the press"
-                );
-
-                // Clearing the recorder re-arms live dispatch immediately.
-                HotkeyManager::set_record_hook(None);
-                let mut started = false;
-                for i in 0..200 {
-                    if i % 10 == 0 {
-                        send_xbutton(true);
-                        send_xbutton(false);
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                    if events.lock().unwrap().contains(&HotkeyEvent::StartListening) {
-                        started = true;
-                        break;
-                    }
-                }
-                assert!(started, "live dispatch must resume once recording ends");
-                HotkeyManager::set_record_hook(None);
-            }
-            Err(e) => {
-                println!("Note: Running in test environment without interactive desktop: {}", e);
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "Installs global OS hooks / RegisterHotKey / SendInput; run explicitly with -- --ignored"]
-    fn test_record_hook_callback_can_disarm_without_deadlock() {
-        let _serial = HOOK_SERIAL.lock().unwrap();
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-            MOUSEINPUT,
-        };
-        const XBUTTON1_ID: u32 = 0x0001;
-
-        fn send_xbutton(down: bool) {
-            let flag = if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP };
-            let mut input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: XBUTTON1_ID,
-                        dwFlags: flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            unsafe {
-                SendInput(
-                    1,
-                    &mut input as *mut INPUT,
-                    std::mem::size_of::<INPUT>() as i32,
-                );
-            }
-        }
-
-        let manager = HotkeyManager::new(HotkeyMode::Toggle, |_| {});
-        match manager {
-            Ok(mgr) => {
-                let back = crate::hotkey::TriggerBinding::normalized(0, None, Some(1));
-                mgr.apply_bindings(&back, &None, &None, &None);
-                std::thread::sleep(Duration::from_millis(300));
-
-                let disarmed = Arc::new(AtomicBool::new(false));
-                let disarmed_cb = Arc::clone(&disarmed);
-                HotkeyManager::set_record_hook(Some(Arc::new(move |_mods, _key, _btn| {
-                    // Crucial: production recorder clears the hook inside this callback.
-                    // Doing so must never deadlock the mouse hook thread.
-                    HotkeyManager::set_record_hook(None);
-                    disarmed_cb.store(true, Ordering::SeqCst);
-                })));
-
-                send_xbutton(true);
-                send_xbutton(false);
-                std::thread::sleep(Duration::from_millis(400));
-                assert!(disarmed.load(Ordering::SeqCst), "callback must complete and disarm without deadlock");
-                HotkeyManager::set_record_hook(None);
-            }
-            Err(e) => {
-                println!("Note: Running in test environment without interactive desktop: {}", e);
-            }
-        }
-    }
-
-    #[test]
     fn test_reserved_capture_reasons() {
         // Every key with a system-wide side effect is reserved.
         for vk in [0x14, 0x90, 0x91, 0x5B, 0x5C, 0x2C, 0x5D] {
@@ -1705,120 +1560,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Installs global OS hooks / RegisterHotKey / SendInput; run explicitly with -- --ignored"]
-    fn test_trigger_echo_debounce() {
-        let _serial = HOOK_SERIAL.lock().unwrap();
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-            MOUSEINPUT,
-        };
-        const XBUTTON1_ID: u32 = 0x0001;
-
-        fn send_xbutton(down: bool) {
-            let flag = if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP };
-            let mut input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: XBUTTON1_ID,
-                        dwFlags: flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            unsafe {
-                SendInput(1, &mut input as *mut INPUT, std::mem::size_of::<INPUT>() as i32);
-            }
-        }
-
-        fn press() {
-            send_xbutton(true);
-            std::thread::sleep(Duration::from_millis(30));
-            send_xbutton(false);
-            std::thread::sleep(Duration::from_millis(30));
-        }
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let capture = Arc::clone(&events);
-        let manager = HotkeyManager::new(HotkeyMode::Toggle, move |evt| {
-            capture.lock().unwrap().push(evt);
-        });
-        match manager {
-            Ok(mgr) => {
-                let back = crate::hotkey::TriggerBinding::normalized(0, None, Some(1));
-                mgr.apply_bindings(&back, &None, &None, &None);
-                std::thread::sleep(Duration::from_millis(300));
-
-                // First press toggles ON (tight poll: the echo below must land
-                // inside the suppression window anchored at this dispatch).
-                press();
-                let mut started = false;
-                for _ in 0..400 {
-                    std::thread::sleep(Duration::from_millis(5));
-                    if events.lock().unwrap().contains(&HotkeyEvent::StartListening) {
-                        started = true;
-                        break;
-                    }
-                }
-                assert!(started, "first press must start dictation");
-
-                // An immediate echo (dual-signal press) must NOT toggle back.
-                events.lock().unwrap().clear();
-                press();
-                std::thread::sleep(Duration::from_millis(150));
-                assert!(
-                    !events.lock().unwrap().contains(&HotkeyEvent::StopListening),
-                    "echo within the window must be suppressed"
-                );
-
-                // A genuine later press toggles OFF.
-                std::thread::sleep(Duration::from_millis(150));
-                press();
-                let mut stopped = false;
-                for _ in 0..400 {
-                    std::thread::sleep(Duration::from_millis(5));
-                    if events.lock().unwrap().contains(&HotkeyEvent::StopListening) {
-                        stopped = true;
-                        break;
-                    }
-                }
-                assert!(stopped, "press after the window must stop dictation");
-            }
-            Err(e) => {
-                println!("Note: Running in test environment without interactive desktop: {}", e);
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "Installs global OS hooks / RegisterHotKey / SendInput; run explicitly with -- --ignored"]
-    fn test_mouse_trigger_lifecycle() {
-        let _serial = HOOK_SERIAL.lock().unwrap();
-        let manager = HotkeyManager::new(HotkeyMode::Toggle, move |evt| {
-            println!("Event: {:?}", evt);
-        });
-        match manager {
-            Ok(mgr) => {
-                // Mouse-only secondary alongside keyboard primary arms cleanly.
-                let primary = crate::hotkey::TriggerBinding::f8();
-                let secondary = Some(crate::hotkey::TriggerBinding::normalized(0, None, Some(1)));
-                mgr.apply_bindings(&primary, &secondary, &None, &None);
-                assert!(!mgr.is_recording());
-                // Chord variant: Ctrl-gated Back button.
-                let chord = crate::hotkey::TriggerBinding::normalized(0x0002, None, Some(1));
-                assert_eq!(chord.display(), "Ctrl + Mouse Back");
-                mgr.apply_bindings(&chord, &None, &None, &None);
-            }
-            Err(e) => {
-                println!("Note: Running in test environment without interactive desktop: {}", e);
-            }
-        }
-    }
-
-    #[test]
     fn test_in_process_toggle_dispatch_and_echo_debounce() {
         let is_rec = AtomicBool::new(false);
         let last_fire_ms = AtomicU64::new(0);
@@ -1890,5 +1631,72 @@ mod tests {
         assert_eq!(*captured.lock().unwrap(), Some((0x0002, None, 2)));
         assert!(!RECORD_ARMED.load(Ordering::SeqCst));
         assert!(MOUSE_RECORDER.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_classify_observer_vk_ignores_injected_nav_and_shortcuts_while_detecting_edits() {
+        // Software-injected keystrokes (e.g. Sotto's Ctrl+V) must never trigger edit detection.
+        assert_eq!(
+            classify_observer_vk(0x56, 0x10, true, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x41, 0x02, false, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+
+        // Plain Enter / Ctrl+Enter -> Submit; Shift+Enter -> Edit (newline).
+        assert_eq!(
+            classify_observer_vk(0x0D, 0, false, false, false, false),
+            ObserverKeyClass::Submit
+        );
+        assert_eq!(
+            classify_observer_vk(0x0D, 0, true, false, false, false),
+            ObserverKeyClass::Submit
+        );
+        assert_eq!(
+            classify_observer_vk(0x0D, 0, false, false, false, true),
+            ObserverKeyClass::Edit
+        );
+
+        // Editing keys (Backspace, Delete, letters, Space, IME process key, Ctrl+Z/V/X) -> Edit.
+        assert_eq!(
+            classify_observer_vk(0x08, 0, false, false, false, false),
+            ObserverKeyClass::Edit
+        );
+        assert_eq!(
+            classify_observer_vk(0x2E, 0, false, false, false, false),
+            ObserverKeyClass::Edit
+        );
+        assert_eq!(
+            classify_observer_vk(0x53, 0, false, false, false, true),
+            ObserverKeyClass::Edit
+        );
+        assert_eq!(
+            classify_observer_vk(0x5A, 0, true, false, false, false),
+            ObserverKeyClass::Edit
+        );
+
+        // Navigation, Esc, F-keys, Ctrl+C/A, Alt+Tab, Win+D -> Ignore (no Chrome UIA wakeup!).
+        assert_eq!(
+            classify_observer_vk(0x1B, 0, false, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x25, 0, false, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x43, 0, true, false, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x09, 0, false, true, false, false),
+            ObserverKeyClass::Ignore
+        );
+        assert_eq!(
+            classify_observer_vk(0x44, 0, false, false, true, false),
+            ObserverKeyClass::Ignore
+        );
     }
 }

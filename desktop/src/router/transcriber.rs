@@ -20,8 +20,11 @@ pub const PROVIDER_GROQ: &str = "groq";
 pub const PROVIDER_GEMINI: &str = "gemini";
 pub const PROVIDER_LOCAL: &str = "local";
 
-pub const FALLBACK_GROQ_MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
-pub const FALLBACK_GEMINI_MODELS: &[&str] = &[DEFAULT_GEMINI_MODEL];
+pub const FALLBACK_GROQ_MODELS: &[&str] = &["whisper-large-v3", "whisper-large-v3-turbo"];
+pub const FALLBACK_GEMINI_MODELS: &[&str] = &[
+    DEFAULT_GEMINI_MODEL,
+    "gemini-3.5-transcribe",
+];
 
 /// Local inference runs cleanly on <= 20s-26s pause-split WAV segments (~640-832 KB PCM16).
 /// Tighter chunks cap Conformer attention tensors (`O(T^2)`) & audio RAM far lower without hurting quality.
@@ -209,6 +212,27 @@ impl Transcriber {
         }
     }
 
+    pub fn set_vocabulary_terms(&mut self, terms: Vec<String>) {
+        if let Some(g) = self.groq.as_mut() {
+            g.set_vocabulary_terms(terms.clone());
+        }
+        if let Some(g) = self.gemini.as_mut() {
+            g.set_vocabulary_terms(terms);
+        }
+    }
+
+    /// Attaches transient per-dictation window context (session vocabulary & sanitized window label)
+    /// to a cloned per-take `Transcriber` snapshot without mutating shared preferences.
+    pub fn with_window_context(mut self, ctx: Option<&crate::cleaner::AppWindowContext>) -> Self {
+        if let Some(g) = self.groq.as_mut() {
+            g.set_session_context(ctx);
+        }
+        if let Some(g) = self.gemini.as_mut() {
+            g.set_session_context(ctx);
+        }
+        self
+    }
+
     pub fn set_provider_model(&mut self, provider: &str, model: String) {
         match normalize_provider(provider) {
             PROVIDER_GEMINI => {
@@ -255,6 +279,24 @@ impl Transcriber {
         self.active_provider == PROVIDER_LOCAL
     }
 
+    /// Returns `(custom_vocab_terms_count, session_terms_count)` used for cloud ASR prompting,
+    /// or `(0, 0)` when the local engine is active.
+    pub fn prompt_biasing_counts(&self) -> (usize, usize) {
+        match self.active_provider.as_str() {
+            PROVIDER_GEMINI => self
+                .gemini
+                .as_ref()
+                .map(|g| g.prompt_biasing_counts())
+                .unwrap_or((0, 0)),
+            PROVIDER_LOCAL => (0, 0),
+            _ => self
+                .groq
+                .as_ref()
+                .map(|g| g.prompt_biasing_counts())
+                .unwrap_or((0, 0)),
+        }
+    }
+
     pub fn take_local_run_steps(&self) -> Vec<crate::telemetry::TelemetryStepRecord> {
         self.local_engine.take_last_inference_steps()
     }
@@ -289,6 +331,42 @@ impl Transcriber {
     /// Cloned Gemini client for the Smart-LLM post-processing path (None if absent).
     pub fn gemini_client(&self) -> Option<GeminiClient> {
         self.gemini.clone().filter(|c| c.has_api_key())
+    }
+
+    /// Speculatively warms the active cloud STT endpoint (and Smart-LLM endpoint
+    /// if enabled) when starting dictation after >= `min_interval` idle, so TLS
+    /// and HTTP/2 setup overlaps with user speech. No-op in offline Local mode
+    /// unless Smart-LLM post-processing is explicitly enabled.
+    pub fn prewarm_cloud_if_stale(&self, llm_provider: Option<&str>, min_interval: Duration) {
+        match self.active_provider.as_str() {
+            PROVIDER_GEMINI => {
+                if let Some(g) = self.gemini.as_ref() {
+                    g.prewarm_if_stale(min_interval);
+                }
+            }
+            PROVIDER_LOCAL => {}
+            _ => {
+                if let Some(g) = self.groq.as_ref() {
+                    g.prewarm_if_stale(min_interval);
+                }
+            }
+        }
+
+        if let Some(llm_prov) = llm_provider {
+            match normalize_provider(llm_prov) {
+                PROVIDER_GEMINI => {
+                    if let Some(g) = self.gemini.as_ref() {
+                        g.prewarm_if_stale(min_interval);
+                    }
+                }
+                PROVIDER_GROQ => {
+                    if let Some(g) = self.groq.as_ref() {
+                        g.prewarm_if_stale(min_interval);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn active_model(&self) -> &str {
@@ -621,5 +699,33 @@ mod tests {
         let rt = crate::router::shared_runtime().unwrap();
         let res = rt.block_on(local.transcribe_samples_or_wav(vec![0u8; 64], Some(vec![0.0; 1600]), None));
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn with_window_context_isolates_snapshots_from_shared_base() {
+        let base = Transcriber::new(
+            PROVIDER_GROQ,
+            key("groq-key"),
+            None,
+            key("gemini-key"),
+            None,
+        );
+        let ctx = crate::cleaner::AppWindowContext::new(
+            "Code.exe",
+            Some("filter.rs - whiper-mobile - Visual Studio Code"),
+        );
+        let snapshot = base.clone().with_window_context(Some(&ctx));
+
+        let (base_terms, base_label) = base.groq_client().unwrap().debug_session_context();
+        assert!(base_terms.is_empty());
+        assert!(base_label.is_none());
+
+        let (snap_terms, snap_label) = snapshot.groq_client().unwrap().debug_session_context();
+        assert!(snap_terms.iter().any(|t| t == "filter.rs"));
+        assert!(snap_label.as_deref().unwrap_or("").contains("Code.exe"));
+
+        let (gem_terms, gem_label) = snapshot.gemini_client().unwrap().debug_session_context();
+        assert!(gem_terms.iter().any(|t| t == "whiper-mobile"));
+        assert!(gem_label.as_deref().unwrap_or("").contains("filter.rs"));
     }
 }

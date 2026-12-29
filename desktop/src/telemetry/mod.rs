@@ -5,7 +5,8 @@
 
 mod resources;
 pub use resources::{
-    capture_resource_snapshot, capture_resource_snapshot_fast, ResourceSnapshot,
+    capture_process_resource_snapshot, capture_resource_snapshot, capture_resource_snapshot_fast,
+    ResourceSnapshot,
 };
 
 #[cfg(feature = "local-telemetry")]

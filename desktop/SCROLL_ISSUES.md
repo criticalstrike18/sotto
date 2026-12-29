@@ -91,13 +91,11 @@ nothing to map it to. Closed as won't-fix unless horizontal content appears.
 
 ## Part C — Test coverage map
 
-- `tests/scroll_smoothness.rs` (20): engine curve — monotonic, bounded steps,
-  settle budget, clamps, bursts, reversal, stall clamp.
-- `tests/scroll_wiring.rs` (25): frame-rate independence, zero work at rest,
-  height helpers, shrink re-clamp, one-write-per-tick, large-list budget,
-  anchor shift, hysteresis gating, plus NEW: `estimate_card_height` table,
-  `chars_per_line_for`, `window_for` semantics, `window_needs_edge_refill`
-  guard, `gesture_pan_delta` conventions.
+- `tests/scroll_smoothness.rs`: engine curve — monotonic, bounded steps,
+  settle budget, clamps, bursts, reversal, stall clamp, frame-rate
+  independence, zero work at rest, height helpers, shrink re-clamp,
+  large-list budget, anchor shift, `estimate_card_height` table,
+  `chars_per_line_for`, and `gesture_pan_delta` conventions.
 - Remaining gaps: physical touch-hardware verify (R10), ListView probe result
   (Part E2), 120Hz re-verify (Part F5).
 

@@ -14,15 +14,17 @@ use crate::router::local_downloader::{
     LocalSetupProgress, SetupProgressCallback, RUNTIME_MANIFEST_VERSION,
 };
 use half::f16;
-use ndarray::{s, Array, Array1, Array2, Array3, ArrayD, ArrayView, Dimension, Ix2, Ix3};
+use ndarray::{s, Array, Array1, Array2, Array3, Array4, ArrayD, ArrayView, Dimension, Ix2, Ix3, Ix4};
 use ort::environment::Environment;
 use ort::ep;
+use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::builder::GraphOptimizationLevel;
-use ort::session::{Session, SessionInputValue, SessionOutputs};
+use ort::session::{IoBinding, Session, SessionInputValue, SessionInputs, SessionOutputs};
 use ort::value::{DynValue, Tensor, TensorElementType};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -87,6 +89,64 @@ fn default_max_tokens() -> usize {
     10
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct CohereGenerationConfig {
+    #[serde(default)]
+    max_length: Option<usize>,
+    #[serde(default)]
+    eos_token_id: Option<usize>,
+}
+
+struct CohereTokenizer {
+    id_to_token: Vec<String>,
+    is_special: Vec<bool>,
+    token_to_id: HashMap<String, usize>,
+}
+
+impl CohereTokenizer {
+    fn decode_tokens(&self, token_ids: &[usize]) -> String {
+        let mut out = String::new();
+        let mut pending_bytes: Vec<u8> = Vec::new();
+        let flush_bytes = |pending: &mut Vec<u8>, dst: &mut String| {
+            if !pending.is_empty() {
+                dst.push_str(&String::from_utf8_lossy(pending));
+                pending.clear();
+            }
+        };
+
+        for &id in token_ids {
+            let Some(tok) = self.id_to_token.get(id) else {
+                continue;
+            };
+            if self.is_special.get(id).copied().unwrap_or(false)
+                || tok.is_empty()
+                || tok == "<unk>"
+                || tok == "<pad>"
+                || tok == "<|endoftext|>"
+                || (tok.starts_with("<|") && tok.ends_with("|>"))
+            {
+                continue;
+            }
+            if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+                if let Ok(byte) = u8::from_str_radix(&tok[3..5], 16) {
+                    pending_bytes.push(byte);
+                    continue;
+                }
+            }
+            flush_bytes(&mut pending_bytes, &mut out);
+            for ch in tok.chars() {
+                if ch == '▁' {
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        flush_bytes(&mut pending_bytes, &mut out);
+        out.strip_prefix(' ').unwrap_or(&out).trim_end().to_string()
+    }
+}
+
 struct EnvHolder {
     dll_path: PathBuf,
     backend_family: ExecutionBackend,
@@ -106,7 +166,7 @@ struct LoadedModel {
     backend: ExecutionBackend,
     arch: LocalModelArch,
     max_tokens_per_step: usize,
-    preprocessor_path: PathBuf,
+    preprocessor_path: Option<PathBuf>,
     decoder_path: PathBuf,
     intra_threads: usize,
     preprocessor: Option<Session>,
@@ -116,6 +176,9 @@ struct LoadedModel {
     vocab: Vec<String>,
     token_to_id: HashMap<String, usize>,
     blank_id: usize,
+    cohere_tokenizer: Option<CohereTokenizer>,
+    cohere_max_length: usize,
+    cohere_eos_id: usize,
     last_used: Instant,
 }
 
@@ -128,6 +191,10 @@ struct EngineInner {
     last_warmup_steps: Vec<crate::telemetry::TelemetryStepRecord>,
     last_inference_steps: Vec<crate::telemetry::TelemetryStepRecord>,
     gpu_fallback_until: Option<(String, PrecisionTier, Instant)>,
+}
+
+fn should_compact_decoder_on_idle(arch: LocalModelArch, backend: ExecutionBackend) -> bool {
+    !(arch == LocalModelArch::CohereAsrV2 && backend == ExecutionBackend::Cuda)
 }
 
 fn should_reload_for_request(
@@ -153,6 +220,8 @@ fn should_reload_for_request(
 pub struct LocalSttEngine {
     inner: Arc<Mutex<EngineInner>>,
     load_lock: Arc<Mutex<()>>,
+    loaded_flag: Arc<AtomicBool>,
+    gpu_resident: Arc<AtomicBool>,
 }
 
 impl LocalSttEngine {
@@ -175,14 +244,11 @@ impl LocalSttEngine {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.loaded.is_some())
-            .unwrap_or(false)
+        self.loaded_flag.load(Ordering::Relaxed)
     }
 
     pub fn loaded_summary(&self) -> Option<(String, PrecisionTier, ExecutionBackend)> {
-        self.inner.lock().ok().and_then(|g| {
+        self.inner.try_lock().ok().and_then(|g| {
             g.loaded
                 .as_ref()
                 .map(|m| (m.model_id.clone(), m.precision, m.backend))
@@ -190,23 +256,20 @@ impl LocalSttEngine {
     }
 
     pub fn has_gpu_resident_model(&self) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|g| g.loaded.as_ref().map(|m| m.backend != ExecutionBackend::Cpu))
-            .unwrap_or(false)
+        self.gpu_resident.load(Ordering::Relaxed)
     }
 
     pub fn last_error(&self) -> Option<String> {
-        self.inner.lock().ok().and_then(|g| g.last_error.clone())
+        self.inner.try_lock().ok().and_then(|g| g.last_error.clone())
     }
 
     /// Deep-idle compaction (e.g. after 5 minutes): drops lightweight CPU
     /// preprocessor/decoder sessions & their host ORT arenas while keeping the
-    /// GPU encoder weights warm so subsequent dictation wakes up in milliseconds.
+    /// GPU encoder weights (and Cohere's tiny ~113 MB CUDA decoder, which costs
+    /// ~560–620 ms to reload) warm so subsequent dictation wakes up immediately.
     pub fn compact_cpu_if_idle(&self, idle_timeout: Duration) -> bool {
         let (dropped_prep, dropped_dec) = {
-            let Ok(mut guard) = self.inner.lock() else {
+            let Ok(mut guard) = self.inner.try_lock() else {
                 return false;
             };
             let Some(loaded) = guard.loaded.as_mut() else {
@@ -216,7 +279,11 @@ impl LocalSttEngine {
                 return false;
             }
             let prep = loaded.preprocessor.take();
-            let dec = loaded.decoder.take();
+            let dec = if should_compact_decoder_on_idle(loaded.arch, loaded.backend) {
+                loaded.decoder.take()
+            } else {
+                None
+            };
             loaded.cpu_compacted = true;
             if prep.is_none() && dec.is_none() {
                 return false;
@@ -234,7 +301,7 @@ impl LocalSttEngine {
     /// `idle_timeout` has elapsed since last transcription or warmup.
     pub fn unload_if_idle(&self, idle_timeout: Duration) -> bool {
         let evicted = {
-            let Ok(mut guard) = self.inner.lock() else {
+            let Ok(mut guard) = self.inner.try_lock() else {
                 return false;
             };
             let Some(loaded) = guard.loaded.as_ref() else {
@@ -243,7 +310,12 @@ impl LocalSttEngine {
             if loaded.last_used.elapsed() < idle_timeout {
                 return false;
             }
-            guard.loaded.take()
+            let prev = guard.loaded.take();
+            if prev.is_some() {
+                self.loaded_flag.store(false, Ordering::Relaxed);
+                self.gpu_resident.store(false, Ordering::Relaxed);
+            }
+            prev
         };
         if let Some(evicted) = evicted {
             println!(
@@ -267,7 +339,12 @@ impl LocalSttEngine {
             let Ok(mut guard) = self.inner.lock() else {
                 return false;
             };
-            guard.loaded.take()
+            let prev = guard.loaded.take();
+            if prev.is_some() {
+                self.loaded_flag.store(false, Ordering::Relaxed);
+                self.gpu_resident.store(false, Ordering::Relaxed);
+            }
+            prev
         };
         if let Some(m) = evicted {
             drop(m);
@@ -295,6 +372,8 @@ impl LocalSttEngine {
                     stage: msg.to_string(),
                     bytes_downloaded: 0,
                     bytes_total: 0,
+                    bytes_per_sec: 0.0,
+                    eta_seconds: None,
                 });
             }
         };
@@ -332,7 +411,7 @@ impl LocalSttEngine {
             ));
         }
 
-        let resolved_backend = resolve_installed_runtime_backend(requested_backend).ok_or_else(|| {
+        let runtime_pkg = resolve_installed_runtime_backend(requested_backend).ok_or_else(|| {
             format!(
                 "{} runtime is not installed yet.",
                 requested_backend.short_label()
@@ -352,9 +431,10 @@ impl LocalSttEngine {
                     Some(m)
                         if m.model_id == model_spec.id
                             && m.precision == precision
-                            && m.backend == resolved_backend =>
+                            && m.backend == requested_backend =>
                     {
-                        needs_resume = m.preprocessor.is_none() || m.decoder.is_none();
+                        needs_resume = (m.preprocessor_path.is_some() && m.preprocessor.is_none())
+                            || m.decoder.is_none();
                         m.last_used = Instant::now();
                         true
                     }
@@ -363,7 +443,7 @@ impl LocalSttEngine {
             };
             if already_ready {
                 if needs_resume {
-                    let (env, _) = ensure_ort_environment(resolved_backend)?;
+                    let (env, _) = ensure_ort_environment(runtime_pkg)?;
                     if let Ok(mut guard) = self.inner.lock() {
                         if let Some(m) = guard.loaded.as_mut() {
                             ensure_cpu_sessions_loaded(&env, m)?;
@@ -377,10 +457,10 @@ impl LocalSttEngine {
                         "Ready · {} {} ({} warmed)",
                         model_spec.display_name,
                         precision.label(),
-                        resolved_backend.short_label()
+                        requested_backend.short_label()
                     ),
                 );
-                return Ok(resolved_backend);
+                return Ok(requested_backend);
             }
         }
 
@@ -389,12 +469,12 @@ impl LocalSttEngine {
             Some(serde_json::json!({
                 "model": model_spec.id,
                 "precision": precision.id(),
-                "requested_backend": resolved_backend.short_label(),
+                "requested_backend": requested_backend.short_label(),
             })),
         );
 
-        report(91, &format!("Loading {} runtime...", resolved_backend.short_label()));
-        let (env, loaded_runtime_family) = ensure_ort_environment(resolved_backend)?;
+        report(91, &format!("Loading {} runtime...", requested_backend.short_label()));
+        let (env, loaded_runtime_family) = ensure_ort_environment(runtime_pkg)?;
         trace.mark_and_emit(
             "local_setup_step",
             "warmup_ort_env_loaded",
@@ -404,7 +484,12 @@ impl LocalSttEngine {
         // Release previously loaded model first so VRAM is reclaimed before loading the next one.
         let evicted_prev = if let Ok(mut guard) = self.inner.lock() {
             guard.last_error = None;
-            guard.loaded.take()
+            let prev = guard.loaded.take();
+            if prev.is_some() {
+                self.loaded_flag.store(false, Ordering::Relaxed);
+                self.gpu_resident.store(false, Ordering::Relaxed);
+            }
+            prev
         } else {
             None
         };
@@ -413,7 +498,12 @@ impl LocalSttEngine {
             crate::trim_working_set();
         }
 
-        let preprocessor_path = shared_models_dir().join(model_spec.preprocessor_filename);
+        let is_cohere = model_spec.arch == LocalModelArch::CohereAsrV2;
+        let preprocessor_path = if is_cohere {
+            None
+        } else {
+            Some(shared_models_dir().join(model_spec.preprocessor_filename))
+        };
         let encoder_path = artifact_target_path(
             model_spec,
             precision,
@@ -433,25 +523,50 @@ impl LocalSttEngine {
                 .ok_or_else(|| "Decoder artifact missing from catalog".to_string())?,
         );
         let model_root = crate::router::local_downloader::model_dir(model_spec.id, precision);
-        let vocab_path = model_root.join("vocab.txt");
-        let config_path = model_root.join("config.json");
 
-        let (vocab, token_to_id, blank_id) = load_vocab_txt(&vocab_path)?;
-        let nemo_cfg = fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<NeMoConfig>(&raw).ok());
-        let features_size = nemo_cfg
-            .as_ref()
-            .and_then(|c| c.features_size)
-            .unwrap_or(model_spec.features_size);
-        let max_tokens_per_step = nemo_cfg
-            .as_ref()
-            .map(|c| c.max_tokens_per_step.clamp(1, 20))
-            .unwrap_or(10);
+        let (vocab, token_to_id, blank_id, cohere_tokenizer, cohere_max_length, cohere_eos_id, features_size, max_tokens_per_step) =
+            if is_cohere {
+                let tok = load_cohere_tokenizer(&model_root.join("tokenizer.json"))?;
+                let gen_cfg = fs::read_to_string(model_root.join("generation_config.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<CohereGenerationConfig>(&raw).ok());
+                let max_len = gen_cfg
+                    .as_ref()
+                    .and_then(|c| c.max_length)
+                    .unwrap_or(512)
+                    .clamp(64, 1024);
+                let eos_id = gen_cfg.as_ref().and_then(|c| c.eos_token_id).unwrap_or(3);
+                (
+                    Vec::new(),
+                    tok.token_to_id.clone(),
+                    0usize,
+                    Some(tok),
+                    max_len,
+                    eos_id,
+                    model_spec.features_size,
+                    1usize,
+                )
+            } else {
+                let vocab_path = model_root.join("vocab.txt");
+                let config_path = model_root.join("config.json");
+                let (v, t2i, b) = load_vocab_txt(&vocab_path)?;
+                let nemo_cfg = fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<NeMoConfig>(&raw).ok());
+                let fsz = nemo_cfg
+                    .as_ref()
+                    .and_then(|c| c.features_size)
+                    .unwrap_or(model_spec.features_size);
+                let max_tok = nemo_cfg
+                    .as_ref()
+                    .map(|c| c.max_tokens_per_step.clamp(1, 20))
+                    .unwrap_or(10);
+                (v, t2i, b, None, 0usize, 3usize, fsz, max_tok)
+            };
 
         let intra_threads = cpu_intra_threads();
         let candidates = backend_fallback_candidates(
-            resolved_backend,
+            requested_backend,
             loaded_runtime_family,
             is_runtime_ready(ExecutionBackend::Cuda),
         );
@@ -461,25 +576,34 @@ impl LocalSttEngine {
 
         for (idx, candidate_backend) in candidates.iter().copied().enumerate() {
             report(92, "Initializing acoustic feature extractor...");
-            let preprocessor =
-                match build_cpu_session(&env, &preprocessor_path, intra_threads.min(4), false, false)
-                {
-                    Ok(sess) => sess,
-                    Err(e) => {
-                        return Err(format!(
-                            "Failed loading preprocessor ({:?}) on {}/{}: {}",
-                            preprocessor_path,
-                            std::env::consts::OS,
-                            std::env::consts::ARCH,
-                            e
-                        ));
-                    }
-                };
-            trace.mark_and_emit(
-                "local_setup_step",
-                "warmup_preprocessor_loaded",
-                Some(serde_json::json!({ "backend": "CPU" })),
-            );
+            let preprocessor = if let Some(ref prep_path) = preprocessor_path {
+                let sess =
+                    match build_cpu_session(&env, prep_path, intra_threads.min(4), false, false) {
+                        Ok(sess) => sess,
+                        Err(e) => {
+                            return Err(format!(
+                                "Failed loading preprocessor ({:?}) on {}/{}: {}",
+                                prep_path,
+                                std::env::consts::OS,
+                                std::env::consts::ARCH,
+                                e
+                            ));
+                        }
+                    };
+                trace.mark_and_emit(
+                    "local_setup_step",
+                    "warmup_preprocessor_loaded",
+                    Some(serde_json::json!({ "backend": "CPU" })),
+                );
+                Some(sess)
+            } else {
+                trace.mark_and_emit(
+                    "local_setup_step",
+                    "warmup_preprocessor_loaded",
+                    Some(serde_json::json!({ "backend": "Rust-FFT" })),
+                );
+                None
+            };
 
             let stage_msg = if idx == 0 {
                 match candidate_backend {
@@ -555,13 +679,20 @@ impl LocalSttEngine {
                 preprocessor_path: preprocessor_path.clone(),
                 decoder_path: decoder_path.clone(),
                 intra_threads,
-                preprocessor: Some(preprocessor),
+                preprocessor,
                 encoder,
                 decoder: Some(decoder),
                 cpu_compacted: false,
                 vocab: vocab.clone(),
                 token_to_id: token_to_id.clone(),
                 blank_id,
+                cohere_tokenizer: cohere_tokenizer.as_ref().map(|t| CohereTokenizer {
+                    id_to_token: t.id_to_token.clone(),
+                    is_special: t.is_special.clone(),
+                    token_to_id: t.token_to_id.clone(),
+                }),
+                cohere_max_length,
+                cohere_eos_id,
                 last_used: Instant::now(),
             };
 
@@ -581,7 +712,7 @@ impl LocalSttEngine {
                             serde_json::json!({
                                 "model": model_spec.id,
                                 "precision": precision.id(),
-                                "requested": resolved_backend.short_label(),
+                                "requested": requested_backend.short_label(),
                                 "active": candidate_backend.short_label(),
                                 "reason": last_attempt_err,
                             }),
@@ -595,6 +726,9 @@ impl LocalSttEngine {
                     let _ = pass_rec;
                     if let Ok(mut guard) = self.inner.lock() {
                         guard.loaded = Some(loaded);
+                        self.loaded_flag.store(true, Ordering::Relaxed);
+                        self.gpu_resident
+                            .store(candidate_backend != ExecutionBackend::Cpu, Ordering::Relaxed);
                         guard.last_error = None;
                         if candidate_backend == ExecutionBackend::Cpu && idx > 0 {
                             guard.gpu_fallback_until = Some((
@@ -801,7 +935,9 @@ impl LocalSttEngine {
         }
 
         Ok(LocalTranscriptionOutput {
-            text: combined_parts.join(" "),
+            text: crate::audio::chunker::stitch_transcripts(
+                combined_parts.iter().map(String::as_str),
+            ),
             latency_ms: start.elapsed().as_millis() as u64,
             backend: active_backend,
         })
@@ -823,21 +959,30 @@ impl LocalSttEngine {
             .ok_or_else(|| ("Local model failed to stay loaded".to_string(), false))?;
         let was_gpu = loaded.backend != ExecutionBackend::Cpu;
 
-        if loaded.preprocessor.is_none() || loaded.decoder.is_none() {
+        if (loaded.preprocessor_path.is_some() && loaded.preprocessor.is_none())
+            || loaded.decoder.is_none()
+        {
             let (env, _) = ensure_ort_environment(loaded.backend).map_err(|e| (e, false))?;
             ensure_cpu_sessions_loaded(&env, loaded).map_err(|e| (e, false))?;
             trace.mark("local_cpu_resumed", None);
         }
 
-        // Keep inference chunks <= 26s so TensorRT-RTX max_shapes (2800 frames = 28s) stays tight.
-        // Split at natural speech pauses between 20s and 26s (matching LongFormSession) instead of
-        // cutting mid-word at fixed 26.00s offsets.
+        // Keep inference chunks <= 26s (or 27.5s when absorbing a tiny <1.5s tail) so
+        // TensorRT-RTX max_shapes (2800 frames = 28s) stays tight while eliminating standalone
+        // sub-second tail chunks that hallucinate "Mm-hmm." / "Mm." / "Uh.".
         const MAX_CHUNK_SAMPLES: usize = 16_000 * 26;
         let chunks = split_samples_pause_aware(samples, MAX_CHUNK_SAMPLES);
         let total_chunks = chunks.len();
         let mut combined_parts = Vec::new();
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            if chunk.len() < 400 {
+            // Skip tiny isolated noise/breath trailing chunks (< 500 ms) on multi-chunk runs,
+            // while still allowing short single-chunk commands down to 25 ms (400 samples).
+            let min_samples = if total_chunks > 1 && idx + 1 == total_chunks {
+                8_000
+            } else {
+                400
+            };
+            if chunk.len() < min_samples {
                 continue;
             }
             let prefix = if total_chunks <= 1 {
@@ -864,6 +1009,8 @@ fn split_samples_pause_aware(samples: &[f32], max_chunk_samples: usize) -> Vec<&
     if samples.len() <= max_chunk_samples {
         return vec![samples];
     }
+    const MIN_TAIL_SAMPLES: usize = 16_000 * 3 / 2; // 1.5s
+    const MAX_ABSORB_SAMPLES: usize = 16_000 * 27 + 8_000; // 27.5s (< 2800 TRT max frames)
     let soft_bytes = crate::audio::chunker::wav_bytes_for_samples(16_000 * 20);
     let hard_bytes = crate::audio::chunker::wav_bytes_for_samples(max_chunk_samples);
     let mut chunks = Vec::new();
@@ -884,6 +1031,13 @@ fn split_samples_pause_aware(samples: &[f32], max_chunk_samples: usize) -> Vec<&
         )
         .map(|p| p.sample_index.min(remaining.len()).max(1))
         .unwrap_or_else(|| max_chunk_samples.min(remaining.len()));
+        // If cutting here would leave a tiny trailing breath chunk (< 1.5s), absorb it
+        // into this chunk whenever the merged length fits inside the TRT 2800-frame bound.
+        let tail_len = remaining.len().saturating_sub(split_len);
+        if tail_len > 0 && tail_len < MIN_TAIL_SAMPLES && remaining.len() <= MAX_ABSORB_SAMPLES {
+            chunks.push(remaining);
+            break;
+        }
         chunks.push(&remaining[..split_len]);
         offset += split_len;
     }
@@ -1413,6 +1567,7 @@ fn build_encoder_session_exact(
             let cuda_ep = ep::CUDA::default()
                 .with_device_id(0)
                 .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+                .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
                 .with_conv_max_workspace(false)
                 .with_tf32(true)
                 .build()
@@ -1443,10 +1598,14 @@ fn build_decoder_session_exact(
         let cuda_ep = ep::CUDA::default()
             .with_device_id(0)
             .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+            .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
+            .with_conv_max_workspace(false)
+            .with_tf32(true)
             .build();
         if let Ok(sess) = (|| -> ort::Result<Session> {
             let b = Session::builder(env)?;
             let b = b.with_optimization_level(GraphOptimizationLevel::Level3)?;
+            let b = b.with_memory_pattern(false)?;
             let mut b = b.with_execution_providers([
                 cuda_ep,
                 ep::CPU::default().with_arena_allocator(true).build(),
@@ -1732,15 +1891,11 @@ fn extract_array_i64_2d(val: &DynValue, label: &str) -> Result<Array2<i64>, Stri
 
 fn ensure_cpu_sessions_loaded(env: &Arc<Environment>, loaded: &mut LoadedModel) -> Result<(), String> {
     if loaded.preprocessor.is_none() {
-        let prep = build_cpu_session(
-            env,
-            &loaded.preprocessor_path,
-            loaded.intra_threads.min(4),
-            false,
-            false,
-        )
-        .map_err(|e| format!("Failed resuming preprocessor: {}", e))?;
-        loaded.preprocessor = Some(prep);
+        if let Some(ref prep_path) = loaded.preprocessor_path {
+            let prep = build_cpu_session(env, prep_path, loaded.intra_threads.min(4), false, false)
+                .map_err(|e| format!("Failed resuming preprocessor: {}", e))?;
+            loaded.preprocessor = Some(prep);
+        }
     }
     if loaded.decoder.is_none() {
         let dec = build_decoder_session_exact(
@@ -1765,6 +1920,21 @@ fn run_inference_on_loaded(
 ) -> Result<String, String> {
     if samples.is_empty() {
         return Ok(String::new());
+    }
+
+    if loaded.arch == LocalModelArch::CohereAsrV2 {
+        let input_features = extract_cohere_log_mel_features(samples);
+        let feat_frames = input_features.shape()[1];
+        if let Some(ref mut tr) = trace {
+            tr.mark(
+                &format!("{step_prefix}_preprocessor_done"),
+                Some(serde_json::json!({
+                    "feature_frames": feat_frames,
+                    "bucket_frames": feat_frames,
+                })),
+            );
+        }
+        return decode_cohere_asr_v2(loaded, &input_features, language, trace.as_deref_mut(), step_prefix);
     }
 
     // 1. Preprocessor (`waveforms: [1, T]`, `waveforms_lens: [1]`)
@@ -1832,6 +2002,7 @@ fn run_inference_on_loaded(
         LocalModelArch::NemoConformerAed => {
             decode_canary_aed(loaded, &enc_features, feat_len, language, subtrace, step_prefix)
         }
+        LocalModelArch::CohereAsrV2 => unreachable!("handled via CohereAsrFeatureExtractor above"),
     }
 }
 
@@ -2138,7 +2309,11 @@ fn decode_canary_aed(
         )?;
 
         let logits = extract_float_array_3d(logits_val, "canary.logits")?;
-        let seq_pos = logits.shape()[1].saturating_sub(1);
+        let shape = logits.shape();
+        if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
+            return Err("Canary decoder returned empty logits".to_string());
+        }
+        let seq_pos = shape[1] - 1;
         let row = logits.slice(s![0, seq_pos, ..]);
         let next_tok = argmax_f32_iter(row.iter().copied());
 
@@ -2197,6 +2372,1010 @@ fn inspect_canary_mems_dims(decoder: &Session) -> (usize, usize) {
     (10, 1024)
 }
 
+enum KvTensor {
+    F16(Array4<f16>),
+    F32(Array4<f32>),
+}
+
+impl KvTensor {
+    fn zeros(dtype: TensorElementType, batch: usize, heads: usize, seq: usize, dim: usize) -> Self {
+        match dtype {
+            TensorElementType::Float16 => {
+                Self::F16(Array4::from_elem((batch, heads, seq, dim), f16::ZERO))
+            }
+            _ => Self::F32(Array4::<f32>::zeros((batch, heads, seq, dim))),
+        }
+    }
+
+    fn from_dyn(val: &DynValue, label: &str) -> Result<Self, String> {
+        match val.dtype().tensor_type() {
+            Some(TensorElementType::Float16) => val
+                .try_extract_array::<f16>()
+                .map_err(|e| format!("f16 KV extract '{}': {}", label, e))?
+                .into_dimensionality::<Ix4>()
+                .map(|a| Self::F16(a.to_owned()))
+                .map_err(|e| format!("4D f16 KV cast '{}': {}", label, e)),
+            Some(TensorElementType::Float32) => val
+                .try_extract_array::<f32>()
+                .map_err(|e| format!("f32 KV extract '{}': {}", label, e))?
+                .into_dimensionality::<Ix4>()
+                .map(|a| Self::F32(a.to_owned()))
+                .map_err(|e| format!("4D f32 KV cast '{}': {}", label, e)),
+            other => Err(format!("Unsupported KV cache dtype {:?} for '{}'", other, label)),
+        }
+    }
+
+    fn to_input(&self) -> Result<SessionInputValue<'static>, String> {
+        match self {
+            Self::F16(a) => Ok(Tensor::from_array(a.to_owned())
+                .map_err(|e| e.to_string())?
+                .into()),
+            Self::F32(a) => Ok(Tensor::from_array(a.to_owned())
+                .map_err(|e| e.to_string())?
+                .into()),
+        }
+    }
+}
+
+fn build_cohere_prompt_ids(
+    token_to_id: &HashMap<String, usize>,
+    language: &str,
+) -> Result<Vec<i64>, String> {
+    let norm_lang = normalize_language_code(language);
+    let lang_tok = if norm_lang == "auto" {
+        "<|unklang|>".to_string()
+    } else {
+        format!("<|{}|>", norm_lang)
+    };
+    if !token_to_id.contains_key(&lang_tok) {
+        return Err(format!(
+            "Cohere Transcribe 2.0 does not support language '{}' (missing prompt token {})",
+            norm_lang, lang_tok
+        ));
+    }
+
+    // Verified from Cohere processor_config.json + generation_config.json:
+    // ["▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|clean|>", "<|lang|>"]
+    let prompt_strs = [
+        "▁",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|pnc|>",
+        "<|clean|>",
+        lang_tok.as_str(),
+    ];
+    let mut prompt_ids = Vec::with_capacity(prompt_strs.len());
+    for tok in prompt_strs {
+        let &id = token_to_id
+            .get(tok)
+            .ok_or_else(|| format!("Cohere tokenizer missing prompt token '{}'", tok))?;
+        prompt_ids.push(id as i64);
+    }
+    Ok(prompt_ids)
+}
+
+fn inspect_cohere_decoder_layout(decoder: &Session) -> (usize, usize, usize, usize, TensorElementType) {
+    let mut num_layers = 0usize;
+    while decoder
+        .inputs()
+        .iter()
+        .any(|o| o.name() == format!("past_key_values.{num_layers}.decoder.key"))
+    {
+        num_layers += 1;
+    }
+    if num_layers == 0 {
+        num_layers = 4;
+    }
+    let dec_outlet = decoder
+        .inputs()
+        .iter()
+        .find(|o| o.name() == "past_key_values.0.decoder.key");
+    let dec_heads = dec_outlet
+        .and_then(|o| o.dtype().tensor_shape())
+        .and_then(|s| s.get(1).copied())
+        .filter(|&d| d > 0)
+        .unwrap_or(4) as usize;
+    let head_dim = dec_outlet
+        .and_then(|o| o.dtype().tensor_shape())
+        .and_then(|s| s.get(3).copied())
+        .filter(|&d| d > 0)
+        .unwrap_or(128) as usize;
+    let kv_dtype = dec_outlet
+        .and_then(|o| o.dtype().tensor_type())
+        .unwrap_or(TensorElementType::Float16);
+    let enc_heads = decoder
+        .inputs()
+        .iter()
+        .find(|o| o.name() == "past_key_values.0.encoder.key")
+        .and_then(|o| o.dtype().tensor_shape())
+        .and_then(|s| s.get(1).copied())
+        .filter(|&d| d > 0)
+        .unwrap_or(8) as usize;
+    (num_layers, dec_heads, enc_heads, head_dim, kv_dtype)
+}
+
+fn make_int_2d_dyn_value(
+    session: &Session,
+    input_name: &str,
+    arr: &Array2<i64>,
+) -> Result<DynValue, String> {
+    let dtype = session_input_element_type(session, input_name).unwrap_or(TensorElementType::Int64);
+    match dtype {
+        TensorElementType::Int32 => {
+            let cast = arr.mapv(|v| v as i32);
+            Ok(Tensor::from_array(cast).map_err(|e| e.to_string())?.into_dyn())
+        }
+        TensorElementType::Bool => {
+            let cast = arr.mapv(|v| v != 0);
+            Ok(Tensor::from_array(cast).map_err(|e| e.to_string())?.into_dyn())
+        }
+        _ => {
+            let cloned = arr.to_owned();
+            Ok(Tensor::from_array(cloned).map_err(|e| e.to_string())?.into_dyn())
+        }
+    }
+}
+
+fn make_float_dyn_value<D: Dimension + 'static>(
+    session: &Session,
+    input_name: &str,
+    arr: ArrayView<'_, f32, D>,
+) -> Result<DynValue, String> {
+    let dtype = session_input_element_type(session, input_name).unwrap_or(TensorElementType::Float32);
+    match dtype {
+        TensorElementType::Float16 => {
+            let shape = arr.raw_dim();
+            let data: Vec<f16> = arr.iter().copied().map(f16::from_f32).collect();
+            let owned = Array::from_shape_vec(shape, data).map_err(|e| e.to_string())?;
+            Ok(Tensor::from_array(owned).map_err(|e| e.to_string())?.into_dyn())
+        }
+        _ => {
+            let owned = arr.to_owned();
+            Ok(Tensor::from_array(owned).map_err(|e| e.to_string())?.into_dyn())
+        }
+    }
+}
+
+fn make_empty_kv_dyn_value(
+    dtype: TensorElementType,
+    batch: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Result<DynValue, String> {
+    match dtype {
+        TensorElementType::Float16 => Tensor::from_array(Array4::<f16>::from_elem(
+            (batch, heads, 0, head_dim),
+            f16::ZERO,
+        ))
+        .map(|t| t.into_dyn())
+        .map_err(|e| e.to_string()),
+        _ => Tensor::from_array(Array4::<f32>::zeros((batch, heads, 0, head_dim)))
+            .map(|t| t.into_dyn())
+            .map_err(|e| e.to_string()),
+    }
+}
+
+fn argmax_last_row_logits(val: &DynValue, label: &str) -> Result<usize, String> {
+    match val.dtype().tensor_type() {
+        Some(TensorElementType::Float16) => {
+            let view = val
+                .try_extract_array::<f16>()
+                .map_err(|e| format!("Failed extracting f16 logits '{}': {}", label, e))?
+                .into_dimensionality::<Ix3>()
+                .map_err(|e| format!("3D cast error on '{}': {}", label, e))?;
+            let shape = view.shape();
+            if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
+                return Err(format!("Cohere decoder returned empty logits {:?}", shape));
+            }
+            Ok(argmax_f32_iter(
+                view.slice(s![0, shape[1] - 1, ..])
+                    .iter()
+                    .copied()
+                    .map(f16::to_f32),
+            ))
+        }
+        Some(TensorElementType::Float32) => {
+            let view = val
+                .try_extract_array::<f32>()
+                .map_err(|e| format!("Failed extracting f32 logits '{}': {}", label, e))?
+                .into_dimensionality::<Ix3>()
+                .map_err(|e| format!("3D cast error on '{}': {}", label, e))?;
+            let shape = view.shape();
+            if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
+                return Err(format!("Cohere decoder returned empty logits {:?}", shape));
+            }
+            Ok(argmax_f32_iter(
+                view.slice(s![0, shape[1] - 1, ..]).iter().copied(),
+            ))
+        }
+        other => Err(format!("Unsupported dtype {:?} for logits '{}'", other, label)),
+    }
+}
+
+fn bind_cohere_decoder_outputs(
+    binding: &mut IoBinding,
+    cpu_mem: &MemoryInfo<'_>,
+    cuda_mem: &MemoryInfo<'_>,
+    pres_dk_names: &[String],
+    pres_dv_names: &[String],
+    pres_ek_names: Option<&[String]>,
+    pres_ev_names: Option<&[String]>,
+) -> Result<(), String> {
+    binding
+        .bind_output_to_device("logits", cpu_mem)
+        .map_err(|e| format!("Cohere IoBinding bind logits failed: {}", e))?;
+    for (dk, dv) in pres_dk_names.iter().zip(pres_dv_names.iter()) {
+        binding
+            .bind_output_to_device(dk.as_str(), cuda_mem)
+            .map_err(|e| format!("Cohere IoBinding bind '{}' failed: {}", dk, e))?;
+        binding
+            .bind_output_to_device(dv.as_str(), cuda_mem)
+            .map_err(|e| format!("Cohere IoBinding bind '{}' failed: {}", dv, e))?;
+    }
+    if let (Some(ek_names), Some(ev_names)) = (pres_ek_names, pres_ev_names) {
+        for (ek, ev) in ek_names.iter().zip(ev_names.iter()) {
+            binding
+                .bind_output_to_device(ek.as_str(), cuda_mem)
+                .map_err(|e| format!("Cohere IoBinding bind '{}' failed: {}", ek, e))?;
+            binding
+                .bind_output_to_device(ev.as_str(), cuda_mem)
+                .map_err(|e| format!("Cohere IoBinding bind '{}' failed: {}", ev, e))?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_cohere_asr_v2_cuda_iobinding(
+    loaded: &mut LoadedModel,
+    input_features: &Array3<f32>,
+    prompt_ids: &[i64],
+    cuda_mem: &MemoryInfo<'_>,
+    cpu_mem: &MemoryInfo<'_>,
+    mut enc_binding: IoBinding,
+    mut dec_binding: IoBinding,
+    mut trace: Option<&mut crate::telemetry::StepTrace>,
+    step_prefix: &str,
+) -> Result<String, String> {
+    // 1. Run encoder keeping `last_hidden_state` directly on CUDA VRAM and leaving
+    // unused `word_timestamp_logits` (~9.4 MB) / `word_boundary_logits` unbound.
+    let feat_val = make_float_dyn_value(&loaded.encoder, "input_features", input_features.view())?;
+    enc_binding
+        .bind_input("input_features", &feat_val)
+        .map_err(|e| format!("Cohere encoder IoBinding input error: {}", e))?;
+    enc_binding
+        .bind_output_to_device("last_hidden_state", cuda_mem)
+        .map_err(|e| format!("Cohere encoder IoBinding output error: {}", e))?;
+    let mut enc_outs = loaded
+        .encoder
+        .run_binding(&enc_binding)
+        .map_err(|e| format!("Cohere encoder IoBinding error: {}", e))?;
+    enc_binding
+        .synchronize_outputs()
+        .map_err(|e| format!("Cohere encoder sync error: {}", e))?;
+    let enc_hidden = enc_outs
+        .remove("last_hidden_state")
+        .ok_or_else(|| "Missing encoder output 'last_hidden_state'".to_string())?;
+    let encoder_frames = enc_hidden
+        .dtype()
+        .tensor_shape()
+        .and_then(|s| s.get(1).copied())
+        .unwrap_or(0);
+    drop(enc_outs);
+    drop(enc_binding);
+    drop(feat_val);
+
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_encoder_done"),
+            Some(serde_json::json!({
+                "encoder_frames": encoder_frames,
+                "iobinding": true,
+            })),
+        );
+    }
+
+    // 2. Autoregressive decoder keeping `encoder_hidden_states`, cross-attention
+    // encoder K/V (frozen after step 0), and self-attention decoder K/V on CUDA VRAM.
+    // Only tiny `input_ids` (upload) and `logits` (~32 KB download) cross PCIe.
+    let eos_id = loaded.cohere_eos_id;
+    let max_tokens = loaded.cohere_max_length.max(1);
+    let decoder = loaded
+        .decoder
+        .as_mut()
+        .ok_or_else(|| "Cohere decoder session missing".to_string())?;
+    let (num_layers, dec_heads, enc_heads, head_dim, kv_dtype) =
+        inspect_cohere_decoder_layout(decoder);
+
+    let past_dk_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("past_key_values.{l}.decoder.key"))
+        .collect();
+    let past_dv_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("past_key_values.{l}.decoder.value"))
+        .collect();
+    let past_ek_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("past_key_values.{l}.encoder.key"))
+        .collect();
+    let past_ev_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("past_key_values.{l}.encoder.value"))
+        .collect();
+    let pres_dk_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("present.{l}.decoder.key"))
+        .collect();
+    let pres_dv_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("present.{l}.decoder.value"))
+        .collect();
+    let pres_ek_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("present.{l}.encoder.key"))
+        .collect();
+    let pres_ev_names: Vec<String> = (0..num_layers)
+        .map(|l| format!("present.{l}.encoder.value"))
+        .collect();
+
+    dec_binding
+        .bind_input("encoder_hidden_states", &enc_hidden)
+        .map_err(|e| format!("Cohere decoder bind encoder_hidden_states error: {}", e))?;
+    drop(enc_hidden);
+
+    let empty_dec_k = make_empty_kv_dyn_value(kv_dtype, 1, dec_heads, head_dim)?;
+    let empty_dec_v = make_empty_kv_dyn_value(kv_dtype, 1, dec_heads, head_dim)?;
+    let empty_enc_k = make_empty_kv_dyn_value(kv_dtype, 1, enc_heads, head_dim)?;
+    let empty_enc_v = make_empty_kv_dyn_value(kv_dtype, 1, enc_heads, head_dim)?;
+    for l in 0..num_layers {
+        dec_binding
+            .bind_input(past_dk_names[l].as_str(), &empty_dec_k)
+            .map_err(|e| format!("Cohere bind initial '{}' error: {}", past_dk_names[l], e))?;
+        dec_binding
+            .bind_input(past_dv_names[l].as_str(), &empty_dec_v)
+            .map_err(|e| format!("Cohere bind initial '{}' error: {}", past_dv_names[l], e))?;
+        dec_binding
+            .bind_input(past_ek_names[l].as_str(), &empty_enc_k)
+            .map_err(|e| format!("Cohere bind initial '{}' error: {}", past_ek_names[l], e))?;
+        dec_binding
+            .bind_input(past_ev_names[l].as_str(), &empty_enc_v)
+            .map_err(|e| format!("Cohere bind initial '{}' error: {}", past_ev_names[l], e))?;
+    }
+    drop((empty_dec_k, empty_dec_v, empty_enc_k, empty_enc_v));
+
+    bind_cohere_decoder_outputs(
+        &mut dec_binding,
+        cpu_mem,
+        cuda_mem,
+        &pres_dk_names,
+        &pres_dv_names,
+        Some(&pres_ek_names),
+        Some(&pres_ev_names),
+    )?;
+
+    let mut cur_ids: Vec<i64> = prompt_ids.to_vec();
+    let mut generated: Vec<usize> = Vec::new();
+    let mut new_dec_k: Vec<DynValue> = Vec::with_capacity(num_layers);
+    let mut new_dec_v: Vec<DynValue> = Vec::with_capacity(num_layers);
+    let mut new_enc_k: Vec<DynValue> = Vec::with_capacity(num_layers);
+    let mut new_enc_v: Vec<DynValue> = Vec::with_capacity(num_layers);
+
+    for step in 0..max_tokens {
+        let ids_arr = Array2::from_shape_vec((1, cur_ids.len()), cur_ids.clone())
+            .map_err(|e| e.to_string())?;
+        let ids_val = make_int_2d_dyn_value(decoder, "input_ids", &ids_arr)?;
+        dec_binding
+            .bind_input("input_ids", &ids_val)
+            .map_err(|e| format!("Cohere bind input_ids error: {}", e))?;
+
+        let mut outs = decoder
+            .run_binding(&dec_binding)
+            .map_err(|e| format!("Cohere decoder IoBinding error: {}", e))?;
+        dec_binding
+            .synchronize_outputs()
+            .map_err(|e| format!("Cohere decoder sync error: {}", e))?;
+
+        let logits_val = select_output(&outs, &["logits"], Some(0), "cohere.logits")?;
+        let next_tok = argmax_last_row_logits(logits_val, "cohere.logits")?;
+
+        if next_tok == eos_id {
+            break;
+        }
+        generated.push(next_tok);
+        cur_ids = vec![next_tok as i64];
+
+        new_dec_k.clear();
+        new_dec_v.clear();
+        for l in 0..num_layers {
+            let dk = outs
+                .remove(pres_dk_names[l].as_str())
+                .ok_or_else(|| format!("Missing '{}'", pres_dk_names[l]))?;
+            let dv = outs
+                .remove(pres_dv_names[l].as_str())
+                .ok_or_else(|| format!("Missing '{}'", pres_dv_names[l]))?;
+            new_dec_k.push(dk);
+            new_dec_v.push(dv);
+            if step == 0 {
+                let ek = outs
+                    .remove(pres_ek_names[l].as_str())
+                    .ok_or_else(|| format!("Missing '{}'", pres_ek_names[l]))?;
+                let ev = outs
+                    .remove(pres_ev_names[l].as_str())
+                    .ok_or_else(|| format!("Missing '{}'", pres_ev_names[l]))?;
+                new_enc_k.push(ek);
+                new_enc_v.push(ev);
+            }
+        }
+        drop(outs);
+
+        // Clearing outputs forces fresh BFCArena allocations on the next step so
+        // `present.*` never aliases `past_key_values.*` held in `dec_binding`.
+        dec_binding.clear_outputs();
+        bind_cohere_decoder_outputs(
+            &mut dec_binding,
+            cpu_mem,
+            cuda_mem,
+            &pres_dk_names,
+            &pres_dv_names,
+            None,
+            None,
+        )?;
+        for l in 0..num_layers {
+            dec_binding
+                .bind_input(past_dk_names[l].as_str(), &new_dec_k[l])
+                .map_err(|e| format!("Cohere rebind '{}' error: {}", past_dk_names[l], e))?;
+            dec_binding
+                .bind_input(past_dv_names[l].as_str(), &new_dec_v[l])
+                .map_err(|e| format!("Cohere rebind '{}' error: {}", past_dv_names[l], e))?;
+            if step == 0 {
+                dec_binding
+                    .bind_input(past_ek_names[l].as_str(), &new_enc_k[l])
+                    .map_err(|e| format!("Cohere rebind '{}' error: {}", past_ek_names[l], e))?;
+                dec_binding
+                    .bind_input(past_ev_names[l].as_str(), &new_enc_v[l])
+                    .map_err(|e| format!("Cohere rebind '{}' error: {}", past_ev_names[l], e))?;
+            }
+        }
+        new_dec_k.clear();
+        new_dec_v.clear();
+        if step == 0 {
+            new_enc_k.clear();
+            new_enc_v.clear();
+        }
+    }
+
+    drop(dec_binding);
+
+    let text = loaded
+        .cohere_tokenizer
+        .as_ref()
+        .map(|t| t.decode_tokens(&generated))
+        .unwrap_or_default();
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_decoder_done"),
+            Some(serde_json::json!({
+                "tokens": generated.len(),
+                "chars": text.chars().count(),
+                "iobinding": true,
+            })),
+        );
+    }
+    Ok(text)
+}
+
+fn decode_cohere_asr_v2(
+    loaded: &mut LoadedModel,
+    input_features: &Array3<f32>,
+    language: &str,
+    mut trace: Option<&mut crate::telemetry::StepTrace>,
+    step_prefix: &str,
+) -> Result<String, String> {
+    let prompt_ids = build_cohere_prompt_ids(&loaded.token_to_id, language)?;
+    if loaded.backend == ExecutionBackend::Cuda {
+        let bindings = (|| -> ort::Result<_> {
+            let cuda_mem = MemoryInfo::new(
+                AllocationDevice::CUDA,
+                0,
+                AllocatorType::Device,
+                MemoryType::Default,
+            )?;
+            let cpu_mem = MemoryInfo::new(
+                AllocationDevice::CPU,
+                0,
+                AllocatorType::Device,
+                MemoryType::CPUOutput,
+            )?;
+            let enc_binding = loaded.encoder.create_binding()?;
+            let dec_binding = loaded
+                .decoder
+                .as_ref()
+                .ok_or_else(|| ort::Error::new("Cohere decoder session missing"))?
+                .create_binding()?;
+            Ok((cuda_mem, cpu_mem, enc_binding, dec_binding))
+        })();
+        match bindings {
+            Ok((cuda_mem, cpu_mem, enc_binding, dec_binding)) => {
+                return decode_cohere_asr_v2_cuda_iobinding(
+                    loaded,
+                    input_features,
+                    &prompt_ids,
+                    &cuda_mem,
+                    &cpu_mem,
+                    enc_binding,
+                    dec_binding,
+                    trace,
+                    step_prefix,
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[Local STT] Cohere CUDA IoBinding unavailable ({}); falling back to standard run.",
+                    e
+                );
+            }
+        }
+    }
+
+    let enc_hidden = {
+        let feat_val = make_float_input(&loaded.encoder, "input_features", input_features.view())?;
+        let outs = loaded
+            .encoder
+            .run(ort::inputs!["input_features" => feat_val])
+            .map_err(|e| format!("Cohere encoder error: {}", e))?;
+        let hidden_val = select_output(&outs, &["last_hidden_state"], Some(0), "cohere.last_hidden_state")?;
+        extract_float_array_3d(hidden_val, "cohere.last_hidden_state")?
+    };
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_encoder_done"),
+            Some(serde_json::json!({
+                "encoder_frames": enc_hidden.shape().get(1).copied().unwrap_or(0),
+                "iobinding": false,
+            })),
+        );
+    }
+
+    let eos_id = loaded.cohere_eos_id;
+    let max_tokens = loaded.cohere_max_length.max(1);
+    let decoder = loaded
+        .decoder
+        .as_mut()
+        .ok_or_else(|| "Cohere decoder session missing".to_string())?;
+    let (num_layers, dec_heads, enc_heads, head_dim, kv_dtype) =
+        inspect_cohere_decoder_layout(decoder);
+
+    let mut past_dec_k: Vec<KvTensor> = (0..num_layers)
+        .map(|_| KvTensor::zeros(kv_dtype, 1, dec_heads, 0, head_dim))
+        .collect();
+    let mut past_dec_v: Vec<KvTensor> = (0..num_layers)
+        .map(|_| KvTensor::zeros(kv_dtype, 1, dec_heads, 0, head_dim))
+        .collect();
+    let mut past_enc_k: Vec<KvTensor> = (0..num_layers)
+        .map(|_| KvTensor::zeros(kv_dtype, 1, enc_heads, 0, head_dim))
+        .collect();
+    let mut past_enc_v: Vec<KvTensor> = (0..num_layers)
+        .map(|_| KvTensor::zeros(kv_dtype, 1, enc_heads, 0, head_dim))
+        .collect();
+
+    let mut cur_ids = prompt_ids;
+    let mut generated: Vec<usize> = Vec::new();
+
+    for step in 0..max_tokens {
+        let step_len = cur_ids.len();
+        let ids_arr =
+            Array2::from_shape_vec((1, step_len), cur_ids.clone()).map_err(|e| e.to_string())?;
+        let mut inputs: Vec<(String, SessionInputValue<'static>)> =
+            Vec::with_capacity(2 + num_layers * 4);
+        inputs.push((
+            "input_ids".to_string(),
+            make_int_2d_input(decoder, "input_ids", &ids_arr)?,
+        ));
+        inputs.push((
+            "encoder_hidden_states".to_string(),
+            make_float_input(decoder, "encoder_hidden_states", enc_hidden.view())?,
+        ));
+        for layer in 0..num_layers {
+            inputs.push((
+                format!("past_key_values.{layer}.decoder.key"),
+                past_dec_k[layer].to_input()?,
+            ));
+            inputs.push((
+                format!("past_key_values.{layer}.decoder.value"),
+                past_dec_v[layer].to_input()?,
+            ));
+            inputs.push((
+                format!("past_key_values.{layer}.encoder.key"),
+                past_enc_k[layer].to_input()?,
+            ));
+            inputs.push((
+                format!("past_key_values.{layer}.encoder.value"),
+                past_enc_v[layer].to_input()?,
+            ));
+        }
+
+        let outs = decoder
+            .run(SessionInputs::from(inputs))
+            .map_err(|e| format!("Cohere decoder error: {}", e))?;
+        let logits_val = select_output(&outs, &["logits"], Some(0), "cohere.logits")?;
+        let next_tok = argmax_last_row_logits(logits_val, "cohere.logits")?;
+
+        if next_tok == eos_id {
+            break;
+        }
+        generated.push(next_tok);
+        cur_ids = vec![next_tok as i64];
+
+        for layer in 0..num_layers {
+            let dk_name = format!("present.{layer}.decoder.key");
+            let dv_name = format!("present.{layer}.decoder.value");
+            let dk = select_output(&outs, &[dk_name.as_str()], None, &dk_name)?;
+            let dv = select_output(&outs, &[dv_name.as_str()], None, &dv_name)?;
+            past_dec_k[layer] = KvTensor::from_dyn(dk, &dk_name)?;
+            past_dec_v[layer] = KvTensor::from_dyn(dv, &dv_name)?;
+            if step == 0 {
+                // Cross-attention encoder K/V is constant across all decoding steps.
+                let ek_name = format!("present.{layer}.encoder.key");
+                let ev_name = format!("present.{layer}.encoder.value");
+                let ek = select_output(&outs, &[ek_name.as_str()], None, &ek_name)?;
+                let ev = select_output(&outs, &[ev_name.as_str()], None, &ev_name)?;
+                past_enc_k[layer] = KvTensor::from_dyn(ek, &ek_name)?;
+                past_enc_v[layer] = KvTensor::from_dyn(ev, &ev_name)?;
+            }
+        }
+    }
+
+    let text = loaded
+        .cohere_tokenizer
+        .as_ref()
+        .map(|t| t.decode_tokens(&generated))
+        .unwrap_or_default();
+    if let Some(ref mut tr) = trace {
+        tr.mark(
+            &format!("{step_prefix}_decoder_done"),
+            Some(serde_json::json!({
+                "tokens": generated.len(),
+                "chars": text.chars().count(),
+                "iobinding": false,
+            })),
+        );
+    }
+    Ok(text)
+}
+
+fn load_cohere_tokenizer(path: &Path) -> Result<CohereTokenizer, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading Cohere tokenizer {:?}: {}", path, e))?;
+    let json: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid Cohere tokenizer JSON {:?}: {}", path, e))?;
+
+    let mut entries: Vec<(usize, String, bool)> = Vec::new();
+    let mut token_to_id = HashMap::new();
+
+    if let Some(vocab_obj) = json
+        .get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(|v| v.as_object())
+    {
+        for (tok, id_val) in vocab_obj {
+            if let Some(id) = id_val.as_u64() {
+                let id_u = id as usize;
+                token_to_id.insert(tok.clone(), id_u);
+                entries.push((id_u, tok.clone(), false));
+            }
+        }
+    }
+
+    if let Some(added_arr) = json.get("added_tokens").and_then(|a| a.as_array()) {
+        for item in added_arr {
+            let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let Some(content) = item.get("content").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let special = item
+                .get("special")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let id_u = id as usize;
+            token_to_id.insert(content.to_string(), id_u);
+            entries.push((id_u, content.to_string(), special));
+        }
+    }
+
+    if entries.is_empty() {
+        return Err(format!("Cohere tokenizer {:?} has empty vocab", path));
+    }
+    let max_id = entries.iter().map(|(id, _, _)| *id).max().unwrap_or(0);
+    if max_id > 1_000_000 {
+        return Err(format!(
+            "Cohere tokenizer {:?} has excessive token id {}",
+            path, max_id
+        ));
+    }
+    let mut id_to_token = vec![String::new(); max_id + 1];
+    let mut is_special = vec![false; max_id + 1];
+    for (id, tok, special) in entries {
+        id_to_token[id] = tok;
+        is_special[id] = special;
+    }
+    Ok(CohereTokenizer {
+        id_to_token,
+        is_special,
+        token_to_id,
+    })
+}
+
+fn hz_to_mel_slaney(freq: f64) -> f64 {
+    const MIN_LOG_HZ: f64 = 1000.0;
+    const MIN_LOG_MEL: f64 = 15.0;
+    let log_step = 27.0 / 6.4_f64.ln();
+    if freq < MIN_LOG_HZ {
+        3.0 * freq / 200.0
+    } else {
+        MIN_LOG_MEL + (freq / MIN_LOG_HZ).ln() * log_step
+    }
+}
+
+fn mel_to_hz_slaney(mel: f64) -> f64 {
+    const MIN_LOG_HZ: f64 = 1000.0;
+    const MIN_LOG_MEL: f64 = 15.0;
+    let log_step = 6.4_f64.ln() / 27.0;
+    if mel < MIN_LOG_MEL {
+        200.0 * mel / 3.0
+    } else {
+        MIN_LOG_HZ * ((mel - MIN_LOG_MEL) * log_step).exp()
+    }
+}
+
+struct SparseMelBand {
+    start_k: usize,
+    weights: Vec<f32>,
+}
+
+/// Sparse 128-band Slaney-normalized Slaney-scale mel filterbank matching
+/// `transformers.audio_utils.mel_filter_bank(257, 128, 0.0, 8000.0, 16000, norm="slaney", mel_scale="slaney")`.
+/// Skipping zero weights eliminates ~95% of multiply-adds vs a dense 128x257 dot product.
+fn cohere_slaney_mel_filters() -> &'static [SparseMelBand] {
+    static FILTERS: OnceLock<Vec<SparseMelBand>> = OnceLock::new();
+    FILTERS.get_or_init(|| {
+        const N_MELS: usize = 128;
+        const N_FREQS: usize = 257; // 512 / 2 + 1
+        let mel_min = hz_to_mel_slaney(0.0);
+        let mel_max = hz_to_mel_slaney(8000.0);
+        let n_pts = N_MELS + 2;
+        let filter_freqs: Vec<f64> = (0..n_pts)
+            .map(|i| {
+                let m = mel_min + (mel_max - mel_min) * (i as f64) / ((n_pts - 1) as f64);
+                mel_to_hz_slaney(m)
+            })
+            .collect();
+        let fft_freqs: Vec<f64> = (0..N_FREQS)
+            .map(|k| 8000.0 * (k as f64) / ((N_FREQS - 1) as f64))
+            .collect();
+
+        let mut bands = Vec::with_capacity(N_MELS);
+        for m in 0..N_MELS {
+            let f_left = filter_freqs[m];
+            let f_center = filter_freqs[m + 1];
+            let f_right = filter_freqs[m + 2];
+            let denom_left = (f_center - f_left).max(1e-12);
+            let denom_right = (f_right - f_center).max(1e-12);
+            let enorm = 2.0 / (f_right - f_left).max(1e-12);
+            let mut first = None;
+            let mut last = 0usize;
+            let mut dense = [0.0_f32; N_FREQS];
+            for k in 0..N_FREQS {
+                let f = fft_freqs[k];
+                let down = (f - f_left) / denom_left;
+                let up = (f_right - f) / denom_right;
+                let w = (down.min(up).max(0.0) * enorm) as f32;
+                if w > 0.0 {
+                    if first.is_none() {
+                        first = Some(k);
+                    }
+                    last = k;
+                    dense[k] = w;
+                }
+            }
+            if let Some(start_k) = first {
+                bands.push(SparseMelBand {
+                    start_k,
+                    weights: dense[start_k..=last].to_vec(),
+                });
+            } else {
+                bands.push(SparseMelBand {
+                    start_k: 0,
+                    weights: Vec::new(),
+                });
+            }
+        }
+        bands
+    })
+}
+
+fn cohere_hann_window() -> &'static [f32; 400] {
+    static WINDOW: OnceLock<[f32; 400]> = OnceLock::new();
+    WINDOW.get_or_init(|| {
+        std::array::from_fn(|n| {
+            0.5 - 0.5 * (2.0 * std::f32::consts::PI * (n as f32) / 399.0).cos()
+        })
+    })
+}
+
+struct Fft512Tables {
+    bit_rev: [u16; 512],
+    cos: [[f32; 256]; 9],
+    sin: [[f32; 256]; 9],
+}
+
+fn fft_512_tables() -> &'static Fft512Tables {
+    static TABLES: OnceLock<Fft512Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut bit_rev = [0u16; 512];
+        let mut j = 0usize;
+        for i in 1..512 {
+            let mut bit = 256usize;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            bit_rev[i] = j as u16;
+        }
+        let mut cos = [[0.0_f32; 256]; 9];
+        let mut sin = [[0.0_f32; 256]; 9];
+        for stage in 0..9 {
+            let half = 1usize << stage;
+            let len = half << 1;
+            for k in 0..half {
+                let angle = -2.0 * std::f64::consts::PI * (k as f64) / (len as f64);
+                cos[stage][k] = angle.cos() as f32;
+                sin[stage][k] = angle.sin() as f32;
+            }
+        }
+        Fft512Tables { bit_rev, cos, sin }
+    })
+}
+
+fn fft_512_inplace(re: &mut [f32; 512], im: &mut [f32; 512]) {
+    let tables = fft_512_tables();
+    for i in 0..512 {
+        let j = tables.bit_rev[i] as usize;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    for stage in 0..9 {
+        let half = 1usize << stage;
+        let len = half << 1;
+        let cos_row = &tables.cos[stage];
+        let sin_row = &tables.sin[stage];
+        let mut start = 0usize;
+        while start < 512 {
+            for k in 0..half {
+                let w_re = cos_row[k];
+                let w_im = sin_row[k];
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let t_re = re[start + k + half];
+                let t_im = im[start + k + half];
+                let v_re = t_re * w_re - t_im * w_im;
+                let v_im = t_re * w_im + t_im * w_re;
+                re[start + k] = u_re + v_re;
+                im[start + k] = u_im + v_im;
+                re[start + k + half] = u_re - v_re;
+                im[start + k + half] = u_im - v_im;
+            }
+            start += len;
+        }
+    }
+}
+
+/// Pure-Rust implementation of HuggingFace `CohereAsrFeatureExtractor` returning
+/// `[1, frames, 128]` normalized log-mel features for 16 kHz mono waveforms.
+pub(crate) fn extract_cohere_log_mel_features(samples: &[f32]) -> Array3<f32> {
+    const N_FFT: usize = 512;
+    const WIN_LEN: usize = 400;
+    const HOP_LEN: usize = 160;
+    const N_FREQS: usize = 257;
+    const N_MELS: usize = 128;
+    const PAD: usize = N_FFT / 2; // 256 (center=True, pad_mode="constant")
+    const WIN_OFFSET: usize = (N_FFT - WIN_LEN) / 2; // 56
+    const PREEMPH: f32 = 0.97;
+    const DITHER: f32 = 1e-5;
+    const LOG_GUARD: f32 = 1.0 / (16_777_216.0_f32); // 2^-24
+    const NORM_EPS: f32 = 1e-5;
+
+    if samples.is_empty() {
+        return Array3::<f32>::zeros((1, 1, N_MELS));
+    }
+
+    // Deterministic trig-free Irwin-Hall (4-uniform) bell dither (zero mean, std = DITHER)
+    // fused with preemphasis (0.97) directly into the zero-padded STFT buffer.
+    let mut rng_state = (samples.len() as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0x517C_C1B7_2722_0A95;
+    if rng_state == 0 {
+        rng_state = 1;
+    }
+    let mut next_u01 = || -> f32 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        ((rng_state >> 40) as f32 + 0.5) / ((1u64 << 24) as f32)
+    };
+    let dither_scale = DITHER * 3.0_f32.sqrt();
+    let mut padded = vec![0.0_f32; samples.len() + PAD * 2];
+    let mut prev = 0.0_f32;
+    for (t, &s) in samples.iter().enumerate() {
+        let bell = next_u01() + next_u01() + next_u01() + next_u01() - 2.0;
+        let d = s + dither_scale * bell;
+        padded[PAD + t] = if t == 0 { d } else { d - PREEMPH * prev };
+        prev = d;
+    }
+
+    let window = cohere_hann_window();
+    let valid_frames = (samples.len() / HOP_LEN).max(1);
+    let filters = cohere_slaney_mel_filters();
+    let mut mel_data = vec![0.0_f32; valid_frames * N_MELS];
+    let mut re = [0.0_f32; N_FFT];
+    let mut im = [0.0_f32; N_FFT];
+    let mut power = [0.0_f32; N_FREQS];
+
+    for (frame, row) in mel_data.chunks_exact_mut(N_MELS).enumerate() {
+        re.fill(0.0);
+        im.fill(0.0);
+        let base = frame * HOP_LEN + WIN_OFFSET;
+        let src = &padded[base..padded.len().min(base + WIN_LEN)];
+        for (n, &s) in src.iter().enumerate() {
+            re[WIN_OFFSET + n] = s * window[n];
+        }
+        fft_512_inplace(&mut re, &mut im);
+        for k in 0..N_FREQS {
+            power[k] = re[k] * re[k] + im[k] * im[k];
+        }
+        for (m, band) in filters.iter().enumerate() {
+            let p_slice = &power[band.start_k..band.start_k + band.weights.len()];
+            let mut sum = 0.0_f32;
+            for (&w, &p) in band.weights.iter().zip(p_slice.iter()) {
+                sum += w * p;
+            }
+            row[m] = (sum + LOG_GUARD).ln();
+        }
+    }
+
+    // Cache-friendly sequential per-mel-bin unbiased mean/std normalization.
+    let count_f = valid_frames as f32;
+    let var_denom = valid_frames.saturating_sub(1).max(1) as f32;
+    let mut means = [0.0_f32; N_MELS];
+    for row in mel_data.chunks_exact(N_MELS) {
+        for m in 0..N_MELS {
+            means[m] += row[m];
+        }
+    }
+    for m in 0..N_MELS {
+        means[m] /= count_f;
+    }
+
+    let mut vars = [0.0_f32; N_MELS];
+    for row in mel_data.chunks_exact(N_MELS) {
+        for m in 0..N_MELS {
+            let d = row[m] - means[m];
+            vars[m] += d * d;
+        }
+    }
+    let mut inv_stds = [0.0_f32; N_MELS];
+    for m in 0..N_MELS {
+        inv_stds[m] = 1.0 / ((vars[m] / var_denom).sqrt() + NORM_EPS);
+    }
+
+    for row in mel_data.chunks_exact_mut(N_MELS) {
+        for m in 0..N_MELS {
+            row[m] = (row[m] - means[m]) * inv_stds[m];
+        }
+    }
+
+    Array3::from_shape_vec((1, valid_frames, N_MELS), mel_data)
+        .expect("mel shape matches allocated buffer")
+}
+
 fn argmax_f32(slice: &[f32]) -> usize {
     argmax_f32_iter(slice.iter().copied())
 }
@@ -2243,6 +3422,12 @@ fn load_vocab_txt(path: &Path) -> Result<(Vec<String>, HashMap<String, usize>, u
     }
 
     let max_id = entries.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    if max_id > 1_000_000 {
+        return Err(format!(
+            "Vocab file {:?} has excessive token id {}",
+            path, max_id
+        ));
+    }
     let mut vocab = vec![String::new(); max_id + 1];
     for (id, tok) in entries {
         vocab[id] = tok;
@@ -2303,6 +3488,9 @@ pub fn decode_wav_to_f32_16k_mono(wav_bytes: &[u8]) -> Result<Vec<f32>, String> 
 
         if chunk_id == b"fmt " && chunk_len >= 16 && data_end >= data_start + 16 {
             channels = u16::from_le_bytes([wav_bytes[data_start + 2], wav_bytes[data_start + 3]]);
+            if channels == 0 {
+                return Err("Invalid WAV channel count: 0".to_string());
+            }
             sample_rate = u32::from_le_bytes([
                 wav_bytes[data_start + 4],
                 wav_bytes[data_start + 5],
@@ -2312,11 +3500,14 @@ pub fn decode_wav_to_f32_16k_mono(wav_bytes: &[u8]) -> Result<Vec<f32>, String> 
             bits_per_sample =
                 u16::from_le_bytes([wav_bytes[data_start + 14], wav_bytes[data_start + 15]]);
         } else if chunk_id == b"data" {
+            if channels == 0 {
+                return Err("Invalid WAV channel count: 0".to_string());
+            }
             if bits_per_sample != 16 {
                 return Err(format!("Unsupported local STT WAV bit depth: {}", bits_per_sample));
             }
             let payload = &wav_bytes[data_start..data_end];
-            let frame_bytes = (channels.max(1) as usize) * 2;
+            let frame_bytes = (channels as usize) * 2;
             let num_frames = payload.len() / frame_bytes;
             let mut out = Vec::with_capacity(num_frames);
             for frame in payload.chunks_exact(frame_bytes) {
@@ -2493,6 +3684,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Loads live %APPDATA%\\Sotto ONNX/TensorRT model; run explicitly with -- --ignored"]
     fn test_live_installed_local_model_warmup_and_transcribe() {
         if std::env::var_os("SOTTO_SKIP_LOCAL_STT_SMOKE").is_some() {
             println!("[LIVE TEST] Skipped via SOTTO_SKIP_LOCAL_STT_SMOKE");
@@ -2649,5 +3841,134 @@ mod tests {
 
         let auto_err = build_canary_prompt_ids(&vocab, "auto").unwrap_err();
         assert!(auto_err.contains("<|auto|>"));
+    }
+
+    #[test]
+    fn test_cpu_requested_with_trt_loaded_stays_cpu() {
+        assert_eq!(
+            backend_fallback_candidates(ExecutionBackend::Cpu, ExecutionBackend::TensorRtRtx, true),
+            vec![ExecutionBackend::Cpu]
+        );
+        assert_eq!(
+            backend_fallback_candidates(ExecutionBackend::Cpu, ExecutionBackend::Cuda, true),
+            vec![ExecutionBackend::Cpu]
+        );
+    }
+
+    #[test]
+    fn test_decode_wav_rejects_zero_channels() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&0u16.to_le_bytes()); // channels = 0
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        let err = decode_wav_to_f32_16k_mono(&wav).unwrap_err();
+        assert!(err.contains("channel count: 0"));
+    }
+
+    #[test]
+    fn test_idle_helpers_do_not_block_while_inner_locked() {
+        let engine = LocalSttEngine::new();
+        let _guard = engine.inner.lock().unwrap();
+        assert!(!engine.compact_cpu_if_idle(Duration::ZERO));
+        assert!(!engine.unload_if_idle(Duration::ZERO));
+        assert!(!engine.is_loaded());
+        assert!(!engine.has_gpu_resident_model());
+    }
+
+    #[test]
+    fn test_should_compact_decoder_on_idle_keeps_cohere_cuda_warm() {
+        assert!(!should_compact_decoder_on_idle(
+            LocalModelArch::CohereAsrV2,
+            ExecutionBackend::Cuda
+        ));
+        assert!(should_compact_decoder_on_idle(
+            LocalModelArch::CohereAsrV2,
+            ExecutionBackend::Cpu
+        ));
+        assert!(should_compact_decoder_on_idle(
+            LocalModelArch::NemoConformerTdt,
+            ExecutionBackend::TensorRtRtx
+        ));
+        assert!(should_compact_decoder_on_idle(
+            LocalModelArch::NemoConformerAed,
+            ExecutionBackend::Cuda
+        ));
+    }
+
+    #[test]
+    fn test_cohere_feature_extractor_shape_and_norm() {
+        let bands = cohere_slaney_mel_filters();
+        assert_eq!(bands.len(), 128);
+        assert!(bands.iter().all(|b| b.start_k + b.weights.len() <= 257));
+        let total_nnz: usize = bands.iter().map(|b| b.weights.len()).sum();
+        assert!(
+            total_nnz < 128 * 32,
+            "expected sparse mel filters, got {total_nnz} weights"
+        );
+
+        // 1.0s of 440 Hz tone @ 16 kHz -> 100 frames x 128 mels, zero-mean per bin
+        let tone: Vec<f32> = (0..16_000)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let feats = extract_cohere_log_mel_features(&tone);
+        assert_eq!(feats.shape(), &[1, 100, 128]);
+        assert!(feats.iter().all(|v| v.is_finite()));
+        let bin_mean: f32 = (0..100).map(|t| feats[[0, t, 10]]).sum::<f32>() / 100.0;
+        assert!(bin_mean.abs() < 1e-4, "expected ~0 mean per mel bin, got {bin_mean}");
+
+        // Empty and very short clips stay finite and non-empty
+        let empty = extract_cohere_log_mel_features(&[]);
+        assert_eq!(empty.shape(), &[1, 1, 128]);
+        let silence = extract_cohere_log_mel_features(&vec![0.0; 1_600]);
+        assert_eq!(silence.shape(), &[1, 10, 128]);
+        assert!(silence.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_cohere_tokenizer_byte_fallback_and_prompt() {
+        let mut token_to_id = HashMap::new();
+        for (tok, id) in [
+            ("▁", 13764usize),
+            ("<|startofcontext|>", 7),
+            ("<|startoftranscript|>", 4),
+            ("<|pnc|>", 5),
+            ("<|clean|>", 222),
+            ("<|en|>", 62),
+            ("<|unklang|>", 21),
+        ] {
+            token_to_id.insert(tok.to_string(), id);
+        }
+        assert_eq!(
+            build_cohere_prompt_ids(&token_to_id, "en").unwrap(),
+            vec![13764, 7, 4, 5, 222, 62]
+        );
+        assert_eq!(
+            build_cohere_prompt_ids(&token_to_id, "auto").unwrap(),
+            vec![13764, 7, 4, 5, 222, 21]
+        );
+        assert!(build_cohere_prompt_ids(&token_to_id, "hi").is_err());
+
+        let tok = CohereTokenizer {
+            id_to_token: vec![
+                "<|startoftranscript|>".into(),
+                "▁Caf".into(),
+                "<0xC3>".into(),
+                "<0xA9>".into(),
+                "▁Sotto.".into(),
+                "<|endoftext|>".into(),
+            ],
+            is_special: vec![true, false, false, false, false, true],
+            token_to_id,
+        };
+        assert_eq!(tok.decode_tokens(&[0, 1, 2, 3, 4, 5]), "Café Sotto.");
     }
 }

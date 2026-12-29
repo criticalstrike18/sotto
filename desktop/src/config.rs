@@ -1,11 +1,24 @@
 // Copyright (c) 2026 Sotto
 // Persistent Configuration for Voice Pill Customization & Post-Processing Pipeline
 
-use crate::cleaner::{DictionaryEntry, PostProcessMode, PostProcessOptions};
+use crate::cleaner::{DictionaryEntry, LearnedSuggestion, PostProcessMode, PostProcessOptions};
 use crate::hotkey::TriggerBinding;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn default_telemetry_enabled() -> bool {
+    cfg!(feature = "local-telemetry")
+}
+
+fn default_local_company() -> String {
+    "nvidia".to_string()
+}
 
 fn default_true() -> bool {
     true
@@ -36,7 +49,7 @@ fn default_llm_provider() -> String {
 }
 
 fn default_llm_model() -> String {
-    "qwen/qwen3.8-27b".to_string()
+    "openai/gpt-oss-120b".to_string()
 }
 
 /// How the recorder obtains microphone audio.
@@ -206,6 +219,23 @@ pub struct AppConfig {
     // Local telemetry & validation dataset capture (staging opt-in via `local-telemetry` feature)
     #[serde(default = "default_telemetry_enabled")]
     pub telemetry_enabled: bool,
+
+    // Automatic background OTA updates (respecting compiled channel + 5-minute deep idle apply)
+    #[serde(default = "default_true")]
+    pub auto_update_enabled: bool,
+
+    // On-demand Auto-Learn Dictionary & Suggestion Queue (zero idle background polling)
+    #[serde(default = "default_true")]
+    pub auto_learn_enabled: bool,
+    /// Opt-in permission (from Customization) to auto-add captured corrections directly to Dictionary.
+    #[serde(default)]
+    pub auto_learn_auto_add: bool,
+    #[serde(default)]
+    pub learned_suggestions: Vec<LearnedSuggestion>,
+    #[serde(default)]
+    pub dismissed_suggestions: Vec<String>,
+    #[serde(default)]
+    pub learned_entry_keys: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -249,6 +279,12 @@ impl Default for AppConfig {
             post_process_llm_model: default_llm_model(),
             post_process_style: 0,
             telemetry_enabled: default_telemetry_enabled(),
+            auto_update_enabled: true,
+            auto_learn_enabled: true,
+            auto_learn_auto_add: false,
+            learned_suggestions: Vec::new(),
+            dismissed_suggestions: Vec::new(),
+            learned_entry_keys: Vec::new(),
         }
     }
 }
@@ -396,6 +432,7 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        let _guard = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         Self::load_from_path(&Self::config_path())
     }
 
@@ -405,12 +442,50 @@ impl AppConfig {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Serialization error: {}", e))?;
-        fs::write(path, json).map_err(|e| format!("Write error: {}", e))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
+        if let Err(e) = fs::write(&tmp_path, json.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Write error: {}", e));
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Rename error: {}", e));
+        }
         Ok(())
     }
 
     pub fn save(&self) -> Result<(), String> {
+        let _guard = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         self.save_to_path(&Self::config_path())
+    }
+
+    /// Serializes read-modify-write config updates under `CONFIG_LOCK`.
+    pub fn update_locked<F, R>(f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        Self::mutate_locked(|cfg| (true, f(cfg)))
+    }
+
+    /// Serializes conditional read-modify-write config updates under `CONFIG_LOCK`,
+    /// saving atomically only when the closure returns `(true, _)`.
+    pub fn mutate_locked<F, R>(f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut Self) -> (bool, R),
+    {
+        let _guard = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let path = Self::config_path();
+        let mut cfg = Self::load_from_path(&path);
+        let (dirty, res) = f(&mut cfg);
+        if dirty {
+            cfg.save_to_path(&path)?;
+        }
+        Ok(res)
     }
 }
 
@@ -504,6 +579,20 @@ mod tests {
     }
 
     #[test]
+    fn auto_update_enabled_defaults_true_for_legacy_configs_and_round_trips() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("auto_update_enabled");
+        let legacy: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(legacy.auto_update_enabled);
+
+        let mut cfg = AppConfig::default();
+        cfg.auto_update_enabled = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.auto_update_enabled);
+    }
+
+    #[test]
     fn sotto_app_data_dir_resolves_standard_paths_per_os() {
         assert_eq!(
             resolve_app_data_dir_from("windows", Some(r"C:\Users\alice\AppData\Roaming"), None, None),
@@ -528,12 +617,55 @@ mod tests {
                 .join("Sotto")
         );
     }
-}
 
-fn default_telemetry_enabled() -> bool {
-    cfg!(feature = "local-telemetry")
-}
+    #[test]
+    fn auto_learn_settings_default_cleanly_for_legacy_configs() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("auto_learn_enabled");
+        object.remove("auto_learn_auto_add");
+        object.remove("learned_suggestions");
+        object.remove("dismissed_suggestions");
+        object.remove("learned_entry_keys");
 
-fn default_local_company() -> String {
-    "nvidia".to_string()
+        let cfg: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(cfg.auto_learn_enabled);
+        assert!(!cfg.auto_learn_auto_add);
+        assert!(cfg.learned_suggestions.is_empty());
+        assert!(cfg.dismissed_suggestions.is_empty());
+        assert!(cfg.learned_entry_keys.is_empty());
+    }
+
+    #[test]
+    fn dictionary_and_learned_suggestions_round_trip() {
+        let mut cfg = AppConfig::default();
+        cfg.auto_learn_enabled = false;
+        cfg.auto_learn_auto_add = true;
+        cfg.custom_dictionary.push(DictionaryEntry {
+            from: String::new(),
+            to: "WhisprFlow".to_string(),
+        });
+        cfg.learned_entry_keys.push("=>whisprflow".to_string());
+        cfg.dismissed_suggestions.push("foo=>bar".to_string());
+        cfg.learned_suggestions.push(LearnedSuggestion {
+            id: "=>whisprflow".to_string(),
+            from: String::new(),
+            to: "WhisprFlow".to_string(),
+            sample_misheard: "whisper flow".to_string(),
+            kind: crate::cleaner::CorrectionKind::Vocabulary,
+            hits: 2,
+            source_app: "Slack.exe".to_string(),
+            last_seen_ms: 1_700_000_000_000,
+        });
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.auto_learn_enabled);
+        assert!(decoded.auto_learn_auto_add);
+        assert_eq!(decoded.custom_dictionary.len(), 1);
+        assert_eq!(decoded.learned_entry_keys, vec!["=>whisprflow"]);
+        assert_eq!(decoded.dismissed_suggestions, vec!["foo=>bar"]);
+        assert_eq!(decoded.learned_suggestions.len(), 1);
+        assert_eq!(decoded.learned_suggestions[0].hits, 2);
+    }
 }

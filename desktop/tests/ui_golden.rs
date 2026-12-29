@@ -21,7 +21,10 @@
 //
 // Backend: winit-software (offscreen pixels, CI-safe).
 
-use sotto_desktop::{app_icon, HistoryItem, LocalModelItem, StudioWindow};
+use sotto_desktop::{
+    app_icon, HistoryItem, InstalledLocalModelItem, LocalDownloadQueueItem, LocalModelItem,
+    StudioWindow,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 
@@ -270,6 +273,9 @@ fn test_golden_masters() {
                     language_scope: "EN".into(),
                     param_summary: "".into(),
                     selected: true,
+                    is_active: true,
+                    has_deletable_variant: true,
+                    delete_prec_id: "fp16".into(),
                     has_int8: true,
                     int8_badge: "635 MB".into(),
                     int8_downloaded: false,
@@ -282,6 +288,14 @@ fn test_golden_masters() {
                     fp32_badge: "2.43 GB · CPU".into(),
                     fp32_downloaded: false,
                     fp32_selected: false,
+                    has_q4f16: false,
+                    q4f16_badge: "".into(),
+                    q4f16_downloaded: false,
+                    q4f16_selected: false,
+                    has_q4: false,
+                    q4_badge: "".into(),
+                    q4_downloaded: false,
+                    q4_selected: false,
                 },
                 LocalModelItem {
                     id: "canary-1b-v2".into(),
@@ -291,6 +305,9 @@ fn test_golden_masters() {
                     language_scope: "25 EU".into(),
                     param_summary: "".into(),
                     selected: false,
+                    is_active: false,
+                    has_deletable_variant: false,
+                    delete_prec_id: "".into(),
                     has_int8: true,
                     int8_badge: "950 MB".into(),
                     int8_downloaded: false,
@@ -303,6 +320,14 @@ fn test_golden_masters() {
                     fp32_badge: "".into(),
                     fp32_downloaded: false,
                     fp32_selected: false,
+                    has_q4f16: false,
+                    q4f16_badge: "".into(),
+                    q4f16_downloaded: false,
+                    q4f16_selected: false,
+                    has_q4: false,
+                    q4_badge: "".into(),
+                    q4_downloaded: false,
+                    q4_selected: false,
                 },
             ]))));
             studio.set_local_downloading(false);
@@ -326,6 +351,68 @@ fn test_golden_masters() {
             let (dw, dh, drgba) = snapshot_pixels(&studio);
             write_bmp(&preview_root.join("providers_local_progress.bmp"), dw, dh, &drgba);
 
+            studio.set_local_queue_items(ModelRc::from(Rc::new(VecModel::from(vec![
+                LocalDownloadQueueItem {
+                    job_id: 1,
+                    model_id: "cohere-transcribe-2.0-nano".into(),
+                    display_name: "Cohere Transcribe 2.0 Nano".into(),
+                    precision_label: "Q4F16".into(),
+                    backend_label: "CUDA GPU".into(),
+                    status_label: "Downloading".into(),
+                    detail: "184 MB / 357 MB · 16.2 MB/s · ~11s left".into(),
+                    progress_pct: 0.46,
+                    progress_label: "46%".into(),
+                    is_active: true,
+                    is_queued: false,
+                    is_error: false,
+                    is_done: false,
+                },
+                LocalDownloadQueueItem {
+                    job_id: 2,
+                    model_id: "canary-1b-v2".into(),
+                    display_name: "Canary 1B v2".into(),
+                    precision_label: "INT8".into(),
+                    backend_label: "TensorRT-RTX".into(),
+                    status_label: "#2 Queued".into(),
+                    detail: "981 MB to download".into(),
+                    progress_pct: 0.0,
+                    progress_label: "0%".into(),
+                    is_active: false,
+                    is_queued: true,
+                    is_error: false,
+                    is_done: false,
+                },
+            ]))));
+            studio.set_local_queue_summary("1 active · 1 queued".into());
+            studio.set_local_installed_models(ModelRc::from(Rc::new(VecModel::from(vec![
+                InstalledLocalModelItem {
+                    model_id: "cohere-transcribe-2.0".into(),
+                    display_name: "Cohere Transcribe 2.0".into(),
+                    precision_id: "q4f16".into(),
+                    precision_label: "Q4F16".into(),
+                    backend_label: "CUDA GPU".into(),
+                    size_label: "1.51 GB".into(),
+                    is_active: true,
+                    has_trt_cache: false,
+                },
+                InstalledLocalModelItem {
+                    model_id: "parakeet-tdt-0.6b-v2".into(),
+                    display_name: "Parakeet TDT 0.6B v2".into(),
+                    precision_id: "fp16".into(),
+                    precision_label: "FP16".into(),
+                    backend_label: "TensorRT-RTX".into(),
+                    size_label: "2.48 GB (incl. TRT cache)".into(),
+                    is_active: false,
+                    has_trt_cache: true,
+                },
+            ]))));
+            studio.set_local_storage_summary("5.83 GB total · 3.99 GB + TRT-RTX & CUDA".into());
+            studio.set_providers_viewport_y(-430.0);
+            let (mw, mh, mrgba) = snapshot_pixels(&studio);
+            write_bmp(&preview_root.join("providers_local_manager.bmp"), mw, mh, &mrgba);
+
+            studio.set_local_queue_items(ModelRc::default());
+            studio.set_local_installed_models(ModelRc::default());
             studio.set_local_downloading(false);
             studio.set_providers_viewport_y(0.0);
         }
@@ -336,7 +423,23 @@ fn test_golden_masters() {
     let (w, h, rgba) = snapshot_pixels(&studio);
     check_budget("customization", check_golden("customization", w, h, &rgba));
 
-    // Phase 5: narrow viewport dictations.
+    // Phase 5: about tab.
+    studio.set_active_tab(3);
+    studio.set_about_version("0.1.3-staging.142".into());
+    studio.set_about_channel_badge("Staging CI • Telemetry On".into());
+    studio.set_about_is_staging(true);
+    studio.set_about_git_sha("a1b2c3d".into());
+    studio.set_about_build_utc("2026-12-03T12:00Z".into());
+    studio.set_about_backend("RTX 3050 · TensorRT".into());
+    studio.set_about_update_state("available".into());
+    studio.set_about_update_status_text("Update v0.1.3-staging.143 is available on your staging channel.".into());
+    studio.set_about_latest_version("0.1.3-staging.143".into());
+    studio.set_about_release_notes("Channel OTA pipeline, background updates, and stability improvements.".into());
+    studio.set_about_release_url("https://github.com/criticalstrike18/sotto/releases/tag/staging-latest".into());
+    let (w, h, rgba) = snapshot_pixels(&studio);
+    check_budget("about", check_golden("about", w, h, &rgba));
+
+    // Phase 6: narrow viewport dictations.
     studio.set_active_tab(0);
     studio.window().set_size(slint::PhysicalSize::new(760, 600));
     let (w, h, rgba) = snapshot_pixels(&studio);

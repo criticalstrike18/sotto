@@ -10,29 +10,40 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LocalCompany {
     Nvidia,
+    Cohere,
 }
 
 impl LocalCompany {
     pub fn id(self) -> &'static str {
         match self {
             Self::Nvidia => "nvidia",
+            Self::Cohere => "cohere",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "cohere" => Self::Cohere,
+            _ => Self::Nvidia,
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Nvidia => "NVIDIA",
+            Self::Cohere => "Cohere",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::Nvidia => "NeMo Parakeet & Canary · TensorRT-RTX / CUDA / CPU",
+            Self::Cohere => "Transcribe 2.0 · CUDA GPU / CPU",
         }
     }
 }
 
-pub const ALL_LOCAL_COMPANIES: &[LocalCompany] = &[LocalCompany::Nvidia];
+pub const ALL_LOCAL_COMPANIES: &[LocalCompany] = &[LocalCompany::Nvidia, LocalCompany::Cohere];
 
 /// Weight precision tiers surfaced per model, filtered dynamically to match host silicon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,6 +51,8 @@ pub enum PrecisionTier {
     Int8,
     Fp16,
     Fp32,
+    Q4f16,
+    Q4,
 }
 
 impl PrecisionTier {
@@ -48,6 +61,8 @@ impl PrecisionTier {
             Self::Int8 => "int8",
             Self::Fp16 => "fp16",
             Self::Fp32 => "fp32",
+            Self::Q4f16 => "q4f16",
+            Self::Q4 => "q4",
         }
     }
 
@@ -56,6 +71,8 @@ impl PrecisionTier {
             Self::Int8 => "INT8",
             Self::Fp16 => "FP16",
             Self::Fp32 => "FP32",
+            Self::Q4f16 => "Q4F16",
+            Self::Q4 => "Q4",
         }
     }
 
@@ -64,6 +81,8 @@ impl PrecisionTier {
             "int8" => Some(Self::Int8),
             "fp16" | "float16" => Some(Self::Fp16),
             "fp32" | "float32" => Some(Self::Fp32),
+            "q4f16" | "q4_f16" => Some(Self::Q4f16),
+            "q4" | "q4f32" => Some(Self::Q4),
             _ => None,
         }
     }
@@ -100,6 +119,7 @@ impl ExecutionBackend {
 pub enum LocalModelArch {
     NemoConformerTdt,
     NemoConformerAed,
+    CohereAsrV2,
 }
 
 /// Detailed hardware capabilities detected on the host machine.
@@ -148,8 +168,11 @@ pub struct PrecisionSpec {
     pub min_gpu_vram_mb: u64,
     /// Minimum system RAM (MiB) required when executing on GPU (model load + host staging).
     pub min_host_ram_for_gpu_mb: u64,
-    /// Minimum system RAM (MiB) required when executing on CPU. `None` if GPU is required (FP16).
+    /// Minimum system RAM (MiB) required when executing on CPU. `None` if GPU is required (FP16 / Q4F16).
     pub min_cpu_ram_mb: Option<u64>,
+    /// Whether this weight graph can be compiled with TensorRT-RTX on RTX GPUs.
+    /// Set `false` for `MatMulNBits` quantized graphs so they execute on CUDA EP directly.
+    pub allow_tensorrt_rtx: bool,
     pub encoder_filename: &'static str,
     pub decoder_filename: &'static str,
     pub artifacts: &'static [ModelArtifact],
@@ -218,6 +241,11 @@ pub const NVIDIA_25_EU_LANGUAGES: &[&str] = &[
     "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk",
 ];
 
+/// Official 14 languages supported by Cohere Transcribe 2.0 and 2.0 Nano.
+pub const COHERE_14_LANGUAGES: &[&str] = &[
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+];
+
 pub const ENGLISH_ONLY: &[&str] = &["en"];
 
 // Shared NeMo feature extractors (`nemo80.onnx` and `nemo128.onnx`)
@@ -232,8 +260,8 @@ const NEMO80_SHARED: ModelArtifact = ModelArtifact {
 const NEMO128_SHARED: ModelArtifact = ModelArtifact {
     filename: "nemo128.onnx",
     url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx",
-    expected_bytes: 139_764,
-    sha256: Some("a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
+    expected_bytes: 138_778,
+    sha256: Some("52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07"),
     shared_slot: true,
 };
 
@@ -356,6 +384,7 @@ const PARAKEET_110M_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 1_500,
         min_host_ram_for_gpu_mb: 4_000,
         min_cpu_ram_mb: Some(4_000),
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.int8.onnx",
         decoder_filename: "decoder_joint-model.int8.onnx",
         artifacts: PARAKEET_110M_INT8_FILES,
@@ -365,6 +394,7 @@ const PARAKEET_110M_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 2_000,
         min_host_ram_for_gpu_mb: 4_000,
         min_cpu_ram_mb: None,
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.fp16.onnx",
         decoder_filename: "decoder_joint-model.fp16.onnx",
         artifacts: PARAKEET_110M_FP16_FILES,
@@ -374,6 +404,7 @@ const PARAKEET_110M_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 3_000,
         min_host_ram_for_gpu_mb: 6_000,
         min_cpu_ram_mb: Some(8_000),
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.onnx",
         decoder_filename: "decoder_joint-model.onnx",
         artifacts: PARAKEET_110M_FP32_FILES,
@@ -387,15 +418,15 @@ const PARAKEET_V2_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.int8.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.int8.onnx",
-        expected_bytes: 652_184_014,
-        sha256: Some("3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155"),
+        expected_bytes: 636_386_400,
+        sha256: Some("4aa078000b297e76b2620d1d07becfb1fd612971845fd3e27fcca35e9114d89d"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder_joint-model.int8.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/decoder_joint-model.int8.onnx",
-        expected_bytes: 8_998_286,
-        sha256: Some("a449f49acd68979d418651dd2dcb737cc0f1bf0225e009e29ee326354edbf7d3"),
+        expected_bytes: 9_716_793,
+        sha256: Some("097d6c656ab40d266b8030c369a4d836934cb7f3aaea7b8827a37784a1b6ee19"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -408,7 +439,7 @@ const PARAKEET_V2_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -451,22 +482,22 @@ const PARAKEET_V2_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.onnx",
-        expected_bytes: 41_770_866,
-        sha256: Some("3987bcd28175d829d12888a996a84e8f62a0e374d9ffd640662c1515adc679d3"),
+        expected_bytes: 3_410_015,
+        sha256: Some("81107a685fe531b58219307cc59d10028d9253c65eade7aafac4f5c1827c86e9"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "encoder-model.onnx.data",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.onnx.data",
-        expected_bytes: 2_435_420_160,
-        sha256: Some("4dab7362d4874d85965045b1e41b2d61dd2cc0fb25671a7f6b3dc47bf120cc41"),
+        expected_bytes: 2_476_376_064,
+        sha256: Some("82da3f8696afb2aabf0502061d585caedb1ed66219d9d5953d5b24fa1ffeafe0"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder_joint-model.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/decoder_joint-model.onnx",
-        expected_bytes: 35_792_059,
-        sha256: Some("cbb52a07bd70ab5b67f8439d4b3cd8704b18467b4430bcacb5adabe154b8d191"),
+        expected_bytes: 35_792_060,
+        sha256: Some("4ded50ac400a360b8a31eee9ea1598799a42ca94475aa997fb58ae41cc502276"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -479,7 +510,7 @@ const PARAKEET_V2_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -492,6 +523,7 @@ const PARAKEET_V2_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 2_000,
         min_host_ram_for_gpu_mb: 6_000,
         min_cpu_ram_mb: Some(6_000),
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.int8.onnx",
         decoder_filename: "decoder_joint-model.int8.onnx",
         artifacts: PARAKEET_V2_INT8_FILES,
@@ -501,6 +533,7 @@ const PARAKEET_V2_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 3_500,
         min_host_ram_for_gpu_mb: 8_000,
         min_cpu_ram_mb: None,
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.fp16.onnx",
         decoder_filename: "decoder_joint-model.fp16.onnx",
         artifacts: PARAKEET_V2_FP16_FILES,
@@ -510,6 +543,7 @@ const PARAKEET_V2_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 6_000,
         min_host_ram_for_gpu_mb: 12_000,
         min_cpu_ram_mb: Some(14_500),
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.onnx",
         decoder_filename: "decoder_joint-model.onnx",
         artifacts: PARAKEET_V2_FP32_FILES,
@@ -523,15 +557,15 @@ const PARAKEET_V3_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.int8.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx",
-        expected_bytes: 652_183_999,
-        sha256: Some("6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09"),
+        expected_bytes: 636_386_400,
+        sha256: Some("9aae7296cc0207f48dab8f983a8a359ec21cf7bdc224d0e70af1a817681cc441"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder_joint-model.int8.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.int8.onnx",
-        expected_bytes: 18_202_004,
-        sha256: Some("eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70"),
+        expected_bytes: 23_543_873,
+        sha256: Some("4a4a463225c6fb65618ce2d26b4a38e825a372a170b7dcbc1cd23a3e6d6dc5b0"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -544,7 +578,7 @@ const PARAKEET_V3_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -576,7 +610,7 @@ const PARAKEET_V3_FP16_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -587,22 +621,22 @@ const PARAKEET_V3_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.onnx",
-        expected_bytes: 41_770_866,
-        sha256: Some("98a74b21b4cc0017c1e7030319a4a96f4a9506e50f0708f3a516d02a77c96bb1"),
+        expected_bytes: 3_410_015,
+        sha256: Some("81107a685fe531b58219307cc59d10028d9253c65eade7aafac4f5c1827c86e9"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "encoder-model.onnx.data",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.onnx.data",
-        expected_bytes: 2_435_420_160,
-        sha256: Some("9a22d372c51455c34f13405da2520baefb7125bd16981397561423ed32d24f36"),
+        expected_bytes: 2_476_376_064,
+        sha256: Some("81b62fa5b3f59c1efa380f7f8cf7ad58b524b77b1a7a4885b0f215212d0fc949"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder_joint-model.onnx",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.onnx",
-        expected_bytes: 72_520_893,
-        sha256: Some("e978ddf6688527182c10fde2eb4b83068421648985ef23f7a86be732be8706c1"),
+        expected_bytes: 72_520_894,
+        sha256: Some("71908bef686a06e9be1c75479cc9137bd577709ad1384bd197e432c1dc1da583"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -615,7 +649,7 @@ const PARAKEET_V3_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/config.json",
-        expected_bytes: 97,
+        expected_bytes: 221,
         sha256: None,
         shared_slot: false,
     },
@@ -628,6 +662,7 @@ const PARAKEET_V3_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 2_000,
         min_host_ram_for_gpu_mb: 6_000,
         min_cpu_ram_mb: Some(6_000),
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.int8.onnx",
         decoder_filename: "decoder_joint-model.int8.onnx",
         artifacts: PARAKEET_V3_INT8_FILES,
@@ -637,6 +672,7 @@ const PARAKEET_V3_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 3_500,
         min_host_ram_for_gpu_mb: 8_000,
         min_cpu_ram_mb: None,
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.fp16.onnx",
         decoder_filename: "decoder_joint-model.fp16.onnx",
         artifacts: PARAKEET_V3_FP16_FILES,
@@ -646,6 +682,7 @@ const PARAKEET_V3_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 6_000,
         min_host_ram_for_gpu_mb: 12_000,
         min_cpu_ram_mb: Some(14_500),
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.onnx",
         decoder_filename: "decoder_joint-model.onnx",
         artifacts: PARAKEET_V3_FP32_FILES,
@@ -659,15 +696,15 @@ const CANARY_1B_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.int8.onnx",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/encoder-model.int8.onnx",
-        expected_bytes: 859_078_138,
-        sha256: Some("6d96e9945898e5ace48f4efecd459ca1df81859730be27b8af6b197639403ee1"),
+        expected_bytes: 859_612_949,
+        sha256: Some("8817ff81aaeda5d1062c20b04a269a0beae25f9ee28c205a9369d5ff732621b2"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder-model.int8.onnx",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/decoder-model.int8.onnx",
-        expected_bytes: 170_040_374,
-        sha256: Some("52d83aa7aad41fbbe4f9dfcd341d784735a6eb4c6eb0d3290fc27a0d8ac39abf"),
+        expected_bytes: 190_306_760,
+        sha256: Some("f4cec97997d86581d3756986538864ee49b27bb3f03bea25569d5eb836bb955c"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -680,7 +717,7 @@ const CANARY_1B_INT8_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/config.json",
-        expected_bytes: 68,
+        expected_bytes: 193,
         sha256: None,
         shared_slot: false,
     },
@@ -737,22 +774,22 @@ const CANARY_1B_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "encoder-model.onnx",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/encoder-model.onnx",
-        expected_bytes: 4_762_393,
-        sha256: Some("c8352f7adf033ad4dfcdc42e665eaacb1ee93e1acf6b168e4f1dfc57c26b0195"),
+        expected_bytes: 5_071_240,
+        sha256: Some("528fb739525f1d408690e8711f793f83b518a32b277a8e7e700b4a98c7e3ade0"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "encoder-model.onnx.data",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/encoder-model.onnx.data",
-        expected_bytes: 3_284_660_224,
-        sha256: Some("a1711a0b88dc1bda0ff94178f2f8c66b1450990599856982ddc8cc6e155384ec"),
+        expected_bytes: 3_351_805_952,
+        sha256: Some("dec9341db5de0a5eb106fe9b2bd6e8d396bdeb30c60a0acb76a0109af1e94100"),
         shared_slot: false,
     },
     ModelArtifact {
         filename: "decoder-model.onnx",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/decoder-model.onnx",
-        expected_bytes: 676_284_211,
-        sha256: Some("962dc77709f31c1ed8a55a7518ff4bed7316a87c442e7c79aa3573c4bbc39a72"),
+        expected_bytes: 542_204_179,
+        sha256: Some("4194d9ed38cdd4a4d67639711fd9058cf9eeaeece65390c5fe7bbf3c7ec26d83"),
         shared_slot: false,
     },
     ModelArtifact {
@@ -765,7 +802,7 @@ const CANARY_1B_FP32_FILES: &[ModelArtifact] = &[
     ModelArtifact {
         filename: "config.json",
         url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main/config.json",
-        expected_bytes: 68,
+        expected_bytes: 193,
         sha256: None,
         shared_slot: false,
     },
@@ -778,6 +815,7 @@ const CANARY_1B_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 3_000,
         min_host_ram_for_gpu_mb: 8_000,
         min_cpu_ram_mb: Some(8_000),
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.int8.onnx",
         decoder_filename: "decoder-model.int8.onnx",
         artifacts: CANARY_1B_INT8_FILES,
@@ -787,6 +825,7 @@ const CANARY_1B_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 5_000,
         min_host_ram_for_gpu_mb: 8_000,
         min_cpu_ram_mb: None,
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.fp16.onnx",
         decoder_filename: "decoder-model.fp16.onnx",
         artifacts: CANARY_1B_FP16_FILES,
@@ -796,9 +835,284 @@ const CANARY_1B_PRECISIONS: &[PrecisionSpec] = &[
         min_gpu_vram_mb: 7_500,
         min_host_ram_for_gpu_mb: 16_000,
         min_cpu_ram_mb: Some(24_000),
+        allow_tensorrt_rtx: true,
         encoder_filename: "encoder-model.onnx",
         decoder_filename: "decoder-model.onnx",
         artifacts: CANARY_1B_FP32_FILES,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// 5. cohere-transcribe-2.0 (2B, 14 languages, #1 open EN WER 4.39%)
+// ---------------------------------------------------------------------------
+const COHERE_2_0_Q4F16_FILES: &[ModelArtifact] = &[
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4f16.onnx",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/encoder_model_q4f16.onnx",
+        expected_bytes: 3_301_187,
+        sha256: Some("2a0e972336883731f0caab78be198de2b63b7ddb54dba9b17bf23024ddd4e418"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4f16.onnx_data",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/encoder_model_q4f16.onnx_data",
+        expected_bytes: 1_073_306_346,
+        sha256: Some("437bacdd3352dca85ccd84d16e767fda236d92aa23f9688eae7cad3f2ee9c28b"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4f16.onnx_data_1",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/encoder_model_q4f16.onnx_data_1",
+        expected_bytes: 421_171_200,
+        sha256: Some("a00ed04a556a708989e4c345e0f7288605c4e0a33db6516b3b0f63540bab7dca"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/decoder_model_merged_q4f16.onnx",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/decoder_model_merged_q4f16.onnx",
+        expected_bytes: 600_311,
+        sha256: Some("f5cbb1489368998fccfa248463c4dc52b2aa80c382e71ef72336f3b8619ca3d5"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/decoder_model_merged_q4f16.onnx_data",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/decoder_model_merged_q4f16.onnx_data",
+        expected_bytes: 118_489_088,
+        sha256: Some("68ae51c928a3415fb040ad97690f2aa3d6956e4be93607aee53fdd6887adc0e0"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "config.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/config.json",
+        expected_bytes: 2_314,
+        sha256: Some("645d69ec3aa6b45c2075e560cd8e1d47aeabe9cbf226f9dce20592a12b01d697"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "generation_config.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/generation_config.json",
+        expected_bytes: 250,
+        sha256: Some("66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "tokenizer.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/tokenizer.json",
+        expected_bytes: 1_816_684,
+        sha256: Some("e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"),
+        shared_slot: false,
+    },
+];
+
+const COHERE_2_0_Q4_FILES: &[ModelArtifact] = &[
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4.onnx",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/encoder_model_q4.onnx",
+        expected_bytes: 2_067_265,
+        sha256: Some("34dbbc4dff74a1cf1e419f65494bad993953e125fa385cf9f32cf12a008773bf"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4.onnx_data",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/encoder_model_q4.onnx_data",
+        expected_bytes: 1_073_694_164,
+        sha256: Some("6e94aa110c11a693595ddbd338454807fb67af1b7c7d4f3113008b278bd3422f"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4.onnx_data_1",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/encoder_model_q4.onnx_data_1",
+        expected_bytes: 1_047_756_800,
+        sha256: Some("8b083a54bbb5f4acdb043a2465b09b1c3a9fa11807f6bf5d629ba82eeb06f5e7"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/decoder_model_merged_q4.onnx",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx",
+        expected_bytes: 455_346,
+        sha256: Some("3feaf38843453f8d214ebfa74fe71fae1f2e34bdbc1a42a4568f53ff6599fb7d"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/decoder_model_merged_q4.onnx_data",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx_data",
+        expected_bytes: 161_583_104,
+        sha256: Some("02df5f34e56c9df9731cb07df306f28893d20eeb0f6a605296be9084b0792e3c"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "config.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/config.json",
+        expected_bytes: 2_314,
+        sha256: Some("645d69ec3aa6b45c2075e560cd8e1d47aeabe9cbf226f9dce20592a12b01d697"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "generation_config.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/generation_config.json",
+        expected_bytes: 250,
+        sha256: Some("66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "tokenizer.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-ONNX/resolve/main/tokenizer.json",
+        expected_bytes: 1_816_684,
+        sha256: Some("e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"),
+        shared_slot: false,
+    },
+];
+
+const COHERE_2_0_PRECISIONS: &[PrecisionSpec] = &[
+    PrecisionSpec {
+        precision: PrecisionTier::Q4f16,
+        min_gpu_vram_mb: 3_000,
+        min_host_ram_for_gpu_mb: 8_000,
+        min_cpu_ram_mb: None,
+        allow_tensorrt_rtx: false,
+        encoder_filename: "onnx/encoder_model_q4f16.onnx",
+        decoder_filename: "onnx/decoder_model_merged_q4f16.onnx",
+        artifacts: COHERE_2_0_Q4F16_FILES,
+    },
+    PrecisionSpec {
+        precision: PrecisionTier::Q4,
+        min_gpu_vram_mb: 4_000,
+        min_host_ram_for_gpu_mb: 8_000,
+        min_cpu_ram_mb: Some(8_000),
+        allow_tensorrt_rtx: false,
+        encoder_filename: "onnx/encoder_model_q4.onnx",
+        decoder_filename: "onnx/decoder_model_merged_q4.onnx",
+        artifacts: COHERE_2_0_Q4_FILES,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// 6. cohere-transcribe-2.0-nano (450M, 14 languages, fast EN WER 5.22%)
+// ---------------------------------------------------------------------------
+const COHERE_2_0_NANO_Q4F16_FILES: &[ModelArtifact] = &[
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4f16.onnx",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/onnx/encoder_model_q4f16.onnx",
+        expected_bytes: 1_393_159,
+        sha256: Some("2ba39f89770b172014a910b8e4f13fc628ed9f054121652abb12ef208b48c798"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4f16.onnx_data",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/onnx/encoder_model_q4f16.onnx_data",
+        expected_bytes: 290_239_210,
+        sha256: Some("1b842e5a9edefae5767f213df14843905eb82339597979017364449dfe1120a9"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/decoder_model_merged_q4f16.onnx",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/onnx/decoder_model_merged_q4f16.onnx",
+        expected_bytes: 306_852,
+        sha256: Some("c11232d0faf9643a03a08d9626ca32458f9ffea1553b5df05d946b89d356e4ad"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/decoder_model_merged_q4f16.onnx_data",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/onnx/decoder_model_merged_q4f16.onnx_data",
+        expected_bytes: 80_740_352,
+        sha256: Some("474b1beb46251fb40f73445571130406609401a7573e04d6bbffb96778e30040"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "config.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/config.json",
+        expected_bytes: 2_312,
+        sha256: Some("4d9f603b73edac55973388bf1bbca680b5d1b9f10a600c894cfb928afef840d6"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "generation_config.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/generation_config.json",
+        expected_bytes: 250,
+        sha256: Some("66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "tokenizer.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/tokenizer.json",
+        expected_bytes: 1_816_684,
+        sha256: Some("e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"),
+        shared_slot: false,
+    },
+];
+
+const COHERE_2_0_NANO_Q4_FILES: &[ModelArtifact] = &[
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4.onnx",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/onnx/encoder_model_q4.onnx",
+        expected_bytes: 963_817,
+        sha256: Some("785079b9d128be0c60875457f9d532d54a3877f9872a508618951c5806341030"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/encoder_model_q4.onnx_data",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/onnx/encoder_model_q4.onnx_data",
+        expected_bytes: 423_022_036,
+        sha256: Some("455bd3e0856f847048a851f46bdbd1ae1b4e270ba2b1f0e9268bfc94a5e4cfaa"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/decoder_model_merged_q4.onnx",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx",
+        expected_bytes: 231_730,
+        sha256: Some("4cfefda868de8c21a6dc61f1b02866fa9a6a2a6adc665f3fa2ed7d7d4aae2a87"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "onnx/decoder_model_merged_q4.onnx_data",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/onnx/decoder_model_merged_q4.onnx_data",
+        expected_bytes: 119_590_912,
+        sha256: Some("f16753ba8f7be5743b85430768d2f956aee6cf88bd16ca858e2234488a385a67"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "config.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/config.json",
+        expected_bytes: 2_312,
+        sha256: Some("4d9f603b73edac55973388bf1bbca680b5d1b9f10a600c894cfb928afef840d6"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "generation_config.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/generation_config.json",
+        expected_bytes: 250,
+        sha256: Some("66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"),
+        shared_slot: false,
+    },
+    ModelArtifact {
+        filename: "tokenizer.json",
+        url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/main/tokenizer.json",
+        expected_bytes: 1_816_684,
+        sha256: Some("e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"),
+        shared_slot: false,
+    },
+];
+
+const COHERE_2_0_NANO_PRECISIONS: &[PrecisionSpec] = &[
+    PrecisionSpec {
+        precision: PrecisionTier::Q4f16,
+        min_gpu_vram_mb: 1_500,
+        min_host_ram_for_gpu_mb: 6_000,
+        min_cpu_ram_mb: None,
+        allow_tensorrt_rtx: false,
+        encoder_filename: "onnx/encoder_model_q4f16.onnx",
+        decoder_filename: "onnx/decoder_model_merged_q4f16.onnx",
+        artifacts: COHERE_2_0_NANO_Q4F16_FILES,
+    },
+    PrecisionSpec {
+        precision: PrecisionTier::Q4,
+        min_gpu_vram_mb: 2_000,
+        min_host_ram_for_gpu_mb: 6_000,
+        min_cpu_ram_mb: Some(6_000),
+        allow_tensorrt_rtx: false,
+        encoder_filename: "onnx/encoder_model_q4.onnx",
+        decoder_filename: "onnx/decoder_model_merged_q4.onnx",
+        artifacts: COHERE_2_0_NANO_Q4_FILES,
     },
 ];
 
@@ -891,6 +1205,64 @@ pub const LOCAL_MODEL_CATALOG: &[LocalModelSpec] = &[
         default_multilingual_wer_pct: 8.50,
         precisions: PARAKEET_110M_PRECISIONS,
     },
+    LocalModelSpec {
+        id: "cohere-transcribe-2.0",
+        company: LocalCompany::Cohere,
+        display_name: "Cohere Transcribe 2.0",
+        arch: LocalModelArch::CohereAsrV2,
+        param_summary: "2B · 14 Langs · Clean/Punctuated · Best Open EN WER",
+        features_size: 128,
+        preprocessor_filename: "",
+        supported_languages: COHERE_14_LANGUAGES,
+        language_scope_badge: "14 LANG",
+        benchmarks: &[
+            LanguageBenchmark { lang_code: "en", wer_pct: 4.39, benchmark_source: "Open ASR Leaderboard (7 sets)" },
+            LanguageBenchmark { lang_code: "es", wer_pct: 2.06, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "fr", wer_pct: 2.73, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "de", wer_pct: 2.45, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "it", wer_pct: 1.21, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "pt", wer_pct: 2.57, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "nl", wer_pct: 3.48, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "pl", wer_pct: 2.72, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "el", wer_pct: 4.05, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "ar", wer_pct: 3.23, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "ja", wer_pct: 2.28, benchmark_source: "FLEURS CER" },
+            LanguageBenchmark { lang_code: "ko", wer_pct: 2.28, benchmark_source: "FLEURS CER" },
+            LanguageBenchmark { lang_code: "vi", wer_pct: 3.05, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "zh", wer_pct: 6.84, benchmark_source: "FLEURS CER" },
+        ],
+        default_multilingual_wer_pct: 2.99,
+        precisions: COHERE_2_0_PRECISIONS,
+    },
+    LocalModelSpec {
+        id: "cohere-transcribe-2.0-nano",
+        company: LocalCompany::Cohere,
+        display_name: "Cohere Transcribe 2.0 Nano",
+        arch: LocalModelArch::CohereAsrV2,
+        param_summary: "450M · 14 Langs · Fast CUDA & CPU · Strong en-IN",
+        features_size: 128,
+        preprocessor_filename: "",
+        supported_languages: COHERE_14_LANGUAGES,
+        language_scope_badge: "14 LANG",
+        benchmarks: &[
+            LanguageBenchmark { lang_code: "en", wer_pct: 5.22, benchmark_source: "Open ASR Leaderboard (7 sets)" },
+            LanguageBenchmark { lang_code: "es", wer_pct: 2.68, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "fr", wer_pct: 4.31, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "de", wer_pct: 3.68, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "it", wer_pct: 1.73, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "pt", wer_pct: 3.55, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "nl", wer_pct: 4.80, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "pl", wer_pct: 5.44, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "el", wer_pct: 7.38, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "ar", wer_pct: 4.35, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "ja", wer_pct: 4.17, benchmark_source: "FLEURS CER" },
+            LanguageBenchmark { lang_code: "ko", wer_pct: 2.67, benchmark_source: "FLEURS CER" },
+            LanguageBenchmark { lang_code: "vi", wer_pct: 5.54, benchmark_source: "FLEURS" },
+            LanguageBenchmark { lang_code: "zh", wer_pct: 8.83, benchmark_source: "FLEURS CER" },
+        ],
+        default_multilingual_wer_pct: 4.51,
+        precisions: COHERE_2_0_NANO_PRECISIONS,
+    },
 ];
 
 pub fn find_model(model_id: &str) -> Option<&'static LocalModelSpec> {
@@ -920,8 +1292,10 @@ pub fn normalize_language_code(lang_code: &str) -> String {
 pub fn supports_language(model: &LocalModelSpec, lang_code: &str) -> bool {
     let norm = normalize_language_code(lang_code);
     if norm == "auto" {
-        return model.arch == LocalModelArch::NemoConformerTdt
-            && model.supported_languages.len() > 1;
+        return matches!(
+            model.arch,
+            LocalModelArch::NemoConformerTdt | LocalModelArch::CohereAsrV2
+        ) && model.supported_languages.len() > 1;
     }
     model.supported_languages.iter().any(|&l| l == norm)
 }
@@ -962,7 +1336,8 @@ pub fn resolve_precision_for_hardware(
 
     // 1. NVIDIA GPU path (TensorRT-RTX or CUDA, only when wheels exist for host OS/arch)
     if let Some(gpu) = hw.best_gpu.as_ref().filter(|g| g.is_nvidia) {
-        let gpu_backend = if gpu.is_rtx_tensorrt_capable
+        let gpu_backend = if spec.allow_tensorrt_rtx
+            && gpu.is_rtx_tensorrt_capable
             && has_wheels_for_platform(&hw.os, &hw.arch, ExecutionBackend::TensorRtRtx)
         {
             Some(ExecutionBackend::TensorRtRtx)
@@ -1042,19 +1417,22 @@ pub fn resolve_precision_for_hardware(
     None
 }
 
-/// Returns models for `company` that:
+/// Returns models for `company` (or all companies when `company` is `None`) that:
 /// 1) support `lang_code`, and
 /// 2) have at least one precision tier runnable on `hw`,
 /// ranked best-first (lowest WER / highest accuracy for `lang_code`).
-pub fn ranked_models_for_language_and_hardware(
-    company: LocalCompany,
+fn ranked_models_filtered(
+    company: Option<LocalCompany>,
     lang_code: &str,
     hw: &HardwareProfile,
 ) -> Vec<RankedLocalModel> {
     let mut matching: Vec<(f32, &'static LocalModelSpec, Vec<ResolvedPrecisionOption>)> =
         LOCAL_MODEL_CATALOG
             .iter()
-            .filter(|m| m.company == company && supports_language(m, lang_code))
+            .filter(|m| {
+                company.map(|c| m.company == c).unwrap_or(true)
+                    && supports_language(m, lang_code)
+            })
             .filter_map(|m| {
                 let options: Vec<ResolvedPrecisionOption> = m
                     .precisions
@@ -1098,17 +1476,40 @@ pub fn ranked_models_for_language_and_hardware(
         .collect()
 }
 
+pub fn ranked_models_for_language_and_hardware(
+    company: LocalCompany,
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Vec<RankedLocalModel> {
+    ranked_models_filtered(Some(company), lang_code, hw)
+}
+
+pub fn ranked_all_models_for_language_and_hardware(
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Vec<RankedLocalModel> {
+    ranked_models_filtered(None, lang_code, hw)
+}
+
 /// Picks the best default `(model_id, precision)` for the current language and hardware.
 pub fn recommended_default_selection(
     company: LocalCompany,
     lang_code: &str,
     hw: &HardwareProfile,
 ) -> Option<(&'static str, PrecisionTier)> {
-    let ranked = ranked_models_for_language_and_hardware(company, lang_code, hw);
+    recommended_default_for_filter(Some(company), lang_code, hw)
+}
+
+fn recommended_default_for_filter(
+    company: Option<LocalCompany>,
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Option<(&'static str, PrecisionTier)> {
+    let ranked = ranked_models_filtered(company, lang_code, hw);
     let best = ranked.first()?;
     let model_spec = find_model(&best.id)?;
 
-    // Prefer GPU FP16 when TensorRT-RTX / CUDA fits comfortably; otherwise INT8 (fastest on CPU & small GPUs).
+    // Prefer GPU FP16 / Q4F16 when TensorRT-RTX / CUDA fits comfortably; otherwise INT8 / Q4.
     let preferred_precision = if best
         .available_precisions
         .iter()
@@ -1118,14 +1519,107 @@ pub fn recommended_default_selection(
     } else if best
         .available_precisions
         .iter()
+        .any(|p| p.precision == PrecisionTier::Q4f16 && p.backend != ExecutionBackend::Cpu)
+    {
+        PrecisionTier::Q4f16
+    } else if best
+        .available_precisions
+        .iter()
         .any(|p| p.precision == PrecisionTier::Int8)
     {
         PrecisionTier::Int8
+    } else if best
+        .available_precisions
+        .iter()
+        .any(|p| p.precision == PrecisionTier::Q4)
+    {
+        PrecisionTier::Q4
     } else {
         best.available_precisions.first()?.precision
     };
 
     Some((model_spec.id, preferred_precision))
+}
+
+/// Ensures `(model_id, precision)` matches `filter` (`"all"`, `"nvidia"`, or `"cohere"`)
+/// and is compatible with `lang_code` and `hw`, falling back to the highest-accuracy match.
+pub fn coerce_model_and_precision_with_filter(
+    filter: &str,
+    model_id: &str,
+    precision_id: &str,
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Option<(&'static str, PrecisionTier)> {
+    let company = match filter.trim().to_ascii_lowercase().as_str() {
+        "all" => None,
+        "cohere" => Some(LocalCompany::Cohere),
+        _ => Some(LocalCompany::Nvidia),
+    };
+    if let Some(m) = find_model(model_id) {
+        if company.map(|c| m.company == c).unwrap_or(true) && supports_language(m, lang_code) {
+            if let Some(req_p) = PrecisionTier::from_id(precision_id) {
+                if let Some(spec) = find_precision(m, req_p) {
+                    if resolve_precision_for_hardware(spec, hw).is_some() {
+                        return Some((m.id, req_p));
+                    }
+                }
+            }
+            let options: Vec<ResolvedPrecisionOption> = m
+                .precisions
+                .iter()
+                .filter_map(|p| resolve_precision_for_hardware(p, hw))
+                .collect();
+            if let Some(best_opt) = options
+                .iter()
+                .find(|p| p.precision == PrecisionTier::Q4f16 && p.backend != ExecutionBackend::Cpu)
+                .or_else(|| options.iter().find(|p| p.precision == PrecisionTier::Int8))
+                .or_else(|| options.iter().find(|p| p.precision == PrecisionTier::Q4))
+                .or_else(|| options.first())
+            {
+                return Some((m.id, best_opt.precision));
+            }
+        }
+    }
+
+    recommended_default_for_filter(company, lang_code, hw)
+}
+
+/// Ensures `(model_id, precision)` belongs to `company` and is compatible with `lang_code`
+/// and `hw`, falling back to the best valid choice inside `company`.
+pub fn coerce_model_and_precision_for_company(
+    company: LocalCompany,
+    model_id: &str,
+    precision_id: &str,
+    lang_code: &str,
+    hw: &HardwareProfile,
+) -> Option<(&'static str, PrecisionTier)> {
+    if let Some(m) = find_model(model_id) {
+        if m.company == company && supports_language(m, lang_code) {
+            if let Some(req_p) = PrecisionTier::from_id(precision_id) {
+                if let Some(spec) = find_precision(m, req_p) {
+                    if resolve_precision_for_hardware(spec, hw).is_some() {
+                        return Some((m.id, req_p));
+                    }
+                }
+            }
+            let options: Vec<ResolvedPrecisionOption> = m
+                .precisions
+                .iter()
+                .filter_map(|p| resolve_precision_for_hardware(p, hw))
+                .collect();
+            if let Some(best_opt) = options
+                .iter()
+                .find(|p| p.precision == PrecisionTier::Q4f16 && p.backend != ExecutionBackend::Cpu)
+                .or_else(|| options.iter().find(|p| p.precision == PrecisionTier::Int8))
+                .or_else(|| options.iter().find(|p| p.precision == PrecisionTier::Q4))
+                .or_else(|| options.first())
+            {
+                return Some((m.id, best_opt.precision));
+            }
+        }
+    }
+
+    recommended_default_selection(company, lang_code, hw)
 }
 
 /// Ensures `(model_id, precision)` is compatible with `lang_code` and `hw`, returning
@@ -1136,32 +1630,10 @@ pub fn coerce_model_and_precision(
     lang_code: &str,
     hw: &HardwareProfile,
 ) -> Option<(&'static str, PrecisionTier)> {
-    if let Some(m) = find_model(model_id) {
-        if supports_language(m, lang_code) {
-            if let Some(req_p) = PrecisionTier::from_id(precision_id) {
-                if let Some(spec) = find_precision(m, req_p) {
-                    if resolve_precision_for_hardware(spec, hw).is_some() {
-                        return Some((m.id, req_p));
-                    }
-                }
-            }
-            // Keep model if another precision works on host
-            let options: Vec<ResolvedPrecisionOption> = m
-                .precisions
-                .iter()
-                .filter_map(|p| resolve_precision_for_hardware(p, hw))
-                .collect();
-            if let Some(best_opt) = options
-                .iter()
-                .find(|p| p.precision == PrecisionTier::Int8)
-                .or_else(|| options.first())
-            {
-                return Some((m.id, best_opt.precision));
-            }
-        }
-    }
-
-    recommended_default_selection(LocalCompany::Nvidia, lang_code, hw)
+    let company = find_model(model_id)
+        .map(|m| m.company)
+        .unwrap_or(LocalCompany::Nvidia);
+    coerce_model_and_precision_for_company(company, model_id, precision_id, lang_code, hw)
 }
 
 #[cfg(test)]
@@ -1342,5 +1814,109 @@ mod tests {
             raw_weights_mb
         );
         assert!(opt.tooltip.contains("total disk"));
+    }
+
+    #[test]
+    fn test_cohere_models_select_cuda_on_rtx_and_q4_on_cpu() {
+        let mut rtx_4gb = hw_rtx_12gb_32gb_ram();
+        rtx_4gb.best_gpu.as_mut().unwrap().vram_total_mb = 4_096;
+        rtx_4gb.system_ram_total_mb = 16_384;
+
+        let ranked_en = ranked_models_for_language_and_hardware(LocalCompany::Cohere, "en", &rtx_4gb);
+        let ids: Vec<&str> = ranked_en.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"]);
+        for m in &ranked_en {
+            assert!(
+                m.available_precisions
+                    .iter()
+                    .all(|p| p.backend == ExecutionBackend::Cuda),
+                "Cohere MatMulNBits graphs must select CUDA EP instead of TensorRT-RTX on RTX GPUs"
+            );
+        }
+
+        let ranked_ja = ranked_models_for_language_and_hardware(LocalCompany::Cohere, "ja", &rtx_4gb);
+        assert_eq!(ranked_ja.len(), 2);
+        let ranked_auto = ranked_models_for_language_and_hardware(LocalCompany::Cohere, "auto", &rtx_4gb);
+        assert_eq!(ranked_auto.len(), 2);
+        let ranked_hi = ranked_models_for_language_and_hardware(LocalCompany::Cohere, "hi", &rtx_4gb);
+        assert!(ranked_hi.is_empty());
+
+        let cpu_8gb = hw_cpu_only(8_192);
+        let ranked_cpu = ranked_models_for_language_and_hardware(LocalCompany::Cohere, "en", &cpu_8gb);
+        assert_eq!(ranked_cpu.len(), 2);
+        for m in &ranked_cpu {
+            let precs: Vec<PrecisionTier> =
+                m.available_precisions.iter().map(|p| p.precision).collect();
+            assert_eq!(precs, vec![PrecisionTier::Q4]);
+            assert_eq!(m.available_precisions[0].backend, ExecutionBackend::Cpu);
+        }
+
+        let coerced = coerce_model_and_precision_for_company(
+            LocalCompany::Cohere,
+            "parakeet-tdt-0.6b-v2",
+            "fp16",
+            "en",
+            &rtx_4gb,
+        );
+        assert_eq!(coerced, Some(("cohere-transcribe-2.0", PrecisionTier::Q4f16)));
+
+        let all_en = ranked_all_models_for_language_and_hardware("en", &rtx_4gb);
+        let all_ids: Vec<&str> = all_en.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                "cohere-transcribe-2.0",
+                "cohere-transcribe-2.0-nano",
+                "parakeet-tdt-0.6b-v2",
+                "canary-1b-v2",
+                "parakeet-tdt-0.6b-v3",
+                "parakeet-tdt_ctc-110m",
+            ]
+        );
+        assert_eq!(
+            coerce_model_and_precision_with_filter("all", "unknown", "fp16", "en", &rtx_4gb),
+            Some(("cohere-transcribe-2.0", PrecisionTier::Q4f16))
+        );
+    }
+
+    #[test]
+    fn test_all_catalog_artifacts_have_valid_sha256_and_sizes() {
+        for model in LOCAL_MODEL_CATALOG {
+            for prec in model.precisions {
+                assert!(!prec.artifacts.is_empty(), "{} has empty artifacts", model.id);
+                for art in prec.artifacts {
+                    assert!(
+                        art.expected_bytes > 0,
+                        "{} / {} has zero expected_bytes",
+                        model.id,
+                        art.filename
+                    );
+                    assert!(
+                        art.url.starts_with("https://huggingface.co/"),
+                        "{} / {} unexpected URL {}",
+                        model.id,
+                        art.filename,
+                        art.url
+                    );
+                    if let Some(sha) = art.sha256 {
+                        assert_eq!(
+                            sha.len(),
+                            64,
+                            "{} / {} sha256 length must be 64, got {}",
+                            model.id,
+                            art.filename,
+                            sha.len()
+                        );
+                        assert!(
+                            sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                            "{} / {} sha256 must be lowercase hex: {}",
+                            model.id,
+                            art.filename,
+                            sha
+                        );
+                    }
+                }
+            }
+        }
     }
 }
