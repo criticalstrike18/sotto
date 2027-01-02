@@ -15,6 +15,19 @@ pub const DEFAULT_GEMINI_MODEL: &str = "gemini-transcribe-1";
 pub const DEFAULT_GEMINI_LLM_MODEL: &str = "gemini-3.5-flash-lite";
 pub const GEMINI_LIST_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
+fn validate_model_id(model: &str) -> Result<&str, String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("Invalid Gemini model ID '{}'", trimmed));
+    }
+    Ok(trimmed)
+}
+
 fn generate_endpoint(model: &str) -> String {
     format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model)
 }
@@ -333,6 +346,7 @@ impl GeminiClient {
             &audio_b64,
         );
 
+        let transcribe_endpoint = generate_endpoint(validate_model_id(&self.model)?);
         let max_attempts = std::cmp::max(1, self.key_pool.len());
         let mut last_err = String::new();
 
@@ -344,7 +358,7 @@ impl GeminiClient {
 
             let response = self
                 .client
-                .post(generate_endpoint(&self.model))
+                .post(&transcribe_endpoint)
                 .header("x-goog-api-key", key.as_str())
                 .json(&payload)
                 .timeout(Duration::from_secs(30))
@@ -450,10 +464,10 @@ impl GeminiClient {
 
         let payload = build_rewrite_request(model, &system_prompt, &framed_text, max_tokens);
 
-        let endpoint = self
-            .chat_endpoint_override
-            .clone()
-            .unwrap_or_else(|| generate_endpoint(model));
+        let endpoint = match self.chat_endpoint_override.clone() {
+            Some(ep) => ep,
+            None => generate_endpoint(validate_model_id(model)?),
+        };
 
         // Retry transient 429/5xx capacity spikes or rotate invalid/rate-limited keys
         // with short backoff so retries stay within PostProcessor's 1500ms timeout.
