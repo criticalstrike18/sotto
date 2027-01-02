@@ -85,7 +85,7 @@ fn read_registered_startup_exe() -> Option<PathBuf> {
             std::ptr::null_mut(),
             &mut data_len,
         );
-        if probe_res != 0 || data_len == 0 || val_type != REG_SZ {
+        if probe_res != 0 || data_len == 0 || data_len > 65_536 || val_type != REG_SZ {
             RegCloseKey(hkey);
             return None;
         }
