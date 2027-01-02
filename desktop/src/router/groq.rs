@@ -323,11 +323,11 @@ impl GroqClient {
 
                     let latency_ms = start.elapsed().as_millis();
                     println!(
-                        "[Groq Transcribe] Latency: {}ms | Audio: {} bytes | Model: {} | Text: '{}'",
+                        "[Groq Transcribe] Latency: {}ms | Audio: {} bytes | Model: {} | {} chars",
                         latency_ms,
                         wav_len,
                         self.model,
-                        parsed.text.trim()
+                        parsed.text.trim().chars().count()
                     );
 
                     return Ok(TranscriptionResult {
