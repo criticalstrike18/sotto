@@ -24,7 +24,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -412,6 +412,8 @@ jobs:
     needs: [build-desktop, test-desktop]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_name == 'staging-test'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -508,6 +510,8 @@ jobs:
     needs: [build-desktop, test-desktop]
     if: startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
