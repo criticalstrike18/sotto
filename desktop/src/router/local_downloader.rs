@@ -636,7 +636,7 @@ pub fn format_bytes_human(bytes: u64) -> String {
     if bytes >= 1_073_741_824 {
         format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
     } else {
-        format!("{} MB", (bytes + 524_288) / 1_048_576)
+        format!("{} MB", bytes.saturating_add(524_288) / 1_048_576)
     }
 }
 
@@ -680,6 +680,7 @@ pub fn available_disk_bytes_for_path(path: &Path) -> Option<u64> {
     {
         let out = std::process::Command::new("df")
             .arg("-kP")
+            .arg("--")
             .arg(&query_dir)
             .output()
             .ok()?;
@@ -1005,7 +1006,7 @@ fn content_range_starts_at(headers: &reqwest::header::HeaderMap, expected_start:
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
     else {
-        return true;
+        return false;
     };
     let Some(rest) = val.trim().strip_prefix("bytes ") else {
         return false;
@@ -1219,13 +1220,23 @@ async fn download_file_verified(
             }
             match tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
+                    let chunk_len = chunk.len() as u64;
+                    let next_written = written.saturating_add(chunk_len);
+                    if expected_bytes > 0 && next_written > expected_bytes {
+                        drop(file);
+                        let _ = fs::remove_file(&part_path);
+                        return Err(format!(
+                            "Size mismatch for {}: stream exceeded expected {} bytes",
+                            dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+                            expected_bytes
+                        ));
+                    }
                     file.write_all(&chunk)
                         .map_err(|e| format!("Disk write error on {:?}: {}", part_path, e))?;
                     if expected_sha256.is_some() {
                         hasher.update(&chunk);
                     }
-                    let chunk_len = chunk.len() as u64;
-                    written = written.saturating_add(chunk_len);
+                    written = next_written;
                     speed_window_bytes = speed_window_bytes.saturating_add(chunk_len);
 
                     if last_report.elapsed() >= Duration::from_millis(120) {
