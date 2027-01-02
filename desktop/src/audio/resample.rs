@@ -157,7 +157,10 @@ pub fn resample_linear(
         return Vec::new();
     }
 
-    if source_sample_rate == target_sample_rate {
+    if source_sample_rate == target_sample_rate
+        || source_sample_rate == 0
+        || target_sample_rate == 0
+    {
         return input.to_vec();
     }
 
