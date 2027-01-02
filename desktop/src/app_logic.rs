@@ -228,7 +228,7 @@ pub fn add_dictionary_entry(
     if to_trimmed.is_empty() {
         return Err("Target word or phrase cannot be empty".to_string());
     }
-    if to_trimmed.len() > 96 || from.trim().len() > 96 {
+    if to_trimmed.chars().count() > 96 || from.trim().chars().count() > 96 {
         return Err("Dictionary entries must be 96 characters or fewer".to_string());
     }
     if to_trimmed.chars().any(|c| c.is_control()) || from.chars().any(|c| c.is_control()) {
