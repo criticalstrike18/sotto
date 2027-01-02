@@ -94,7 +94,9 @@ impl HistoryDb {
         };
 
         // Provider key + model-cache tables (Step: Providers tab)
-        let _ = super::providers::ensure_provider_tables(&db);
+        if let Err(e) = super::providers::ensure_provider_tables(&db) {
+            eprintln!("[HistoryDb Error] Failed to initialize provider tables: {}", e);
+        }
 
         Ok(db)
     }
