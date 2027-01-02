@@ -3757,19 +3757,28 @@ fn setup_floating_pill_window(pill: &FloatingPillWindow) -> bool {
 }
 
 fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://")
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | '^' | '<' | '>' | '"' | '\r' | '\n' | '\0'))
+    {
+        eprintln!("[Security] Refused to open unsafe external URL");
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+            .args(["/C", "start", "", trimmed])
             .spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
     }
 }
 
