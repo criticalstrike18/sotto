@@ -349,6 +349,7 @@ jobs:
             SOTTO_EXPORT_PREVIEW_DIR="$PWD/preview-out" SOTTO_PREVIEW_ONLY=1 xvfb-run -a cargo test --locked --no-fail-fast --lib --bins --tests
           fi
           for f in preview-out/*.bmp; do
+            [ -e "$f" ] || continue
             ffmpeg -y -i "$f" "${f%.bmp}.png" -loglevel error || true
           done
         working-directory: desktop
@@ -494,15 +495,15 @@ jobs:
           BASE_VER=$(grep -m1 '^version\s*=' desktop/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           SHORT_SHA="${GITHUB_SHA:0:7}"
           NOTES=$(git log -n 5 --pretty=format:"- %s (%h)")
-          BODY="Rolling Staging CI OTA build \`${BASE_VER}-staging.${GITHUB_RUN_NUMBER}\` (\`${SHORT_SHA}\`, local telemetry enabled).\n\n### Recent commits\n${NOTES}"
+          BODY="$(printf 'Rolling Staging CI OTA build `%s-staging.%s` (`%s`, local telemetry enabled).\n\n### Recent commits\n%s' "${BASE_VER}" "${GITHUB_RUN_NUMBER}" "${SHORT_SHA}" "${NOTES}")"
           if gh release view staging-latest >/dev/null 2>&1; then
             # Upload binaries before manifest so clients polling mid-upload do not see a
             # manifest pointing at a SHA-256 whose upload has not finished yet.
             gh release upload staging-latest dist-ota/sotto-windows-staging.exe dist-ota/sotto-windows-staging.exe.zip dist-ota/sotto-linux-staging dist-ota/sotto-linux-staging.zip --clobber
             gh release upload staging-latest dist-ota/staging-manifest.json --clobber
-            gh release edit staging-latest --target "${GITHUB_SHA}" --prerelease --title "Sotto Staging Latest (${BASE_VER}-staging.${GITHUB_RUN_NUMBER})" --notes "$(printf '%b' "$BODY")"
+            gh release edit staging-latest --target "${GITHUB_SHA}" --prerelease --title "Sotto Staging Latest (${BASE_VER}-staging.${GITHUB_RUN_NUMBER})" --notes "$BODY"
           else
-            gh release create staging-latest dist-ota/sotto-windows-staging.exe dist-ota/sotto-windows-staging.exe.zip dist-ota/sotto-linux-staging dist-ota/sotto-linux-staging.zip dist-ota/staging-manifest.json --target "${GITHUB_SHA}" --prerelease --title "Sotto Staging Latest (${BASE_VER}-staging.${GITHUB_RUN_NUMBER})" --notes "$(printf '%b' "$BODY")"
+            gh release create staging-latest dist-ota/sotto-windows-staging.exe dist-ota/sotto-windows-staging.exe.zip dist-ota/sotto-linux-staging dist-ota/sotto-linux-staging.zip dist-ota/staging-manifest.json --target "${GITHUB_SHA}" --prerelease --title "Sotto Staging Latest (${BASE_VER}-staging.${GITHUB_RUN_NUMBER})" --notes "$BODY"
           fi
 
   publish-stable-release:
